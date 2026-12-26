@@ -57,6 +57,7 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 import {
+  corruptGoalStatus,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -2002,6 +2003,97 @@ test("Concurrent drains share one worker and serialize Planner with Reviewer", a
   assert.deepEqual(calls, [plannerId, reviewerId]);
   assert.equal(store.getProposal(proposal.id)?.status, "rejected");
 });
+
+test("legacy drain audits a Goal excluded from scheduling by its invalid status", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  store.configureWorkflow("v1");
+  const goalId = registerGoal(store);
+  corruptGoalStatus(store, goalId);
+  const rejection = () =>
+    store
+      .listEvents({ subjectId: goalId, limit: 30 })
+      .find(({ kind }) => kind === "goal.status-record-rejected");
+  assert.equal(rejection(), undefined);
+  await runner(store).drain();
+  assert.deepEqual(rejection()?.data, { reason: "invalid-goal-status" });
+});
+
+for (const slot of ["available", "ConfigError"] as const) {
+  test(`drain fails refused Planner and approval executions and runs the next job with VM slot ${slot}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    store.configureWorkflow("v2");
+    const nextGoalId = registerGoal(store, { ...goal, title: "Next Goal" });
+    store.configureWorkflow("v1");
+    store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+    const proposal = store.proposeTask({ ...task, goalId }, plannerOrigin);
+    const sessionId = store.startSession("Concierge", "runtime").id;
+    store.recordSessionSnapshot(sessionId, "a".repeat(40));
+    const calls: string[] = [];
+    let slotAttempts = 0;
+    const work = runner(store, {
+      tryVmJobSlot() {
+        slotAttempts++;
+        if (slot === "ConfigError" && slotAttempts <= 2)
+          throw new ConfigError("vmJobs", "Invalid VM budget", "Fix vmJobs");
+        return () => {};
+      },
+      runPlanner: async (_, id) => {
+        calls.push(id);
+        return response(id, { goals: [goal] });
+      },
+      runReviewer: async () => assert.fail("unexpected Reviewer"),
+    });
+    const plannerId = await work.requestPlanner({
+      ...goalRequest,
+      sessionId,
+      goalId,
+    });
+    const approvalId = await work.requestApproval(proposal.id);
+    const nextId = await work.requestPlanner({
+      ...goalRequest,
+      sessionId,
+      goalId: nextGoalId,
+    });
+    corruptGoalStatus(store, goalId);
+    const invalidGoal = store.getGoal(goalId);
+
+    await work.drain();
+
+    assert.equal(slotAttempts, 3);
+    assert.deepEqual(calls, [nextId]);
+    assert.equal(store.getExecution(nextId)?.status, "succeeded");
+    assert.ok(store.startSession("Planner", "work-runtime", true).id);
+    for (const id of [plannerId, approvalId]) {
+      const execution = store.getExecution(id);
+      assert.partialDeepStrictEqual(execution, {
+        status: "failed",
+        startedAt: null,
+        result: { code: "invalid-goal-status" },
+      });
+      assert.ok(execution?.finishedAt);
+      const events = store.listEvents({ subjectId: id, limit: 10 });
+      assert.equal(
+        events.some(({ kind }) => kind === "execution.started"),
+        false,
+      );
+      assert.deepEqual(
+        events
+          .filter(({ kind }) => kind === "execution.finished")
+          .map(({ data }) => data),
+        [{ status: "failed", code: "invalid-goal-status" }],
+      );
+    }
+    assert.deepEqual(store.getGoal(goalId), invalidGoal);
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+    assert.deepEqual(store.exhaustedAgentApproval(proposal.id), {
+      code: "invalid-goal-status",
+    });
+    assert.equal(store.proposalAwaitsAgentApproval(proposal.id), false);
+  });
+}
 
 test("Planner refuses file count, per-file size, total size and traversal before invoking the host", async () => {
   using state = orchestratorFixture("local-runner-");

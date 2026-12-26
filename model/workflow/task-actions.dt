@@ -55,10 +55,10 @@ context Workflow {
 
   function plannerOverturnDecision(state: TaskActionState, goalStatus: String, hostCheckPresent: Bool, hostCheckRunning: Bool, hostCheckWorkflowPresent: Bool, goalDiscarding: Bool, hasJournalRoom: Bool, unresolvedMerge: Bool, hasAnswer: Bool): PlannerOverturnResult {
     runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked :
-    !validTaskActionState(state) || hostCheckPresent || (goalStatus != "active" && goalStatus != "done") ? PlannerOverturnResult.InvalidTransition :
+    !validTaskActionState(state) || hostCheckPresent || !goalAllowsExecutionCreation(storedGoalStatus(goalStatus)) ? PlannerOverturnResult.InvalidTransition :
     goalDiscarding ? PlannerOverturnResult.GoalDiscarding :
     state.stage != TaskActionStage.Done &&
-      (goalStatus != "active" || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn ||
+      (!goalIsActive(storedGoalStatus(goalStatus)) || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn ||
         state.hold.kind == TaskActionHold.Held || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition :
     state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight :
     hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition

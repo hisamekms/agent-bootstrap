@@ -2,6 +2,7 @@ import type { CheckRun } from "./check-runner.ts";
 
 import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
+import { goalIsActive } from "./goal-status.ts";
 import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {
   GUEST_OUTPUT_DISPLAY_LINES,
@@ -1622,7 +1623,12 @@ export function goalDiscardBinding(
   goalId: string,
 ): GoalDiscardBinding | undefined {
   const goal = store.getGoal(goalId);
-  if (goal?.status !== "active" || store.goalWorkflow(goal.id) === "v2") return;
+  if (
+    !goal ||
+    !goalIsActive(goal.status) ||
+    store.goalWorkflow(goal.id) === "v2"
+  )
+    return;
   const pr = store.goalPublishRecord(goal.id)?.pr;
   if (pr?.state === "closed") {
     const binding = { expectedClosedPrNumber: pr.number };
@@ -1704,7 +1710,7 @@ function goalNextAction(
     !taskPullRequests &&
     (publish.state === "merged" || publish.state === "merged-stale")
   ) {
-    if (goal.status !== "active") return;
+    if (!goalIsActive(goal.status)) return;
     const completion = store.goalMergeCompletion(goal.id);
     if (completion) {
       try {
@@ -3162,6 +3168,8 @@ export function v2HoldGuidance(
   stage?: string | null,
 ): string | undefined {
   if (kind === "goal-v2-held") {
+    if (code === "invalid-goal-status")
+      return "保存された Goal の状態を読み取れません。監査の goal.status-record-rejected を確認してください。";
     if (code === "invalid-answer" || code === "invalid-json")
       return "Planner の答えがスキーマに合いませんでした。goal.get と problem.list で理由（goal.planner-rejected の field と rule）を確かめ、計画し直すには Goal ノートを編集してください（goal.editNote。編集が次の計画のきっかけになります）。";
     return undefined;
@@ -3197,10 +3205,13 @@ function operatorProblemRows(
   store: OrchestratorStore,
   includeResolved: boolean,
 ) {
-  const discardableByGoal = new Map<string, boolean>();
   const rows = store
     .inboxRows(includeResolved, "", true)
     .filter((row) => !isAgentTaskProposalHold(store, row));
+  const discardableByGoal = new Map<string, boolean>();
+  for (const { goalId, code } of rows)
+    if (goalId && code === "invalid-goal-status")
+      discardableByGoal.set(goalId, false);
   return rows.map((row) => {
     const { at, goalId, taskId, goalRef, taskRef, executionId, modelText } =
       row;
@@ -3247,7 +3258,10 @@ function operatorProblemRows(
         ...problem,
         kind: row.kind,
         code: row.code ?? "unknown",
-        detail: `ワークフロー v2 の保留 (${row.code})`,
+        detail:
+          row.code === "invalid-goal-status"
+            ? "保存された Goal の状態が不正です"
+            : `ワークフロー v2 の保留 (${row.code})`,
         ...(guidance && { guidance }),
         ...(hasQuestion && { holdInboxId: row.id }),
         ...(rejection &&

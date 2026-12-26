@@ -1,0 +1,52 @@
+context Workflow {
+  enum GoalStatus { Active Done Cancelled Unknown }
+
+  function initialStoredGoalStatus(): String { "active" }
+
+  function storedGoalStatus(value: String): GoalStatus {
+    value == "active" ? GoalStatus.Active :
+      value == "done" ? GoalStatus.Done :
+      value == "cancelled" ? GoalStatus.Cancelled : GoalStatus.Unknown
+  }
+
+  value GoalStatusRecord {
+    status: GoalStatus
+    invariant knownGoalStatus { status != GoalStatus.Unknown }
+  }
+
+  function goalIsActive(status: GoalStatus): Bool {
+    status == GoalStatus.Active
+  }
+
+  function goalAllowsExecutionCreation(status: GoalStatus): Bool {
+    goalIsActive(status) || status == GoalStatus.Done
+  }
+
+  function goalAllowsDiscardRequest(status: GoalStatus, authorized: Bool): Bool {
+    status != GoalStatus.Unknown && (authorized || goalIsActive(status))
+  }
+
+  error InvalidGoalTransition
+
+  aggregate GoalLifecycle "Goal の状態遷移" {
+    id: GoalId
+
+    initial Active
+    state Active
+    state Done
+    state Cancelled
+
+    command complete(discarding: Bool)
+      Active -> Done
+      requires notDiscarding { !discarding } else InvalidGoalTransition
+
+    command reopen(merged: Bool)
+      Done -> Active
+      requires afterMerge { merged } else InvalidGoalTransition
+
+    command cancel(authorized: Bool, idle: Bool)
+      Active -> Cancelled
+      requires discardAuthorized { authorized } else InvalidGoalTransition
+      requires discardIdle { idle } else InvalidGoalTransition
+  }
+}

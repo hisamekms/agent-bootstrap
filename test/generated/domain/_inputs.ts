@@ -32,6 +32,12 @@ export interface $WorkflowArbitraries {
     readonly CommitId: fc.Arbitrary<Workflow.CommitId>;
     readonly Digest64: fc.Arbitrary<Workflow.Digest64>;
     readonly JournalAttempt: fc.Arbitrary<Workflow.JournalAttempt>;
+    readonly GoalStatus: fc.Arbitrary<Workflow.GoalStatus>;
+    readonly GoalStatusRecord: fc.Arbitrary<Workflow.GoalStatusRecord>;
+    readonly ActiveGoalLifecycle: fc.Arbitrary<Workflow.ActiveGoalLifecycle>;
+    readonly DoneGoalLifecycle: fc.Arbitrary<Workflow.DoneGoalLifecycle>;
+    readonly CancelledGoalLifecycle: fc.Arbitrary<Workflow.CancelledGoalLifecycle>;
+    readonly GoalLifecycle: fc.Arbitrary<Workflow.GoalLifecycle>;
     readonly InvestigatorCause: fc.Arbitrary<Workflow.InvestigatorCause>;
     readonly InvestigatorStop: fc.Arbitrary<Workflow.InvestigatorStop>;
     readonly InvestigatorAnswer: fc.Arbitrary<Workflow.InvestigatorAnswer>;
@@ -75,6 +81,9 @@ export interface $WorkflowArbitraries {
     readonly HostCheckBlock: fc.Arbitrary<Workflow.HostCheckBlock>;
     readonly TaskStageRecord: fc.Arbitrary<Workflow.TaskStageRecord>;
     readonly BindMergeApprovalMergeApprovalGateParams: fc.Arbitrary<Workflow.BindMergeApprovalMergeApprovalGateParams>;
+    readonly CompleteGoalLifecycleParams: fc.Arbitrary<Workflow.CompleteGoalLifecycleParams>;
+    readonly ReopenGoalLifecycleParams: fc.Arbitrary<Workflow.ReopenGoalLifecycleParams>;
+    readonly CancelGoalLifecycleParams: fc.Arbitrary<Workflow.CancelGoalLifecycleParams>;
     readonly RouteDiagnosisInvestigatorRoutingParams: fc.Arbitrary<Workflow.RouteDiagnosisInvestigatorRoutingParams>;
     readonly CandidateRejectedTaskFlowParams: fc.Arbitrary<Workflow.CandidateRejectedTaskFlowParams>;
     readonly ScopeRequestedTaskFlowParams: fc.Arbitrary<Workflow.ScopeRequestedTaskFlowParams>;
@@ -116,6 +125,10 @@ export interface $WorkflowExamples {
         readonly states?: { readonly Pending?: readonly Workflow.PendingMergeApprovalGate[]; readonly Bound?: readonly Workflow.BoundMergeApprovalGate[] };
         readonly commands?: { readonly bindMergeApproval?: readonly Parameters<Workflow.MergeApprovalGateCommands['bindMergeApproval']>[] };
     };
+    readonly GoalLifecycle?: {
+        readonly states?: { readonly Active?: readonly Workflow.ActiveGoalLifecycle[]; readonly Done?: readonly Workflow.DoneGoalLifecycle[]; readonly Cancelled?: readonly Workflow.CancelledGoalLifecycle[] };
+        readonly commands?: { readonly complete?: readonly Parameters<Workflow.GoalLifecycleCommands['complete']>[]; readonly reopen?: readonly Parameters<Workflow.GoalLifecycleCommands['reopen']>[]; readonly cancel?: readonly Parameters<Workflow.GoalLifecycleCommands['cancel']>[] };
+    };
     readonly InvestigatorRouting?: {
         readonly states?: { readonly Pending?: readonly Workflow.PendingInvestigatorRouting[]; readonly Routed?: readonly Workflow.RoutedInvestigatorRouting[] };
         readonly commands?: { readonly routeDiagnosis?: readonly Parameters<Workflow.InvestigatorRoutingCommands['routeDiagnosis']>[] };
@@ -153,6 +166,12 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         CommitId: () => testing.valid(given.CommitId ?? testing.collide(testing.cast<Workflow.CommitId>(testing.base('String', { pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' })), seed), Workflow.checkCommitId, 'Workflow.CommitId'),
         Digest64: () => testing.valid(given.Digest64 ?? testing.collide(testing.cast<Workflow.Digest64>(testing.base('String', { pattern: '^[0-9a-f]{64}$' })), seed), Workflow.checkDigest64, 'Workflow.Digest64'),
         JournalAttempt: () => testing.valid(given.JournalAttempt ?? testing.collide(testing.cast<Workflow.JournalAttempt>(testing.base('Int', { ge: 0 })), seed), Workflow.checkJournalAttempt, 'Workflow.JournalAttempt'),
+        GoalStatus: () => given.GoalStatus ?? fc.constantFrom<Workflow.GoalStatus>('Active', 'Done', 'Cancelled', 'Unknown'),
+        GoalStatusRecord: () => testing.valid(given.GoalStatusRecord ?? testing.cast<Workflow.GoalStatusRecord>(fc.record({ status: a.GoalStatus })), Workflow.checkGoalStatusRecord, 'Workflow.GoalStatusRecord'),
+        ActiveGoalLifecycle: () => testing.withExamples(given.ActiveGoalLifecycle ?? testing.cast<Workflow.ActiveGoalLifecycle>(fc.record({ state: fc.constant('Active' as const), id: a.GoalId })), options.examples?.GoalLifecycle?.states?.Active, () => [], 'Workflow.ActiveGoalLifecycle'),
+        DoneGoalLifecycle: () => testing.withExamples(given.DoneGoalLifecycle ?? testing.cast<Workflow.DoneGoalLifecycle>(fc.record({ state: fc.constant('Done' as const), id: a.GoalId })), options.examples?.GoalLifecycle?.states?.Done, () => [], 'Workflow.DoneGoalLifecycle'),
+        CancelledGoalLifecycle: () => testing.withExamples(given.CancelledGoalLifecycle ?? testing.cast<Workflow.CancelledGoalLifecycle>(fc.record({ state: fc.constant('Cancelled' as const), id: a.GoalId })), options.examples?.GoalLifecycle?.states?.Cancelled, () => [], 'Workflow.CancelledGoalLifecycle'),
+        GoalLifecycle: () => given.GoalLifecycle ?? fc.oneof(a.ActiveGoalLifecycle, a.DoneGoalLifecycle, a.CancelledGoalLifecycle),
         InvestigatorCause: () => testing.valid(given.InvestigatorCause ?? testing.cast<Workflow.InvestigatorCause>(fc.record({ stage: testing.cast<string>(scalar.String), target: testing.cast<string>(scalar.String), evidence: testing.cast<string>(scalar.String) })), Workflow.checkInvestigatorCause, 'Workflow.InvestigatorCause'),
         InvestigatorStop: () => given.InvestigatorStop ?? testing.cast<Workflow.InvestigatorStop>(fc.oneof(fc.record({ kind: fc.constant('Open' as const) }), fc.record({ kind: fc.constant('Boundary' as const) }), fc.record({ kind: fc.constant('HumanOnly' as const), diagnosable: testing.cast<boolean>(scalar.Bool) }), fc.record({ kind: fc.constant('Exhausted' as const) }), fc.record({ kind: fc.constant('Recoverable' as const) }))),
         InvestigatorAnswer: () => given.InvestigatorAnswer ?? testing.cast<Workflow.InvestigatorAnswer>(fc.oneof(fc.record({ kind: fc.constant('Failed' as const) }), fc.record({ kind: fc.constant('Invalid' as const), credentialLeak: testing.cast<boolean>(scalar.Bool) }), fc.record({ kind: fc.constant('Diagnosed' as const), classification: testing.cast<string>(scalar.String), recommended: testing.cast<string>(scalar.String) }, { requiredKeys: ['kind', 'recommended'] }))),
@@ -196,6 +215,9 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         HostCheckBlock: () => given.HostCheckBlock ?? fc.constantFrom<Workflow.HostCheckBlock>('Interrupted', 'Tampered', 'Fault'),
         TaskStageRecord: () => testing.valid(given.TaskStageRecord ?? testing.cast<Workflow.TaskStageRecord>(fc.record({ stage: testing.cast<string>(scalar.String), hasBase: testing.cast<boolean>(scalar.Bool), hasCandidate: testing.cast<boolean>(scalar.Bool), branchConflict: testing.cast<boolean>(scalar.Bool), journalAttempt: testing.cast<number>(scalar.Int), prNumber: testing.cast<number>(scalar.Int), roundTrips: testing.cast<number>(scalar.Int), collisions: testing.cast<number>(scalar.Int) }, { requiredKeys: ['stage', 'hasBase', 'hasCandidate', 'branchConflict', 'journalAttempt', 'roundTrips', 'collisions'] })), Workflow.checkTaskStageRecord, 'Workflow.TaskStageRecord'),
         BindMergeApprovalMergeApprovalGateParams: () => testing.cast<Workflow.BindMergeApprovalMergeApprovalGateParams>(fc.record({ stage: testing.cast<string>(scalar.String), checksCurrent: testing.cast<boolean>(scalar.Bool), approved: a.MergeApprovalTuple, current: a.MergeApprovalTuple, decision: a.MergeReviewDecision, policy: a.MergeApprovalPolicy })),
+        CompleteGoalLifecycleParams: () => testing.cast<Workflow.CompleteGoalLifecycleParams>(fc.record({ discarding: testing.cast<boolean>(scalar.Bool) })),
+        ReopenGoalLifecycleParams: () => testing.cast<Workflow.ReopenGoalLifecycleParams>(fc.record({ merged: testing.cast<boolean>(scalar.Bool) })),
+        CancelGoalLifecycleParams: () => testing.cast<Workflow.CancelGoalLifecycleParams>(fc.record({ authorized: testing.cast<boolean>(scalar.Bool), idle: testing.cast<boolean>(scalar.Bool) })),
         RouteDiagnosisInvestigatorRoutingParams: () => testing.cast<Workflow.RouteDiagnosisInvestigatorRoutingParams>(fc.record({ limits: a.InvestigatorRoutingLimits, stageRetries: testing.cast<number>(scalar.Int), consecutiveReplans: testing.cast<number>(scalar.Int) }, { requiredKeys: ['limits'] })),
         CandidateRejectedTaskFlowParams: () => testing.cast<Workflow.CandidateRejectedTaskFlowParams>(fc.record({ maxRetries: testing.cast<number>(scalar.Int) })),
         ScopeRequestedTaskFlowParams: () => testing.cast<Workflow.ScopeRequestedTaskFlowParams>(fc.record({ requestedBefore: testing.cast<boolean>(scalar.Bool), excluded: testing.cast<boolean>(scalar.Bool), hasJournalRoom: testing.cast<boolean>(scalar.Bool), replanLimitReached: testing.cast<boolean>(scalar.Bool), maxRetries: testing.cast<number>(scalar.Int) })),

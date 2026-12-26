@@ -837,6 +837,563 @@ export const makeJournalAttempt: MakeJournalAttempt = (value) => {
     return err({ type: 'Workflow.InvalidJournalAttempt', value, invariant });
 };
 
+/** @see model/workflow/goal-status.dt:2 */
+export type GoalStatus = 'Active' | 'Done' | 'Cancelled' | 'Unknown';
+
+/**
+ * @invariant knownGoalStatus: status != GoalStatus.Unknown
+ * @see model/workflow/goal-status.dt:12
+ */
+export interface GoalStatusRecord {
+    readonly status: GoalStatus;
+}
+
+/**
+ * Whether two GoalStatusRecord values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/goal-status.dt:12
+ */
+export function equalGoalStatusRecord(a: GoalStatusRecord, b: GoalStatusRecord): boolean {
+    if (a === b) return true;
+    return a.status === b.status;
+}
+
+/**
+ * The invariants of GoalStatusRecord that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/goal-status.dt:12
+ */
+export function checkGoalStatusRecord(goalStatusRecord: GoalStatusRecord): readonly 'knownGoalStatus'[] {
+    const violated: 'knownGoalStatus'[] = [];
+    if (!(!(goalStatusRecord.status === 'Unknown'))) violated.push('knownGoalStatus');
+    return violated;
+}
+
+/** @see model/workflow/goal-status.dt:29 */
+export interface InvalidGoalTransition {
+    readonly type: 'Workflow.InvalidGoalTransition';
+}
+
+/**
+ * Fields shared by every state of Goal の状態遷移 (GoalLifecycle).
+ * @see model/workflow/goal-status.dt:31
+ */
+export interface GoalLifecycleCommon {
+    /** Goal ID */
+    readonly id: GoalId;
+}
+
+/** @see model/workflow/goal-status.dt:35 */
+export interface ActiveGoalLifecycle extends GoalLifecycleCommon {
+    readonly state: 'Active';
+}
+
+/** @see model/workflow/goal-status.dt:36 */
+export interface DoneGoalLifecycle extends GoalLifecycleCommon {
+    readonly state: 'Done';
+}
+
+/** @see model/workflow/goal-status.dt:37 */
+export interface CancelledGoalLifecycle extends GoalLifecycleCommon {
+    readonly state: 'Cancelled';
+}
+
+/**
+ * Goal の状態遷移
+ * @see model/workflow/goal-status.dt:31
+ */
+export type GoalLifecycle = ActiveGoalLifecycle | DoneGoalLifecycle | CancelledGoalLifecycle;
+
+/**
+ * Restores a trusted GoalLifecycle value after caller-side decoding, validation and migration.
+ * This function does not validate persisted data, invariants or kind–state pairs.
+ * @see model/workflow/goal-status.dt:31
+ */
+export const restoreGoalLifecycle = (trusted: GoalLifecycle): GoalLifecycle => trusted;
+
+/**
+ * The fields of GoalLifecycle as data for `decide`: the common fields, and the fields of each state on top of them.
+ * @see model/workflow/goal-status.dt:31
+ */
+export const GoalLifecycleShape: Shape = {
+    fields: ['id'],
+    states: { Active: [], Done: [], Cancelled: [] },
+};
+
+/**
+ * The invariants of GoalLifecycle (those of every state) that an aggregate violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/goal-status.dt:31
+ */
+export function checkGoalLifecycleCommon(_goalLifecycle: GoalLifecycleCommon): readonly never[] {
+    return [];
+}
+
+/**
+ * The parameters of GoalLifecycle.complete, by name.
+ * @see model/workflow/goal-status.dt:39
+ */
+export interface CompleteGoalLifecycleParams {
+    readonly discarding: boolean;
+}
+
+/**
+ * GoalLifecycle.complete (Active -> Done)
+ * @requires notDiscarding else InvalidGoalTransition: !discarding
+ * @changes none — the command changes no common field
+ * @emits nothing
+ * @see model/workflow/goal-status.dt:39
+ */
+export type CompleteGoalLifecycleCommand = (
+    goalLifecycle: ActiveGoalLifecycle,
+    params: CompleteGoalLifecycleParams,
+) => Result<{
+    readonly Done: {
+        readonly aggregate: DoneGoalLifecycle;
+        readonly events: NoEvents;
+    };
+}, InvalidGoalTransition>;
+
+/**
+ * GoalLifecycle.complete, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires notDiscarding else InvalidGoalTransition: !discarding
+ * @changes none — the command changes no common field
+ * Active -> Done — set: nothing; carried over: id
+ * @see model/workflow/goal-status.dt:39
+ */
+export type CompleteGoalLifecycleDecision = {
+    /** @emits nothing */
+    readonly Active: (goalLifecycle: ActiveGoalLifecycle, params: CompleteGoalLifecycleParams) => Result<{
+        readonly Done: {
+            readonly set: NoChanges;
+            readonly events: NoEvents;
+        };
+    }, InvalidGoalTransition>;
+};
+
+/**
+ * The first requirement of GoalLifecycle.complete that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/goal-status.dt:39
+ */
+export function checkCompleteGoalLifecycleRequires(_goalLifecycle: ActiveGoalLifecycle, params: CompleteGoalLifecycleParams): 'notDiscarding' | undefined {
+    if (!(!(params.discarding))) return 'notDiscarding';
+    return undefined;
+}
+
+/**
+ * The first postcondition of GoalLifecycle.complete that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/goal-status.dt:39
+ */
+export function checkCompleteGoalLifecycleEnsures(goalLifecycle: ActiveGoalLifecycle, _params: CompleteGoalLifecycleParams, value: SuccessOf<CompleteGoalLifecycleCommand>): Postcondition<'Workflow.GoalLifecycle:complete->Done.unchanged.id'> | undefined {
+    if ('Done' in value && value.Done !== undefined && goalLifecycle.state === 'Active') {
+        if (value.Done.aggregate.id !== goalLifecycle.id) return { id: 'Workflow.GoalLifecycle:complete->Done.unchanged.id', outcome: 'Done', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+    }
+    return undefined;
+}
+/**
+ * Build the GoalLifecycle.complete command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/goal-status.dt:39
+ */
+export function decideCompleteGoalLifecycle(decision: CompleteGoalLifecycleDecision): CompleteGoalLifecycleCommand {
+    const targets = { 'Done': 'Done' } as const;
+    const requirements = bindDecision<CompleteGoalLifecycleCommand, NonNullable<ReturnType<typeof checkCompleteGoalLifecycleRequires>>>(checkCompleteGoalLifecycleRequires,
+        (failure, _goalLifecycle, _params) => {
+            switch (failure) {
+                case 'notDiscarding':
+                    return err({ type: 'Workflow.InvalidGoalTransition' } satisfies InvalidGoalTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<CompleteGoalLifecycleDecision, CompleteGoalLifecycleCommand>(
+        GoalLifecycleShape,
+        decision,
+        targets,
+        {
+            ensures: checkCompleteGoalLifecycleEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of GoalLifecycle.reopen, by name.
+ * @see model/workflow/goal-status.dt:43
+ */
+export interface ReopenGoalLifecycleParams {
+    readonly merged: boolean;
+}
+
+/**
+ * GoalLifecycle.reopen (Done -> Active)
+ * @requires afterMerge else InvalidGoalTransition: merged
+ * @changes none — the command changes no common field
+ * @emits nothing
+ * @see model/workflow/goal-status.dt:43
+ */
+export type ReopenGoalLifecycleCommand = (
+    goalLifecycle: DoneGoalLifecycle,
+    params: ReopenGoalLifecycleParams,
+) => Result<{
+    readonly Active: {
+        readonly aggregate: ActiveGoalLifecycle;
+        readonly events: NoEvents;
+    };
+}, InvalidGoalTransition>;
+
+/**
+ * GoalLifecycle.reopen, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires afterMerge else InvalidGoalTransition: merged
+ * @changes none — the command changes no common field
+ * Done -> Active — set: nothing; carried over: id
+ * @see model/workflow/goal-status.dt:43
+ */
+export type ReopenGoalLifecycleDecision = {
+    /** @emits nothing */
+    readonly Done: (goalLifecycle: DoneGoalLifecycle, params: ReopenGoalLifecycleParams) => Result<{
+        readonly Active: {
+            readonly set: NoChanges;
+            readonly events: NoEvents;
+        };
+    }, InvalidGoalTransition>;
+};
+
+/**
+ * The first requirement of GoalLifecycle.reopen that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/goal-status.dt:43
+ */
+export function checkReopenGoalLifecycleRequires(_goalLifecycle: DoneGoalLifecycle, params: ReopenGoalLifecycleParams): 'afterMerge' | undefined {
+    if (!(params.merged)) return 'afterMerge';
+    return undefined;
+}
+
+/**
+ * The first postcondition of GoalLifecycle.reopen that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/goal-status.dt:43
+ */
+export function checkReopenGoalLifecycleEnsures(goalLifecycle: DoneGoalLifecycle, _params: ReopenGoalLifecycleParams, value: SuccessOf<ReopenGoalLifecycleCommand>): Postcondition<'Workflow.GoalLifecycle:reopen->Active.unchanged.id'> | undefined {
+    if ('Active' in value && value.Active !== undefined && goalLifecycle.state === 'Done') {
+        if (value.Active.aggregate.id !== goalLifecycle.id) return { id: 'Workflow.GoalLifecycle:reopen->Active.unchanged.id', outcome: 'Active', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+    }
+    return undefined;
+}
+/**
+ * Build the GoalLifecycle.reopen command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/goal-status.dt:43
+ */
+export function decideReopenGoalLifecycle(decision: ReopenGoalLifecycleDecision): ReopenGoalLifecycleCommand {
+    const targets = { 'Active': 'Active' } as const;
+    const requirements = bindDecision<ReopenGoalLifecycleCommand, NonNullable<ReturnType<typeof checkReopenGoalLifecycleRequires>>>(checkReopenGoalLifecycleRequires,
+        (failure, _goalLifecycle, _params) => {
+            switch (failure) {
+                case 'afterMerge':
+                    return err({ type: 'Workflow.InvalidGoalTransition' } satisfies InvalidGoalTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<ReopenGoalLifecycleDecision, ReopenGoalLifecycleCommand>(
+        GoalLifecycleShape,
+        decision,
+        targets,
+        {
+            ensures: checkReopenGoalLifecycleEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * The parameters of GoalLifecycle.cancel, by name.
+ * @see model/workflow/goal-status.dt:47
+ */
+export interface CancelGoalLifecycleParams {
+    readonly authorized: boolean;
+    readonly idle: boolean;
+}
+
+/**
+ * GoalLifecycle.cancel (Active -> Cancelled)
+ * @requires discardAuthorized else InvalidGoalTransition: authorized
+ * @requires discardIdle else InvalidGoalTransition: idle
+ * @changes none — the command changes no common field
+ * @emits nothing
+ * @see model/workflow/goal-status.dt:47
+ */
+export type CancelGoalLifecycleCommand = (
+    goalLifecycle: ActiveGoalLifecycle,
+    params: CancelGoalLifecycleParams,
+) => Result<{
+    readonly Cancelled: {
+        readonly aggregate: CancelledGoalLifecycle;
+        readonly events: NoEvents;
+    };
+}, InvalidGoalTransition>;
+
+/**
+ * GoalLifecycle.cancel, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires discardAuthorized else InvalidGoalTransition: authorized
+ * @requires discardIdle else InvalidGoalTransition: idle
+ * @changes none — the command changes no common field
+ * Active -> Cancelled — set: nothing; carried over: id
+ * @see model/workflow/goal-status.dt:47
+ */
+export type CancelGoalLifecycleDecision = {
+    /** @emits nothing */
+    readonly Active: (goalLifecycle: ActiveGoalLifecycle, params: CancelGoalLifecycleParams) => Result<{
+        readonly Cancelled: {
+            readonly set: NoChanges;
+            readonly events: NoEvents;
+        };
+    }, InvalidGoalTransition>;
+};
+
+/**
+ * The first requirement of GoalLifecycle.cancel that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/goal-status.dt:47
+ */
+export function checkCancelGoalLifecycleRequires(_goalLifecycle: ActiveGoalLifecycle, params: CancelGoalLifecycleParams): 'discardAuthorized' | 'discardIdle' | undefined {
+    if (!(params.authorized)) return 'discardAuthorized';
+    if (!(params.idle)) return 'discardIdle';
+    return undefined;
+}
+
+/**
+ * The first postcondition of GoalLifecycle.cancel that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/goal-status.dt:47
+ */
+export function checkCancelGoalLifecycleEnsures(goalLifecycle: ActiveGoalLifecycle, _params: CancelGoalLifecycleParams, value: SuccessOf<CancelGoalLifecycleCommand>): Postcondition<'Workflow.GoalLifecycle:cancel->Cancelled.unchanged.id'> | undefined {
+    if ('Cancelled' in value && value.Cancelled !== undefined && goalLifecycle.state === 'Active') {
+        if (value.Cancelled.aggregate.id !== goalLifecycle.id) return { id: 'Workflow.GoalLifecycle:cancel->Cancelled.unchanged.id', outcome: 'Cancelled', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+    }
+    return undefined;
+}
+/**
+ * Build the GoalLifecycle.cancel command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/goal-status.dt:47
+ */
+export function decideCancelGoalLifecycle(decision: CancelGoalLifecycleDecision): CancelGoalLifecycleCommand {
+    const targets = { 'Cancelled': 'Cancelled' } as const;
+    const requirements = bindDecision<CancelGoalLifecycleCommand, NonNullable<ReturnType<typeof checkCancelGoalLifecycleRequires>>>(checkCancelGoalLifecycleRequires,
+        (failure, _goalLifecycle, _params) => {
+            switch (failure) {
+                case 'discardAuthorized':
+                    return err({ type: 'Workflow.InvalidGoalTransition' } satisfies InvalidGoalTransition);
+                case 'discardIdle':
+                    return err({ type: 'Workflow.InvalidGoalTransition' } satisfies InvalidGoalTransition);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<CancelGoalLifecycleDecision, CancelGoalLifecycleCommand>(
+        GoalLifecycleShape,
+        decision,
+        targets,
+        {
+            ensures: checkCancelGoalLifecycleEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * Command contracts of GoalLifecycle. Implement this interface by hand.
+ * Commands are pure functions of the aggregate and their parameters: no I/O, no clock, no randomness. IDs and times are passed in as parameters.
+ * @see model/workflow/goal-status.dt:31
+ */
+export interface GoalLifecycleCommands {
+    readonly complete: CompleteGoalLifecycleCommand;
+    readonly reopen: ReopenGoalLifecycleCommand;
+    readonly cancel: CancelGoalLifecycleCommand;
+}
+
+/**
+ * Where the commands of GoalLifecycle can be called: the source states of each command.
+ * Data for `isAvailable`, `availableCommands` and `fromAnyState` of the runtime.
+ * @see model/workflow/goal-status.dt:31
+ */
+export const GoalLifecycleAvailability: Availability = {
+    aggregate: 'Workflow.GoalLifecycle',
+    commands: {
+        complete: { '*': ['Active'] },
+        reopen: { '*': ['Done'] },
+        cancel: { '*': ['Active'] },
+    },
+};
+
+/**
+ * Whether GoalLifecycle.complete can be called on the goalLifecycle in its state (Active).
+ * @see model/workflow/goal-status.dt:39
+ */
+export const canCompleteGoalLifecycle = (goalLifecycle: GoalLifecycle): goalLifecycle is ActiveGoalLifecycle => isAvailable(GoalLifecycleAvailability, 'complete', goalLifecycle);
+
+/**
+ * The error of GoalLifecycle.complete called through `anyStateGoalLifecycleCommands` on the goalLifecycle when its state is not one of its source states.
+ * @see model/workflow/goal-status.dt:39
+ */
+export type CompleteGoalLifecycleUnavailable = CommandUnavailable<'Workflow.GoalLifecycle', 'complete', 'Done' | 'Cancelled', 'Active'>;
+
+/**
+ * GoalLifecycle.complete for the goalLifecycle in any state: the command in a source state (Active), and `CompleteGoalLifecycleUnavailable` in another.
+ * @see model/workflow/goal-status.dt:39
+ */
+export type CompleteGoalLifecycleFromAnyState = (
+    goalLifecycle: GoalLifecycle,
+    params: CompleteGoalLifecycleParams,
+) => ReturnType<CompleteGoalLifecycleCommand> | Err<CompleteGoalLifecycleUnavailable>;
+
+/**
+ * Whether GoalLifecycle.reopen can be called on the goalLifecycle in its state (Done).
+ * @see model/workflow/goal-status.dt:43
+ */
+export const canReopenGoalLifecycle = (goalLifecycle: GoalLifecycle): goalLifecycle is DoneGoalLifecycle => isAvailable(GoalLifecycleAvailability, 'reopen', goalLifecycle);
+
+/**
+ * The error of GoalLifecycle.reopen called through `anyStateGoalLifecycleCommands` on the goalLifecycle when its state is not one of its source states.
+ * @see model/workflow/goal-status.dt:43
+ */
+export type ReopenGoalLifecycleUnavailable = CommandUnavailable<'Workflow.GoalLifecycle', 'reopen', 'Active' | 'Cancelled', 'Done'>;
+
+/**
+ * GoalLifecycle.reopen for the goalLifecycle in any state: the command in a source state (Done), and `ReopenGoalLifecycleUnavailable` in another.
+ * @see model/workflow/goal-status.dt:43
+ */
+export type ReopenGoalLifecycleFromAnyState = (
+    goalLifecycle: GoalLifecycle,
+    params: ReopenGoalLifecycleParams,
+) => ReturnType<ReopenGoalLifecycleCommand> | Err<ReopenGoalLifecycleUnavailable>;
+
+/**
+ * Whether GoalLifecycle.cancel can be called on the goalLifecycle in its state (Active).
+ * @see model/workflow/goal-status.dt:47
+ */
+export const canCancelGoalLifecycle = (goalLifecycle: GoalLifecycle): goalLifecycle is ActiveGoalLifecycle => isAvailable(GoalLifecycleAvailability, 'cancel', goalLifecycle);
+
+/**
+ * The error of GoalLifecycle.cancel called through `anyStateGoalLifecycleCommands` on the goalLifecycle when its state is not one of its source states.
+ * @see model/workflow/goal-status.dt:47
+ */
+export type CancelGoalLifecycleUnavailable = CommandUnavailable<'Workflow.GoalLifecycle', 'cancel', 'Done' | 'Cancelled', 'Active'>;
+
+/**
+ * GoalLifecycle.cancel for the goalLifecycle in any state: the command in a source state (Active), and `CancelGoalLifecycleUnavailable` in another.
+ * @see model/workflow/goal-status.dt:47
+ */
+export type CancelGoalLifecycleFromAnyState = (
+    goalLifecycle: GoalLifecycle,
+    params: CancelGoalLifecycleParams,
+) => ReturnType<CancelGoalLifecycleCommand> | Err<CancelGoalLifecycleUnavailable>;
+
+/**
+ * The commands of GoalLifecycle that take the goalLifecycle, for the goalLifecycle in any state: make it with `anyStateGoalLifecycleCommands`.
+ * @see model/workflow/goal-status.dt:31
+ */
+export interface GoalLifecycleCommandsFromAnyState {
+    readonly complete: CompleteGoalLifecycleFromAnyState;
+    readonly reopen: ReopenGoalLifecycleFromAnyState;
+    readonly cancel: CancelGoalLifecycleFromAnyState;
+}
+
+/**
+ * The hand-written commands of GoalLifecycle for the goalLifecycle in any state: each returns its `…Unavailable` error, without calling the command, when the goalLifecycle is not in one of its source states.
+ * @see model/workflow/goal-status.dt:31
+ */
+export const anyStateGoalLifecycleCommands = (commands: GoalLifecycleCommands): GoalLifecycleCommandsFromAnyState => fromAnyState(GoalLifecycleAvailability, commands) as GoalLifecycleCommandsFromAnyState;
+
+/**
+ * The commands that can be called on the goalLifecycle in its state, in declaration order (for example, to offer them in a UI).
+ * @see model/workflow/goal-status.dt:31
+ */
+export const availableGoalLifecycleCommands = (goalLifecycle: GoalLifecycle): (keyof GoalLifecycleCommandsFromAnyState)[] => availableCommands(GoalLifecycleAvailability, goalLifecycle) as (keyof GoalLifecycleCommandsFromAnyState)[];
+
+/**
+ * One observed transition of GoalLifecycle, for validateGoalLifecycleTransition.
+ * @see model/workflow/goal-status.dt:31
+ */
+export type GoalLifecycleTransition = { readonly command: 'complete'; readonly before: GoalLifecycle; readonly params: CompleteGoalLifecycleParams; readonly result: ReturnType<CompleteGoalLifecycleFromAnyState> } | { readonly command: 'reopen'; readonly before: GoalLifecycle; readonly params: ReopenGoalLifecycleParams; readonly result: ReturnType<ReopenGoalLifecycleFromAnyState> } | { readonly command: 'cancel'; readonly before: GoalLifecycle; readonly params: CancelGoalLifecycleParams; readonly result: ReturnType<CancelGoalLifecycleFromAnyState> };
+
+/**
+ * Checks one observed transition of GoalLifecycle against its generated contracts.
+ * @see model/workflow/goal-status.dt:31
+ */
+export function validateGoalLifecycleTransition(t: GoalLifecycleTransition, _checks?: Record<string, never>): TransitionValidation {
+    const violations: TransitionViolation[] = [];
+    const commandSites = { 'complete': { file: 'model/workflow/goal-status.dt', line: 39 }, 'reopen': { file: 'model/workflow/goal-status.dt', line: 43 }, 'cancel': { file: 'model/workflow/goal-status.dt', line: 47 } };
+    const requirementSources: Record<string, string> = { ...{ 'notDiscarding': '!discarding' }, ...{ 'afterMerge': 'merged' }, ...{ 'discardAuthorized': 'authorized' }, ...{ 'discardIdle': 'idle' } };
+    const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
+    const result = (): TransitionValidation => violations.length ? { ok: false, violations } : { ok: true };
+    const transitionErrorType = (value: unknown): string | undefined => { if (!value || typeof value !== 'object' || !('error' in value)) return undefined; const error = value.error; return error && typeof error === 'object' && 'type' in error && typeof error.type === 'string' ? error.type : undefined; };
+    switch (t.command) {
+        case 'complete': {
+                if (!('before' in t)) { invalid('availability', 'complete', 'before aggregate is present', undefined); return result(); }
+                if (!canCompleteGoalLifecycle(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'complete', 'before is a source for GoalLifecycle.complete', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Active') failed = checkCompleteGoalLifecycleRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'notDiscarding': 'Workflow.InvalidGoalTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.GoalLifecycle:complete:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.GoalLifecycle:complete:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'complete', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Active') { const postcondition = checkCompleteGoalLifecycleEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if ('Done' in t.result.value && t.result.value['Done'] !== undefined && ['Active'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Done'].events, [], t.before.state, 'Done', true, { file: 'model/workflow/goal-status.dt', line: 39 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'reopen': {
+                if (!('before' in t)) { invalid('availability', 'reopen', 'before aggregate is present', undefined); return result(); }
+                if (!canReopenGoalLifecycle(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'reopen', 'before is a source for GoalLifecycle.reopen', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Done') failed = checkReopenGoalLifecycleRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'afterMerge': 'Workflow.InvalidGoalTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.GoalLifecycle:reopen:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.GoalLifecycle:reopen:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'reopen', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Done') { const postcondition = checkReopenGoalLifecycleEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if ('Active' in t.result.value && t.result.value['Active'] !== undefined && ['Done'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Active'].events, [], t.before.state, 'Active', true, { file: 'model/workflow/goal-status.dt', line: 43 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+        case 'cancel': {
+                if (!('before' in t)) { invalid('availability', 'cancel', 'before aggregate is present', undefined); return result(); }
+                if (!canCancelGoalLifecycle(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'cancel', 'before is a source for GoalLifecycle.cancel', t.before); }
+                let failed: string | undefined;
+                if (t.before.state === 'Active') failed = checkCancelGoalLifecycleRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'discardAuthorized': 'Workflow.InvalidGoalTransition', 'discardIdle': 'Workflow.InvalidGoalTransition' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.GoalLifecycle:cancel:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.GoalLifecycle:cancel:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'cancel', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Active') { const postcondition = checkCancelGoalLifecycleEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if ('Cancelled' in t.result.value && t.result.value['Cancelled'] !== undefined && ['Active'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Cancelled'].events, [], t.before.state, 'Cancelled', true, { file: 'model/workflow/goal-status.dt', line: 47 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+    }
+    return result();
+}
+
 /**
  * @invariant stagePresent: stage != ""
  * @invariant targetPresent: target != ""
@@ -15144,6 +15701,46 @@ export function carriesRuleMergeApproval(answerer: string, rule: string, hasRevi
 }
 
 /**
+ * @returns "active"
+ * @see model/workflow/goal-status.dt:4
+ */
+export function initialStoredGoalStatus(): string {
+    return 'active';
+}
+
+/**
+ * @returns value == "active" ? GoalStatus.Active : value == "done" ? GoalStatus.Done : value == "cancelled" ? GoalStatus.Cancelled : GoalStatus.Unknown
+ * @see model/workflow/goal-status.dt:6
+ */
+export function storedGoalStatus(value: string): GoalStatus {
+    return ((value === 'active') ? 'Active' : ((value === 'done') ? 'Done' : ((value === 'cancelled') ? 'Cancelled' : 'Unknown')));
+}
+
+/**
+ * @returns status == GoalStatus.Active
+ * @see model/workflow/goal-status.dt:17
+ */
+export function goalIsActive(status: GoalStatus): boolean {
+    return (status === 'Active');
+}
+
+/**
+ * @returns goalIsActive(status) || status == GoalStatus.Done
+ * @see model/workflow/goal-status.dt:21
+ */
+export function goalAllowsExecutionCreation(status: GoalStatus): boolean {
+    return (goalIsActive(status) || (status === 'Done'));
+}
+
+/**
+ * @returns status != GoalStatus.Unknown && (authorized || goalIsActive(status))
+ * @see model/workflow/goal-status.dt:25
+ */
+export function goalAllowsDiscardRequest(status: GoalStatus, authorized: boolean): boolean {
+    return (!(status === 'Unknown') && (authorized || goalIsActive(status)));
+}
+
+/**
  * @returns 2
  * @see model/workflow/investigator-routing.dt:2
  */
@@ -15384,11 +15981,11 @@ export function taskActionStateDecision(action: TaskAction, state: TaskActionSta
 }
 
 /**
- * @returns runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked : !validTaskActionState(state) || hostCheckPresent || (goalStatus != "active" && goalStatus != "done") ? PlannerOverturnResult.InvalidTransition : goalDiscarding ? PlannerOverturnResult.GoalDiscarding : state.stage != TaskActionStage.Done && (goalStatus != "active" || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn || state.hold.kind == TaskActionHold.Held || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition : state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight : hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition
+ * @returns runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? PlannerOverturnResult.HostCheckBlocked : !validTaskActionState(state) || hostCheckPresent || !goalAllowsExecutionCreation(storedGoalStatus(goalStatus)) ? PlannerOverturnResult.InvalidTransition : goalDiscarding ? PlannerOverturnResult.GoalDiscarding : state.stage != TaskActionStage.Done && (!goalIsActive(storedGoalStatus(goalStatus)) || state.stage == TaskActionStage.Plan || state.stage == TaskActionStage.Withdrawn || state.hold.kind == TaskActionHold.Held || !hasJournalRoom) ? PlannerOverturnResult.InvalidTransition : state.stage != TaskActionStage.Done && unresolvedMerge ? PlannerOverturnResult.MergeInFlight : hasAnswer ? PlannerOverturnResult.Allowed : PlannerOverturnResult.InvalidTransition
  * @see model/workflow/task-actions.dt:56
  */
 export function plannerOverturnDecision(state: TaskActionState, goalStatus: string, hostCheckPresent: boolean, hostCheckRunning: boolean, hostCheckWorkflowPresent: boolean, goalDiscarding: boolean, hasJournalRoom: boolean, unresolvedMerge: boolean, hasAnswer: boolean): PlannerOverturnResult {
-    return (runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? 'HostCheckBlocked' : (((!(validTaskActionState(state)) || hostCheckPresent) || (!(goalStatus === 'active') && !(goalStatus === 'done'))) ? 'InvalidTransition' : (goalDiscarding ? 'GoalDiscarding' : ((!(state.stage === 'Done') && ((((!(goalStatus === 'active') || (state.stage === 'Plan')) || (state.stage === 'Withdrawn')) || (state.hold.kind === 'Held')) || !(hasJournalRoom))) ? 'InvalidTransition' : ((!(state.stage === 'Done') && unresolvedMerge) ? 'MergeInFlight' : (hasAnswer ? 'Allowed' : 'InvalidTransition'))))));
+    return (runningTaskActionHostCheck(hostCheckRunning, hostCheckWorkflowPresent) ? 'HostCheckBlocked' : (((!(validTaskActionState(state)) || hostCheckPresent) || !(goalAllowsExecutionCreation(storedGoalStatus(goalStatus)))) ? 'InvalidTransition' : (goalDiscarding ? 'GoalDiscarding' : ((!(state.stage === 'Done') && ((((!(goalIsActive(storedGoalStatus(goalStatus))) || (state.stage === 'Plan')) || (state.stage === 'Withdrawn')) || (state.hold.kind === 'Held')) || !(hasJournalRoom))) ? 'InvalidTransition' : ((!(state.stage === 'Done') && unresolvedMerge) ? 'MergeInFlight' : (hasAnswer ? 'Allowed' : 'InvalidTransition'))))));
 }
 
 /**
@@ -15863,11 +16460,14 @@ export function validStageChangeReason(utf16Length: number, hasNul: boolean): bo
     return ((1 <= utf16Length && utf16Length <= 256) && !(hasNul));
 }
 /** Aggregates of Workflow. */
-export type Aggregate = MergeApprovalGate | InvestigatorRouting | TaskFlow;
+export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;
 
 /** Error `type` values each command decision can return, as declared by the model. */
 export const commandErrors = {
     'MergeApprovalGate.bindMergeApproval': ['Workflow.MergeApprovalRejected'],
+    'GoalLifecycle.complete': ['Workflow.InvalidGoalTransition'],
+    'GoalLifecycle.reopen': ['Workflow.InvalidGoalTransition'],
+    'GoalLifecycle.cancel': ['Workflow.InvalidGoalTransition'],
     'InvestigatorRouting.routeDiagnosis': ['Workflow.InvalidInvestigatorRouting'],
     'TaskFlow.started': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.baseRetry': ['Workflow.InvalidTaskTransition'],
@@ -15941,6 +16541,9 @@ export const commandErrors = {
 /** Rules whose never clause each command can violate. */
 export const commandRuleRefusals = {
     'MergeApprovalGate.bindMergeApproval': [],
+    'GoalLifecycle.complete': [],
+    'GoalLifecycle.reopen': [],
+    'GoalLifecycle.cancel': [],
     'InvestigatorRouting.routeDiagnosis': [],
     'TaskFlow.started': [],
     'TaskFlow.baseRetry': [],

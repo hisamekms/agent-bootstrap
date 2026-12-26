@@ -98,6 +98,20 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   };
 };
 
+export function corruptGoalStatus(store: OrchestratorStore, goalId: string) {
+  store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      const { changes } = db
+        .query("UPDATE goals SET status = 'paused' WHERE id = ?")
+        .run(goalId);
+      assert.equal(changes, 1);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+}
+
 // 保存済みの待ち・予約・承認との revision の照合は通る破損行を作る。
 export function corruptStageCollisions(
   store: OrchestratorStore,

@@ -1,4 +1,5 @@
 import {
+  corruptGoalStatus,
   corruptStageCollisions,
   seedLegacyRetry,
   seedLegacyTaskPolicy,
@@ -3947,6 +3948,35 @@ for (const code of ["interrupted", "instruction-layer-invalid"]) {
     assert.deepEqual(store.exhaustedAgentApproval(proposal.id), { code });
   });
 }
+
+test("an integration approval refused at start returns the decision to the human", async () => {
+  using state = orchestratorFixture("lo-approval-inbox-");
+  const { store, root } = state;
+  const f = retryApprovalFixture(state);
+  const proposal = await f.proposal();
+  const { id } = store.createExecution({
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: { kind: "host" },
+    taskId: f.taskId,
+    approvalProposalId: proposal.id,
+  });
+  corruptGoalStatus(store, f.goalId);
+
+  assert.throws(() => store.startExecution(id), { code: "goal-inactive" });
+  assert.equal(store.getExecution(id)?.status, "failed");
+  assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  assert.equal(store.canRequestIntegrationApproval(proposal.id), false);
+  const item = operatorInbox(store, projectInbox({ store, target: root })).find(
+    ({ subject }) => subject.proposalId === proposal.id,
+  );
+  assert.ok(item && "answer" in item);
+  assert.partialDeepStrictEqual(item.answer, {
+    takeover: true,
+    agentFailed: { code: "invalid-goal-status" },
+  });
+  assert.equal(aiPending(item), false);
+});
 
 for (const [status, result, expectedCode] of [
   ["failed", { code: "contract-violation" }, "contract-violation"],

@@ -152,6 +152,7 @@ import {
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
 import {
+  corruptGoalStatus,
   corruptStageCollisions,
   openTestStore,
   orchestratorFixture,
@@ -170,6 +171,19 @@ import {
   fixture,
   startAdvisoryEnvironment,
 } from "./conductor-fixture.ts";
+
+test("Conductor tick audits a Goal excluded from scheduling by its invalid status", async () => {
+  using f = fixture();
+  const { store, goalId } = f;
+  corruptGoalStatus(store, goalId);
+  const rejection = () =>
+    store
+      .listEvents({ subjectId: goalId, limit: 30 })
+      .find(({ kind }) => kind === "goal.status-record-rejected");
+  assert.equal(rejection(), undefined);
+  await f.conductor().tick();
+  assert.deepEqual(rejection()?.data, { reason: "invalid-goal-status" });
+});
 
 test("a Task prepared before Workplace admission closes remains unstarted", async () => {
   let open = true;
