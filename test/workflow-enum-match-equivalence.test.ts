@@ -1,3 +1,5 @@
+// 一時的な比較テスト。match への置き換えを確かめる目的で置いている。
+// 対象の 11 関数を意図して変更するときは、このテストを削除または更新してよい。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as current from "../src/generated/domain/Workflow.ts";

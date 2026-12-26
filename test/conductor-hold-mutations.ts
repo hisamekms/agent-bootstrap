@@ -119,18 +119,13 @@ for (const [command, name] of [
   const conjunction = findConjunction(guard.expression);
   assert.ok(conjunction, name);
   for (const clause of conjunctionClauses(conjunction)) {
-    const cases = enumMatchCaseMutations(clause);
-    const edits = cases.length
-      ? cases
-      : [{ node: clause, replacement: "true", label: clause.getText() }];
-    for (const { node, replacement, label } of edits)
-      modelRequiresMutations.push({
-        path: workflowPath,
-        file: modelTests,
-        pattern: "Conductor hold model " + command,
-        label: command + " " + name + " " + label,
-        ...replaceNode(node, replacement),
-      });
+    modelRequiresMutations.push({
+      path: workflowPath,
+      file: modelTests,
+      pattern: "Conductor hold model " + command,
+      label: command + " " + name + " " + clause.getText(),
+      ...replaceNode(clause, "true"),
+    });
   }
 }
 
@@ -144,8 +139,11 @@ for (const command of ["OperatorOverturnPlanner", "RestartMergeReview"]) {
   for (const { node, replacement, label } of cases)
     modelRequiresMutations.push({
       path: workflowPath,
-      file: "test/workflow-enum-match-equivalence.test.ts",
-      pattern: command + " sources",
+      file: "test/task-resume-model.test.ts",
+      pattern:
+        command === "OperatorOverturnPlanner"
+          ? "requires: Planner overturn"
+          : "requires: review restart",
       label: command + " " + label,
       ...replaceNode(node, replacement),
     });

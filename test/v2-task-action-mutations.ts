@@ -140,12 +140,21 @@ const mutations = tree.statements
       ...condition,
       name,
     }));
-  });
+  })
+  // taskActionReviewReady は taskActionAllowed からだけ呼ばれ、そこで先に
+  // validTaskActionState が stage Unknown を退けるため、この case の除去は等価になる。
+  .filter(
+    ({ name, label }) =>
+      !(name === "taskActionReviewReady" && label === "case 'Unknown'"),
+  );
 assert.ok(mutations.length > 0, "No Task action conditions found");
+assert.ok(
+  mutations.some(({ label }) => label?.startsWith("case '")),
+  "No Task action enum case mutations found",
+);
 
 const mutationIndex = "AB_TASK_ACTION_MUTATION_INDEX";
 const tests = [
-  "test/workflow-enum-match-equivalence.test.ts",
   "test/v2-task-action-rules-equivalence.test.ts",
   "test/local-orchestrator-v2-task-action-rules.test.ts",
   "test/task-resume-model.test.ts",

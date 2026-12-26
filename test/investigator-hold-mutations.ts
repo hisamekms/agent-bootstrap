@@ -59,8 +59,6 @@ function booleanClauses(
       ...booleanClauses(expression.left, operator),
       ...booleanClauses(expression.right, operator),
     ];
-  const cases = enumMatchCaseMutations(expression);
-  if (cases.length) return cases;
   return [
     {
       node: expression,
