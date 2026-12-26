@@ -228,10 +228,13 @@ context Workflow {
     match (deadline) {
       Missing => RecoverableStopDecision.UnverifiedResume,
       At { deadlineMs } => recoveryDeadlinePassed(nowMs, deadlineMs) ? RecoverableStopDecision.DeadlineExpired :
-        family == RecoveryCodeFamily.Timed && hasHostResponse && retryAtMs != null &&
-          (code == "transient-stage-retry" || (nowMs != null && nowMs < retryAtMs && retryAtMs < deadlineMs)) ? RecoverableStopDecision.Recoverable :
-        family == RecoveryCodeFamily.Outage && hasOutageEvent ? RecoverableStopDecision.Recoverable :
-        RecoverableStopDecision.UnverifiedResume,
+        match (family) {
+          Timed => hasHostResponse && retryAtMs != null &&
+            (code == "transient-stage-retry" || (nowMs != null && nowMs < retryAtMs && retryAtMs < deadlineMs)) ?
+              RecoverableStopDecision.Recoverable : RecoverableStopDecision.UnverifiedResume,
+          Outage => hasOutageEvent ? RecoverableStopDecision.Recoverable : RecoverableStopDecision.UnverifiedResume,
+          Other => RecoverableStopDecision.UnverifiedResume
+        },
       Invalid => RecoverableStopDecision.DeadlineExpired
     }
   }

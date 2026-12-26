@@ -19,11 +19,18 @@ context Workflow {
   }
 
   function goalAllowsExecutionCreation(status: GoalStatus): Bool {
-    goalIsActive(status) || status == GoalStatus.Done
+    match (status) {
+      Active | Done => true,
+      Cancelled | Unknown => false
+    }
   }
 
   function goalAllowsDiscardRequest(status: GoalStatus, authorized: Bool): Bool {
-    status != GoalStatus.Unknown && (authorized || goalIsActive(status))
+    match (status) {
+      Active => true,
+      Done | Cancelled => authorized,
+      Unknown => false
+    }
   }
 
   error InvalidGoalTransition

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 type Edit = { start: number; before: string; after: string };
@@ -47,7 +48,7 @@ function findEdit(path: string, before: string, after: string): Edit {
 function booleanClauses(
   expression: ts.Expression,
   operator: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken,
-): ts.Expression[] {
+): { node: ts.Node; replacement: string; label: string }[] {
   while (ts.isParenthesizedExpression(expression))
     expression = expression.expression;
   if (
@@ -58,7 +59,14 @@ function booleanClauses(
       ...booleanClauses(expression.left, operator),
       ...booleanClauses(expression.right, operator),
     ];
-  return [expression];
+  return [
+    {
+      node: expression,
+      label: expression.getText(),
+      replacement:
+        operator === ts.SyntaxKind.AmpersandAmpersandToken ? "true" : "false",
+    },
+  ];
 }
 
 function modelMutations() {
@@ -111,7 +119,7 @@ function modelMutations() {
   assert.ok(
     sourceGuard && ts.isReturnStatement(sourceGuard) && sourceGuard.expression,
   );
-  for (const clause of booleanClauses(
+  for (const { node, replacement, label } of booleanClauses(
     sourceGuard.expression,
     ts.SyntaxKind.AmpersandAmpersandToken,
   ))
@@ -119,8 +127,8 @@ function modelMutations() {
       path: workflow,
       test: "model",
       pattern: "investigator hold model HoldRepeatedInvestigatorCause",
-      label: "investigator source guard " + clause.getText(),
-      ...edit(clause, "true"),
+      label: "investigator source guard " + label,
+      ...edit(node, replacement),
     });
   const protectedGuard = functions.get("recoveryHoldProtected")?.statements[0];
   assert.ok(
@@ -128,7 +136,7 @@ function modelMutations() {
       ts.isReturnStatement(protectedGuard) &&
       protectedGuard.expression,
   );
-  for (const clause of booleanClauses(
+  for (const { node, replacement, label } of booleanClauses(
     protectedGuard.expression,
     ts.SyntaxKind.BarBarToken,
   ))
@@ -136,8 +144,22 @@ function modelMutations() {
       path: workflow,
       test: "model",
       pattern: "investigator hold model HoldBlockedHostCheck",
-      label: "protected recovery hold " + clause.getText(),
-      ...edit(clause, "false"),
+      label: "protected recovery hold " + label,
+      ...edit(node, replacement),
+    });
+  const blockedHold = functions.get("blockedHostCheckHold")?.statements[0];
+  assert.ok(
+    blockedHold && ts.isReturnStatement(blockedHold) && blockedHold.expression,
+  );
+  const cases = enumMatchCaseMutations(blockedHold.expression, () => "''");
+  assert.ok(cases.length);
+  for (const { node, replacement, label } of cases)
+    mutations.push({
+      path: workflow,
+      test: "model",
+      pattern: "investigator hold model HoldBlockedHostCheck",
+      label: "blocked Host Check hold " + label,
+      ...edit(node, replacement),
     });
   return mutations;
 }

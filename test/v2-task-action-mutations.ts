@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 
 declare const Bun: {
   plugin(options: {
@@ -25,7 +26,12 @@ const workflow = fileURLToPath(
   new URL("../src/generated/domain/Workflow.ts", import.meta.url),
 );
 const source = readFileSync(workflow, "utf8");
-const tree = ts.createSourceFile(workflow, source, ts.ScriptTarget.Latest);
+const tree = ts.createSourceFile(
+  workflow,
+  source,
+  ts.ScriptTarget.Latest,
+  true,
+);
 
 function logicalExpression(node: ts.Expression) {
   if (
@@ -41,13 +47,50 @@ function withoutParens(node: ts.Expression) {
   return node;
 }
 
-type Condition = { node: ts.Expression; replacement: boolean };
+type Condition = {
+  node: ts.Node;
+  replacement: boolean | string;
+  label?: string;
+};
 
 function* conditions(
   expression: ts.Expression,
   replacement = true,
 ): Generator<Condition> {
   const node = withoutParens(expression);
+  const cases = enumMatchCaseMutations(node);
+  if (cases.length) {
+    for (const {
+      node: block,
+      label,
+      result,
+      replaceResult,
+      replacement,
+    } of cases) {
+      yield { node: block, label, replacement };
+      if (!logicalExpression(withoutParens(result))) continue;
+      for (const clause of conditions(result)) {
+        const before = source.slice(
+          result.getStart(tree),
+          clause.node.getStart(tree),
+        );
+        const after = source.slice(clause.node.getEnd(), result.getEnd());
+        // 旧式では外側の論理演算子が置換の真偽を決めていた。
+        // match の枝に移した条件は両方の真偽値で検査する。
+        const values =
+          typeof clause.replacement === "boolean"
+            ? [clause.replacement, !clause.replacement]
+            : [clause.replacement];
+        for (const value of values)
+          yield {
+            node: block,
+            label: `${label}: ${clause.label ?? clause.node.getText(tree)} → ${value}`,
+            replacement: replaceResult(before + String(value) + after),
+          };
+      }
+    }
+    return;
+  }
   const logical = logicalExpression(node);
   if (ts.isConditionalExpression(node)) {
     // match の生成結果では、残りの枝が同じ真偽値を返すことがある。
@@ -97,8 +140,18 @@ const mutations = tree.statements
       ...condition,
       name,
     }));
-  });
+  })
+  // taskActionReviewReady は taskActionAllowed からだけ呼ばれ、そこで先に
+  // validTaskActionState が stage Unknown を退けるため、この case の除去は等価になる。
+  .filter(
+    ({ name, label }) =>
+      !(name === "taskActionReviewReady" && label === "case 'Unknown'"),
+  );
 assert.ok(mutations.length > 0, "No Task action conditions found");
+assert.ok(
+  mutations.some(({ label }) => label?.startsWith("case '")),
+  "No Task action enum case mutations found",
+);
 
 const mutationIndex = "AB_TASK_ACTION_MUTATION_INDEX";
 const tests = [
@@ -122,11 +175,14 @@ if (import.meta.main) {
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
 
   let detected = 0;
-  for (const [index, { node, replacement, name }] of mutations.entries()) {
+  for (const [
+    index,
+    { node, replacement, name, label: caseLabel },
+  ] of mutations.entries()) {
     process.env[mutationIndex] = String(index);
     const run = runTests(["--bail=1", "--preload", import.meta.filename]);
     const output = run.stdout + run.stderr;
-    const label = `${name}: ${node.getText(tree)} → ${replacement}`;
+    const label = `${name}: ${caseLabel ?? `${node.getText(tree)} → ${replacement}`}`;
     if (run.status === 1 && /\bAssertionError\b/.test(output)) {
       detected++;
       console.log(`FAILS AS EXPECTED ${label}`);

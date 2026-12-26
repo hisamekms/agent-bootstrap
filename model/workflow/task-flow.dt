@@ -173,9 +173,11 @@ context Workflow {
     command operatorOverturnPlanner(maxRetries: Int, source: PlannerOverturnSource)
       Implement | Check | AiReview | HumanReview | MergeQueue -> Implement
       requires authorizedSource {
-        source == PlannerOverturnSource.Immediate ? !taskIsHeld(hold) :
-        source == PlannerOverturnSource.Pending ? hold == plannerOverturnPendingHold() :
-        source == PlannerOverturnSource.Boundary && operatorResumeHoldAllowed(hold, false, true) && hold != "check-approval-required"
+        match (source) {
+          Immediate => !taskIsHeld(hold),
+          Pending => hold == plannerOverturnPendingHold(),
+          Boundary => operatorResumeHoldAllowed(hold, false, true) && hold != "check-approval-required"
+        }
       } else InvalidTaskTransition
       changes roundTrips = nextTaskRoundTrip(before.roundTrips), hold = taskRetryHold(before.roundTrips, maxRetries)
 
@@ -280,7 +282,10 @@ context Workflow {
 
     command restartMergeReview(source: MergeReviewRestart, checksCurrent: Bool, reviewRulesChanged: Bool) {
       requires restartableHold {
-        source == MergeReviewRestart.OperatorResume ? hold == "approval-stale" : source == MergeReviewRestart.ApprovalInvalidated && !taskIsHeld(hold)
+        match (source) {
+          OperatorResume => hold == "approval-stale",
+          ApprovalInvalidated => !taskIsHeld(hold)
+        }
       } else InvalidTaskTransition
       outcome recheck: MergeQueue -> Check
         select { !checksCurrent || reviewRulesChanged }
@@ -643,8 +648,11 @@ context Workflow {
 
   enum HostCheckBlock { Interrupted Tampered Fault }
   function blockedHostCheckHold(block: HostCheckBlock): String {
-    block == HostCheckBlock.Interrupted ? "host-check-interrupted" :
-    block == HostCheckBlock.Tampered ? "host-check-tampered" : "host-check-fault"
+    match (block) {
+      Interrupted => "host-check-interrupted",
+      Tampered => "host-check-tampered",
+      Fault => "host-check-fault"
+    }
   }
 
   function maxRevisions(): Int { 6 }
