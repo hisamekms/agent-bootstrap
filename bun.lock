@@ -18,7 +18,7 @@
       },
       "devDependencies": {
         "@types/node": "^24.0.0",
-        "domaintrail": "0.19.0",
+        "domaintrail": "0.20.0",
         "fast-check": "4.11.1",
         "oxlint": "^1.67.0",
         "stylelint": "^18.2.0",
@@ -127,7 +127,7 @@
 
     "css-tree": ["css-tree@3.2.1", "", { "dependencies": { "mdn-data": "2.27.1", "source-map-js": "^1.2.1" } }, "sha512-X7sjQzceUhu1u7Y/ylrRZFU2FS6LRiFVp6rKLPg23y3x3c3DOKAwuXGDp+PAGjh6CSnCjYeAul8pcT8bAl+lSA=="],
 
-    "domaintrail": ["domaintrail@0.19.0", "", { "dependencies": { "chokidar": "6.0.1", "commander": "15.1.0", "elkjs": "0.12.1", "ignore": "7.0.14", "langium": "4.5.0", "picomatch": "4.0.7", "vscode-languageserver": "11.0.2", "ws": "8.23.2" }, "peerDependencies": { "fast-check": "^4.0.0" }, "optionalPeers": ["fast-check"], "bin": { "dt": "dist/dt.js", "domaintrail": "dist/dt.js" } }, "sha512-Igqo0TXswH9TaS1a0hY2hZ82GTWFUo5sEQa9U0I5Bxh75hpnKef7Or0F9yCW826ElxHNOgvQij+bvOxFjWfxKA=="],
+    "domaintrail": ["domaintrail@0.20.0", "", { "dependencies": { "chokidar": "6.0.1", "commander": "15.1.0", "elkjs": "0.12.1", "ignore": "7.0.14", "langium": "4.5.0", "picomatch": "4.0.7", "vscode-languageserver": "11.0.2", "ws": "8.23.2" }, "peerDependencies": { "fast-check": "^4.0.0" }, "optionalPeers": ["fast-check"], "bin": { "dt": "dist/dt.js", "domaintrail": "dist/dt.js" } }, "sha512-Wh1jZgMBhmqH9tchCk8esOXScu3wq8U3luOEfEgClhm15GFcbuxQK+uBd2aSJ0lpj6n07AhBFPKgNcBMnBYWZQ=="],
 
     "elkjs": ["elkjs@0.12.1", "", {}, "sha512-IhMYKHE4S2vtx0QrhBP3lYOIKDeIiJXBrdq9MGYkuB8ZHqhrBnHNfSUndjXFewrX1CPK8chwq+2NA0K0hliYuw=="],
 
