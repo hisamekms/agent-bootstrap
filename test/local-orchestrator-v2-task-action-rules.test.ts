@@ -6,6 +6,7 @@ import {
   v2TaskActionDecision,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
+  plannerOverturnError,
   type V2TaskAction,
 } from "../src/local-orchestrator/v2-task-action-rules.ts";
 
@@ -467,6 +468,184 @@ for (const [holdReason, withoutBoundary, withBoundary] of [
     assert.deepEqual(
       [resumableV2Hold(state), resumableV2Hold(state, true)],
       [withoutBoundary === null, withBoundary === null],
+    );
+  });
+}
+
+test("Task state decisions reject malformed holds and unknown stages", () => {
+  for (const [stage, holdReason] of [
+    ["unrecognized-stage" as never, null],
+    ["implement", {} as unknown as string],
+  ] as const) {
+    assert.equal(
+      v2TaskActionStateError("withdraw", {
+        ...stateFacts,
+        state: { stage, holdReason, revision: 4 },
+      }),
+      invalid,
+      `${stage} / ${holdReason}`,
+    );
+  }
+  assert.equal(
+    v2TaskActionStateError("rebuild", {
+      ...stateFacts,
+      state: { stage: "plan", holdReason: null, revision: 4 },
+    }),
+    invalid,
+  );
+  assert.equal(
+    v2TaskActionStateError("withdraw", {
+      ...stateFacts,
+      state: { stage: "plan", holdReason: null, revision: 4 },
+    }),
+    null,
+  );
+});
+
+test("Resume rejects an unknown Task stage even when its hold is resumable", () => {
+  assert.equal(
+    v2TaskActionDecision("resume", {
+      ...actionFacts,
+      state: {
+        stage: "unrecognized-stage" as never,
+        holdReason: "collision-limit",
+        prNumber: null,
+      },
+    }),
+    invalid,
+  );
+  assert.equal(
+    resumableV2Hold({
+      stage: "unrecognized-stage" as never,
+      holdReason: "collision-limit",
+    }),
+    false,
+  );
+});
+
+test("review actions are unavailable before HumanReview and MergeQueue", () => {
+  for (const stage of [
+    "plan",
+    "implement",
+    "check",
+    "ai-review",
+    "done",
+    "withdrawn",
+  ] as const) {
+    assert.equal(
+      v2TaskActionDecision("approve", {
+        ...actionFacts,
+        state: { stage, holdReason: null, prNumber: 1 },
+        publishReady: true,
+      }),
+      invalid,
+      stage,
+    );
+  }
+});
+
+test("Rebuild never resolves an observed merged-unbound hold", () => {
+  assert.equal(
+    v2TaskActionDecision("rebuild", {
+      ...actionFacts,
+      state: { ...heldForMerge, prNumber: null },
+      heldMergeObserved: true,
+    }),
+    invalid,
+  );
+});
+
+test("Rebuild is allowed from an ordinary nonterminal Task state", () => {
+  assert.equal(
+    v2TaskActionDecision("rebuild", {
+      ...actionFacts,
+      state: { stage: "implement", holdReason: null, prNumber: null },
+    }),
+    null,
+  );
+});
+
+const plannerFacts = {
+  state: { stage: "implement", holdReason: null },
+  goalStatus: "active",
+  hostCheck: null,
+  goalDiscarding: false,
+  hasJournalRoom: true,
+  unresolvedMerge: false,
+  hasAnswer: true,
+} as const;
+
+const plannerOverturnCases = [
+  [
+    "a running v2 Host Check",
+    { hostCheck: { status: "running", workflow: "v2" } },
+    "host-check-blocked",
+  ],
+  [
+    "an unknown stage",
+    { state: { stage: "unrecognized-stage" as never, holdReason: null } },
+    invalid,
+  ],
+  [
+    "an invalid hold",
+    { state: { stage: "implement", holdReason: "" } },
+    invalid,
+  ],
+  [
+    "a non-running Host Check",
+    { hostCheck: { status: "interrupted", workflow: "v2" } },
+    invalid,
+  ],
+  ["a cancelled Goal", { goalStatus: "cancelled" }, invalid],
+  ["a discarding Goal", { goalDiscarding: true }, discarding],
+  [
+    "a completed Task in a completed Goal",
+    { state: { stage: "done", holdReason: null }, goalStatus: "done" },
+    null,
+  ],
+  [
+    "a completed Task in a cancelled Goal",
+    { state: { stage: "done", holdReason: null }, goalStatus: "cancelled" },
+    invalid,
+  ],
+  [
+    "an active Task in a completed Goal",
+    { state: { stage: "implement", holdReason: null }, goalStatus: "done" },
+    invalid,
+  ],
+  [
+    "a completed Task with an unresolved merge",
+    {
+      state: { stage: "done", holdReason: null },
+      goalStatus: "done",
+      unresolvedMerge: true,
+    },
+    null,
+  ],
+  [
+    "a Task still in Plan",
+    { state: { stage: "plan", holdReason: null } },
+    invalid,
+  ],
+  [
+    "a withdrawn Task",
+    { state: { stage: "withdrawn", holdReason: null } },
+    invalid,
+  ],
+  [
+    "a held Task",
+    { state: { stage: "implement", holdReason: "collision-limit" } },
+    invalid,
+  ],
+  ["a full journal", { hasJournalRoom: false }, invalid],
+  ["a merge already in flight", { unresolvedMerge: true }, "merge-in-flight"],
+  ["no Planner answer", { hasAnswer: false }, invalid],
+] as const;
+for (const [name, overrides, expected] of plannerOverturnCases) {
+  test(`Planner overturn / ${name}`, () => {
+    assert.equal(
+      plannerOverturnError({ ...plannerFacts, ...overrides }),
+      expected,
     );
   });
 }
