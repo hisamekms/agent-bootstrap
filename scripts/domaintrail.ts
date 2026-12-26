@@ -67,7 +67,7 @@ function generate(project: string, temp: string): number {
   const model = dt(project, temp, ["show", "--all", "--format", "json"], true);
   if (model.status !== 0) return model.status;
   const snapshot = JSON.parse(model.stdout) as ModelShow;
-  if (snapshot.show !== "all" || snapshot.schemaVersion !== 1)
+  if (snapshot.show !== "all" || snapshot.schemaVersion !== 2)
     throw new Error("Unexpected DomainTrail whole-model JSON format");
   const workflow = snapshot.contexts.find(
     (context) => context.name === "Workflow",
