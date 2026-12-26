@@ -384,6 +384,48 @@ test("v2 Task registration requires the Executor actor", () => {
   );
 });
 
+for (const [stage, runnable] of [
+  ["plan", true],
+  ["implement", true],
+  ["check", true],
+  ["ai-review", true],
+  ["human-review", false],
+  ["merge-queue", false],
+  ["done", false],
+  ["withdrawn", false],
+] as const) {
+  test(`Conductor starts ${stage} only when eligible and unheld`, () => {
+    using fixture = orchestratorFixture("conductor-stage-");
+    const { store } = fixture;
+    const { first } = registerV2Task(store);
+    const staged = store.transitionV2Task(first.id, 0, {
+      stage,
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+      holdReason: null,
+    });
+    assert.equal(staged?.stage, stage);
+    assert.ok(staged);
+    assert.equal(
+      store.nextStartableV2Task()?.taskId,
+      runnable ? first.id : undefined,
+    );
+    assert.equal(store.beginV2Stage(first.id, staged.revision), runnable);
+    if (runnable) {
+      const held = store.transitionV2Task(first.id, staged.revision, {
+        stage,
+        reason: "hold",
+        holdReason: "needs-scope",
+      });
+      assert.equal(held?.holdReason, "needs-scope");
+      assert.ok(held);
+      assert.equal(store.nextStartableV2Task(), null);
+      assert.equal(store.beginV2Stage(first.id, held.revision), false);
+    }
+  });
+}
+
 test("the earliest nonterminal Task blocks later Tasks and terminal stages leave Goal completion to the Planner", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;
