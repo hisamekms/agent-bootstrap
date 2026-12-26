@@ -18918,6 +18918,14 @@ for (const stage of [
           },
         })!;
         if (terminal) {
+          let outageProbeGoalChecks = 0;
+          if (outage) {
+            const goalDependencies = f.store.goalDependencies.bind(f.store);
+            f.store.goalDependencies = (goalId) => {
+              if (goalId === f.goalId) outageProbeGoalChecks++;
+              return goalDependencies(goalId);
+            };
+          }
           const sibling = registerFixtureTask(f, f.goalId, "Healthy Task");
           if (outage)
             f.store.workflowWrite((_db, audit) =>
@@ -18943,6 +18951,7 @@ for (const stage of [
               holdReason: outage ? "host-network-outage" : null,
             });
             assert.equal(f.store.workflowRead(latestHostOutageProbe), null);
+            if (outage) assert.equal(outageProbeGoalChecks, 0);
             assert.deepEqual(
               recoveryEvents(f, "task.recovery-wait-finished"),
               [],

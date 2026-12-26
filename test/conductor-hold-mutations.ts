@@ -139,10 +139,30 @@ function collectCalls(node: ts.Node) {
   node.forEachChild(collectCalls);
 }
 runtime.forEachChild(collectCalls);
+// Recovery entry points are covered by automatic-resume-mutations; keep this
+// harness focused on the conductor commands listed below.
+const conductorCommands = new Set([
+  "holdRecoveryDeadline",
+  "holdAdvisoryBoundary",
+  "holdConductorError",
+  "holdEnvironmentResolution",
+  "actorFailed",
+  "holdScopeHandoff",
+  "holdRecoveryLimit",
+  "holdPlannerQuestion",
+]);
+const conductorCalls = calls.filter(
+  (call) =>
+    ts.isPropertyAccessExpression(call.expression) &&
+    conductorCommands.has(call.expression.name.text),
+);
 // In source order, exercise the public entry point that reaches each command.
 const cases = [
   ["holdRecoveryDeadline", "expired waiting rate-limited"],
-  ["holdAdvisoryBoundary", "advisory at Check new-finding"],
+  [
+    "holdAdvisoryBoundary",
+    "automatic resume parity: advisory at Check new-finding",
+  ],
   ["holdConductorError", "missing-base"],
   ["holdEnvironmentResolution", "resolution-base-config"],
   ["actorFailed", "check-config"],
@@ -159,8 +179,8 @@ const cases = [
   ["holdRecoveryLimit", "flaky-budget"],
   ["holdPlannerQuestion", "planner-config"],
 ] as const;
-assert.equal(calls.length, cases.length);
-const wrongCommandMutations = calls.map((call, index): Mutation => {
+assert.equal(conductorCalls.length, cases.length);
+const wrongCommandMutations = conductorCalls.map((call, index): Mutation => {
   const [command, scenario] = cases[index]!;
   assert.equal(call.expression.getText(), "taskFlowFromAnyState." + command);
   return {
@@ -286,8 +306,12 @@ const runtimeMutations: Mutation[] = [
     path: runtimePath,
     pattern: "conductor hold probe difference",
     label: "probe rejection is raised before restoring the recovery hold",
-    before: "          holdRejected = turn.holdRejected = true;",
-    after: "          throw error;",
+    before: `        } catch (error) {
+          if (!(error instanceof ConductorHoldRejected)) throw error;
+          holdRejected = turn.holdRejected = true;`,
+    after: `        } catch (error) {
+          if (!(error instanceof ConductorHoldRejected)) throw error;
+          throw error;`,
   },
   {
     path: runtimePath,
@@ -342,8 +366,10 @@ const runtimeMutations: Mutation[] = [
     path: "src/local-orchestrator/workflow-store.ts",
     pattern: "conductor hold terminal wait difference",
     label: "a rejected saved wait is eligible again after reopening the store",
-    before: "AND e.kind = 'task.hold-command-rejected'",
-    after: "AND e.kind = 'task.recovery-wait-finished'",
+    before: `AND e.kind = 'task.hold-command-rejected'
+      AND (json_extract(e.data, '$.revision') = \${revision}`,
+    after: `AND e.kind = 'task.recovery-wait-finished'
+      AND (json_extract(e.data, '$.revision') = \${revision}`,
   },
 ];
 const mutations = [
