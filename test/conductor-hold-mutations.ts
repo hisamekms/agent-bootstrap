@@ -8,6 +8,7 @@ import {
   recoveryHoldCases,
   runConductorHoldTests,
 } from "./conductor-hold-process.ts";
+import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 import { preloadStoreHoldSource as preloadSource } from "./v2-store-hold-process.ts";
 
 const workflowPath = "src/generated/domain/Workflow.ts";
@@ -117,13 +118,36 @@ for (const [command, name] of [
   assert.ok(guard, name);
   const conjunction = findConjunction(guard.expression);
   assert.ok(conjunction, name);
-  for (const clause of conjunctionClauses(conjunction))
+  for (const clause of conjunctionClauses(conjunction)) {
+    const cases = enumMatchCaseMutations(clause);
+    const edits = cases.length
+      ? cases
+      : [{ node: clause, replacement: "true", label: clause.getText() }];
+    for (const { node, replacement, label } of edits)
+      modelRequiresMutations.push({
+        path: workflowPath,
+        file: modelTests,
+        pattern: "Conductor hold model " + command,
+        label: command + " " + name + " " + label,
+        ...replaceNode(node, replacement),
+      });
+  }
+}
+
+for (const command of ["OperatorOverturnPlanner", "RestartMergeReview"]) {
+  const guard = functions
+    .get(`check${command}TaskFlowRequires`)
+    ?.body?.statements.find(ts.isIfStatement);
+  assert.ok(guard && ts.isPrefixUnaryExpression(guard.expression), command);
+  const cases = enumMatchCaseMutations(guard.expression.operand);
+  assert.ok(cases.length, command);
+  for (const { node, replacement, label } of cases)
     modelRequiresMutations.push({
       path: workflowPath,
-      file: modelTests,
-      pattern: "Conductor hold model " + command,
-      label: command + " " + name + " " + clause.getText(),
-      ...replaceNode(clause, "true"),
+      file: "test/workflow-enum-match-equivalence.test.ts",
+      pattern: command + " sources",
+      label: command + " " + label,
+      ...replaceNode(node, replacement),
     });
 }
 
