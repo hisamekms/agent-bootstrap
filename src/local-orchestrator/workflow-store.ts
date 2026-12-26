@@ -5,6 +5,15 @@ import {
   v2GoalDiscardOrigin,
   v2GoalDiscardAuthorized,
 } from "./goal-discard-store.ts";
+import {
+  activeGoalStatusSql,
+  goalLifecycle,
+  goalStatusRejected,
+  readGoalStatus,
+  restoreGoalLifecycle,
+  storedGoalStatus,
+  validateStoredGoalStatus,
+} from "./goal-status.ts";
 import type { ReviewAutoMerge, ReviewTier } from "./review-tier.ts";
 import type {
   BaseEnforcement,
@@ -318,6 +327,7 @@ type WorkflowEvent =
   | "goal.workflow-set"
   | "goal.discard-authorized"
   | "goal.status"
+  | typeof goalStatusRejected
   | "goal.v2-completed"
   | "goal.v2-held"
   | "goal.boundary-hold-clear-authorized"
@@ -1401,7 +1411,7 @@ export function waitingV2TaskIds(db: Connection) {
   return db
     .query<{ taskId: string }>(
       `SELECT s.task_id AS taskId FROM task_stages s
-      JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
+      JOIN goals g ON g.id = s.goal_id AND ${activeGoalStatusSql("g.status")}
       WHERE s.hold_reason IN ('transient-stage-retry', 'rate-limit', 'rate-limited', 'host-network-outage')
         AND NOT ${v2GoalDiscardAuthorized("g.id")}
       ORDER BY s.updated_at, s.task_id`,
@@ -2701,7 +2711,7 @@ function firstV2Tasks() {
     JOIN tasks AS t ON t.id = s.task_id
     JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
-    WHERE g.status = 'active' AND t.status = 'registered'
+    WHERE ${activeGoalStatusSql("g.status")} AND t.status = 'registered'
       AND NOT ${v2GoalDiscardAuthorized("g.id")}
       AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR ((
         SELECT COUNT(*) FROM slots AS sibling
@@ -2882,6 +2892,9 @@ export function beginV2Stage(
     task.revision !== count(revision)
   )
     return false;
+  const goal = readGoalStatus(db, task.goalId);
+  if (goal && !validateStoredGoalStatus(db, audit, task.goalId, goal.status))
+    return false;
   if (!isStartableV2Task(db, taskId, maxActiveTasksPerGoal)) return false;
   audit.append("task.stage-started", "task", taskId, {
     stage: task.stage,
@@ -2998,15 +3011,25 @@ export function finalizeV2GoalDiscard(
   if (!origin) return;
   for (const { id: runId } of runningTerminalTaskChecks(db, goalId))
     finishCheckRun(db, audit, { runId, status: "interrupted" });
+  const goal = readGoalStatus(db, goalId);
+  if (goal && !validateStoredGoalStatus(db, audit, goalId, goal.status)) return;
+  const lifecycle = goal && restoreGoalLifecycle(goalId, goal.status);
+  if (!lifecycle) return;
+  const idle = db
+    .query(`SELECT 1 FROM goals g WHERE g.id = ? AND ${discardIdle}`)
+    .get(goalId);
+  const cancelled = goalLifecycle.cancel(lifecycle, {
+    authorized: Boolean(origin),
+    idle: idle !== null,
+  });
+  if (!cancelled.ok) return;
+  const status = storedGoalStatus(cancelled.value.Cancelled.aggregate.state);
   const { changes } = db
-    .query(
-      `UPDATE goals AS g SET status = 'cancelled'
-      WHERE g.id = ? AND g.status = 'active' AND ${discardIdle}`,
-    )
-    .run(goalId);
+    .query("UPDATE goals SET status = ? WHERE id = ?")
+    .run(status, goalId);
   if (changes)
     audit.append("goal.status", "goal", goalId, {
-      status: "cancelled",
+      status,
       workflow: "v2",
       discarded: true,
       origin: JSON.parse(origin),

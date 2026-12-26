@@ -28,6 +28,7 @@ export interface Options extends Generation {
 export interface Implementation {
     readonly make?: { readonly MergeApprovalId?: Workflow.MakeMergeApprovalId; readonly TaskId?: Workflow.MakeTaskId; readonly GoalId?: Workflow.MakeGoalId; readonly HoldCode?: Workflow.MakeHoldCode; readonly BranchName?: Workflow.MakeBranchName; readonly CommitId?: Workflow.MakeCommitId; readonly Digest64?: Workflow.MakeDigest64; readonly JournalAttempt?: Workflow.MakeJournalAttempt };
     readonly MergeApprovalGate?: Workflow.MergeApprovalGateCommands;
+    readonly GoalLifecycle?: Workflow.GoalLifecycleCommands;
     readonly TaskFlow?: Workflow.TaskFlowCommands;
 }
 
@@ -48,6 +49,21 @@ export const MergeApprovalGateModelSpec: testing.ModelBasedSpec<Workflow.MergeAp
     aggregateOf: (result) => { if (!result.ok) throw new Error('Cannot extract an aggregate from an error result'); const outcome = Object.values(result.value).find((value) => 'aggregate' in value); if (!outcome) throw new Error('Successful result has no aggregate outcome'); return outcome.aggregate; },
     eventsOf: (result) => result.ok ? Object.values(result.value).flatMap((outcome) => 'events' in outcome ? Object.values(outcome.events).flatMap((event) => Array.isArray(event) ? event : [event]) : []) : [],
     validate: (transition) => Workflow.validateMergeApprovalGateTransition(transition),
+    equal: (a, b) => testing.deepEqual(a, b),
+};
+
+/** Model-based transition spec for GoalLifecycle, composed from the generated contracts and arbitraries. */
+export const GoalLifecycleModelSpec: testing.ModelBasedSpec<Workflow.GoalLifecycle, Workflow.GoalLifecycle['id'], ReturnType<typeof Workflow.validateGoalLifecycleTransition>, { complete: Workflow.CompleteGoalLifecycleParams; reopen: Workflow.ReopenGoalLifecycleParams; cancel: Workflow.CancelGoalLifecycleParams }, NonNullable<Parameters<typeof Workflow.validateGoalLifecycleTransition>[1]>, Workflow.GoalLifecycleTransition> = {
+    aggregate: 'Workflow.GoalLifecycle',
+    states: ['Active', 'Done', 'Cancelled'],
+    commands: { complete: { create: false, kind: 'transition', sourceStates: ['Active'], outcomes: [{ name: 'Done', targetState: 'Done', sourceStates: ['Active'], checkIds: { requires: ['Workflow.GoalLifecycle:complete:requires:notDiscarding'], ensures: ['Workflow.GoalLifecycle:complete->Done.unchanged.id'], invariant: [] } }], checkIds: { requires: ['Workflow.GoalLifecycle:complete:requires:notDiscarding'], choice: [], ensures: ['Workflow.GoalLifecycle:complete->Done.unchanged.id'], invariant: [] }, params: arbitraries().CompleteGoalLifecycleParams, available: (aggregate) => aggregate !== undefined && Workflow.canCompleteGoalLifecycle(aggregate), requires: (aggregate, params, _checks) => aggregate === undefined || !Workflow.canCompleteGoalLifecycle(aggregate) ? undefined : Workflow.checkCompleteGoalLifecycleRequires(aggregate, params), }, reopen: { create: false, kind: 'transition', sourceStates: ['Done'], outcomes: [{ name: 'Active', targetState: 'Active', sourceStates: ['Done'], checkIds: { requires: ['Workflow.GoalLifecycle:reopen:requires:afterMerge'], ensures: ['Workflow.GoalLifecycle:reopen->Active.unchanged.id'], invariant: [] } }], checkIds: { requires: ['Workflow.GoalLifecycle:reopen:requires:afterMerge'], choice: [], ensures: ['Workflow.GoalLifecycle:reopen->Active.unchanged.id'], invariant: [] }, params: arbitraries().ReopenGoalLifecycleParams, available: (aggregate) => aggregate !== undefined && Workflow.canReopenGoalLifecycle(aggregate), requires: (aggregate, params, _checks) => aggregate === undefined || !Workflow.canReopenGoalLifecycle(aggregate) ? undefined : Workflow.checkReopenGoalLifecycleRequires(aggregate, params), }, cancel: { create: false, kind: 'transition', sourceStates: ['Active'], outcomes: [{ name: 'Cancelled', targetState: 'Cancelled', sourceStates: ['Active'], checkIds: { requires: ['Workflow.GoalLifecycle:cancel:requires:discardAuthorized', 'Workflow.GoalLifecycle:cancel:requires:discardIdle'], ensures: ['Workflow.GoalLifecycle:cancel->Cancelled.unchanged.id'], invariant: [] } }], checkIds: { requires: ['Workflow.GoalLifecycle:cancel:requires:discardAuthorized', 'Workflow.GoalLifecycle:cancel:requires:discardIdle'], choice: [], ensures: ['Workflow.GoalLifecycle:cancel->Cancelled.unchanged.id'], invariant: [] }, params: arbitraries().CancelGoalLifecycleParams, available: (aggregate) => aggregate !== undefined && Workflow.canCancelGoalLifecycle(aggregate), requires: (aggregate, params, _checks) => aggregate === undefined || !Workflow.canCancelGoalLifecycle(aggregate) ? undefined : Workflow.checkCancelGoalLifecycleRequires(aggregate, params), }, },
+    checksRequired: false,
+    idOf: (aggregate) => aggregate.id,
+    isTransition: (value): value is Workflow.GoalLifecycleTransition => typeof value === 'object' && value !== null && 'command' in value && typeof value.command === 'string' && Object.hasOwn({ 'complete': true, 'reopen': true, 'cancel': true }, value.command) && 'params' in value && 'result' in value,
+    isResult: (value): value is Workflow.GoalLifecycleTransition['result'] => typeof value === 'object' && value !== null && 'ok' in value && typeof value.ok === 'boolean',
+    aggregateOf: (result) => { if (!result.ok) throw new Error('Cannot extract an aggregate from an error result'); const outcome = Object.values(result.value).find((value) => 'aggregate' in value); if (!outcome) throw new Error('Successful result has no aggregate outcome'); return outcome.aggregate; },
+    eventsOf: (result) => result.ok ? Object.values(result.value).flatMap((outcome) => 'events' in outcome ? Object.values(outcome.events).flatMap((event) => Array.isArray(event) ? event : [event]) : []) : [],
+    validate: (transition) => Workflow.validateGoalLifecycleTransition(transition),
     equal: (a, b) => testing.deepEqual(a, b),
 };
 
@@ -162,6 +178,50 @@ export function contract(impl: Implementation, options: Options = {}): testing.S
                 requires: [{ name: 'queued', error: 'Workflow.MergeApprovalRejected' }, { name: 'checks', error: 'Workflow.MergeApprovalRejected' }, { name: 'validTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'boundTuple', error: 'Workflow.MergeApprovalRejected' }, { name: 'reviewDecision', error: 'Workflow.MergeApprovalRejected' }],
                 declaredRequires: [],
                 firstFailing: () => Workflow.checkBindMergeApprovalMergeApprovalGateRequires,
+                declaredInvariants: [],
+                stateful: true,
+                counted: [],
+            }, options),
+        ]),
+        impl.GoalLifecycle && testing.suite('GoalLifecycle', [
+            ...testing.commandCases({
+                name: 'GoalLifecycle.complete',
+                run: impl.GoalLifecycle.complete,
+                ensures: Workflow.checkCompleteGoalLifecycleEnsures,
+                input: () => fc.tuple(fc.oneof(a.ActiveGoalLifecycle), fc.record({ discarding: testing.cast<boolean>(scalar.Bool) })),
+                examples: options.examples?.GoalLifecycle?.commands?.complete ?? [],
+                factory: false,
+                requires: [{ name: 'notDiscarding', error: 'Workflow.InvalidGoalTransition' }],
+                declaredRequires: [],
+                firstFailing: () => Workflow.checkCompleteGoalLifecycleRequires,
+                declaredInvariants: [],
+                stateful: true,
+                counted: [],
+            }, options),
+            ...testing.commandCases({
+                name: 'GoalLifecycle.reopen',
+                run: impl.GoalLifecycle.reopen,
+                ensures: Workflow.checkReopenGoalLifecycleEnsures,
+                input: () => fc.tuple(fc.oneof(a.DoneGoalLifecycle), fc.record({ merged: testing.cast<boolean>(scalar.Bool) })),
+                examples: options.examples?.GoalLifecycle?.commands?.reopen ?? [],
+                factory: false,
+                requires: [{ name: 'afterMerge', error: 'Workflow.InvalidGoalTransition' }],
+                declaredRequires: [],
+                firstFailing: () => Workflow.checkReopenGoalLifecycleRequires,
+                declaredInvariants: [],
+                stateful: true,
+                counted: [],
+            }, options),
+            ...testing.commandCases({
+                name: 'GoalLifecycle.cancel',
+                run: impl.GoalLifecycle.cancel,
+                ensures: Workflow.checkCancelGoalLifecycleEnsures,
+                input: () => fc.tuple(fc.oneof(a.ActiveGoalLifecycle), fc.record({ authorized: testing.cast<boolean>(scalar.Bool), idle: testing.cast<boolean>(scalar.Bool) })),
+                examples: options.examples?.GoalLifecycle?.commands?.cancel ?? [],
+                factory: false,
+                requires: [{ name: 'discardAuthorized', error: 'Workflow.InvalidGoalTransition' }, { name: 'discardIdle', error: 'Workflow.InvalidGoalTransition' }],
+                declaredRequires: [],
+                firstFailing: () => Workflow.checkCancelGoalLifecycleRequires,
                 declaredInvariants: [],
                 stateful: true,
                 counted: [],

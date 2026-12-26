@@ -1172,6 +1172,7 @@ export class Conductor {
       tryVmJobSlot,
       goalPlanner,
     } = this.#options;
+    store.auditInvalidGoalStatuses();
     store.auditInvalidV2TaskStages();
     type Choice = { order: ConductorReadyOrder } & (
       { task: V2Task } | { run: () => Promise<boolean> }

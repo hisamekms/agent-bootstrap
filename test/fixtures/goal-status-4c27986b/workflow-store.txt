@@ -1,0 +1,88 @@
+// 4c27986bea2461387afaa46dc451bdb93b974cae:src/local-orchestrator/workflow-store.ts
+function firstV2Tasks() {
+  return `
+    WITH slots AS MATERIALIZED (
+      SELECT task_id, goal_id, stage, hold_reason, base_main_commit, updated_at,
+        ${releasedV2Slot("task_id")} AS released,
+        (SELECT min(rowid) FROM events WHERE subject_kind = 'task'
+          AND subject_id = task_id AND kind = 'task.stage-changed') AS registered
+      FROM task_stages WHERE stage NOT IN (${terminalStageList})
+        AND NOT ${v2StageRecordRejected("task_stages.task_id", "task_stages.revision")}
+    )
+    SELECT s.task_id AS taskId FROM slots AS s
+    JOIN tasks AS t ON t.id = s.task_id
+    JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
+    JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
+    WHERE g.status = 'active' AND t.status = 'registered'
+      AND NOT ${v2GoalDiscardAuthorized("g.id")}
+      AND ((s.base_main_commit IS NOT NULL AND s.released IS NULL) OR ((
+        SELECT COUNT(*) FROM slots AS sibling
+        WHERE sibling.goal_id = s.goal_id
+          AND sibling.hold_reason IS NOT 'executor-question'
+          AND sibling.task_id <> s.task_id
+          AND ((sibling.base_main_commit IS NOT NULL AND sibling.released IS NULL)
+            OR coalesce(sibling.released, sibling.registered) <
+               coalesce(s.released, s.registered))
+      ) + (
+        SELECT COUNT(*) FROM task_stages AS quarantined
+        WHERE quarantined.goal_id = s.goal_id
+          AND EXISTS (
+            SELECT 1 FROM executions AS e WHERE e.task_id = quarantined.task_id
+              AND e.status IN ('queued', 'running')
+          )
+          AND ${v2StageRecordRejected("quarantined.task_id", "quarantined.revision")}
+      )) < ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
+          AND e.status IN ('queued', 'running') AND e.mode <> 'advisory-check'
+      )`;
+}
+
+export function beginV2Stage(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  revision: number,
+  maxActiveTasksPerGoal: number,
+  splitExecutorVm?: true,
+) {
+  const task = v2Task(db, identifier(taskId));
+  if (
+    !task ||
+    !validateStoredV2TaskStage(db, audit, task) ||
+    task.revision !== count(revision)
+  )
+    return false;
+  if (!isStartableV2Task(db, taskId, maxActiveTasksPerGoal)) return false;
+  audit.append("task.stage-started", "task", taskId, {
+    stage: task.stage,
+    revision,
+    attempt: task.journalAttempt,
+    ...(splitExecutorVm && { splitExecutorVm }),
+  });
+  return true;
+}
+
+export function finalizeV2GoalDiscard(
+  db: Connection,
+  audit: WorkflowAudit,
+  goalId: string,
+) {
+  const origin = v2GoalDiscardOrigin(db, goalId);
+  if (!origin) return;
+  for (const { id: runId } of runningTerminalTaskChecks(db, goalId))
+    finishCheckRun(db, audit, { runId, status: "interrupted" });
+  const { changes } = db
+    .query(
+      `UPDATE goals AS g SET status = 'cancelled'
+      WHERE g.id = ? AND g.status = 'active' AND ${discardIdle}`,
+    )
+    .run(goalId);
+  if (changes)
+    audit.append("goal.status", "goal", goalId, {
+      status: "cancelled",
+      workflow: "v2",
+      discarded: true,
+      origin: JSON.parse(origin),
+    });
+}

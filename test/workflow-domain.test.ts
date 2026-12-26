@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { formatCoverage, modelBased, pureAdapter } from "domaintrail/testing";
 import * as fc from "fast-check";
 import { taskFlowCommands } from "../src/local-orchestrator/task-flow.ts";
+import { goalLifecycleCommands } from "../src/local-orchestrator/goal-status.ts";
 import { Workflow } from "../src/generated/domain/index.ts";
 import {
   register,
@@ -22,6 +23,7 @@ const check: Workflow.CheckTaskFlow = { ...plan, state: "Check" };
 register(
   WorkflowTests.contract(
     {
+      GoalLifecycle: goalLifecycleCommands,
       TaskFlow: taskFlowCommands,
       make: {
         TaskId: Workflow.makeTaskId,
