@@ -1394,6 +1394,472 @@ export function validateGoalLifecycleTransition(t: GoalLifecycleTransition, _che
     return result();
 }
 
+/**
+ * @invariant stagePresent: stage != ""
+ * @invariant targetPresent: target != ""
+ * @invariant evidencePresent: evidence != ""
+ * @see model/workflow/investigator-routing.dt:12
+ */
+export interface InvestigatorCause {
+    readonly stage: string;
+    readonly target: string;
+    readonly evidence: string;
+}
+
+/**
+ * Whether two InvestigatorCause values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/investigator-routing.dt:12
+ */
+export function equalInvestigatorCause(a: InvestigatorCause, b: InvestigatorCause): boolean {
+    if (a === b) return true;
+    return a.stage === b.stage && a.target === b.target && a.evidence === b.evidence;
+}
+
+/**
+ * The invariants of InvestigatorCause that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/investigator-routing.dt:12
+ */
+export function checkInvestigatorCause(investigatorCause: InvestigatorCause): readonly ('stagePresent' | 'targetPresent' | 'evidencePresent')[] {
+    const violated: ('stagePresent' | 'targetPresent' | 'evidencePresent')[] = [];
+    if (!(!(investigatorCause.stage === ''))) violated.push('stagePresent');
+    if (!(!(investigatorCause.target === ''))) violated.push('targetPresent');
+    if (!(!(investigatorCause.evidence === ''))) violated.push('evidencePresent');
+    return violated;
+}
+
+/** @see model/workflow/investigator-routing.dt:35 */
+export type InvestigatorStop =
+    | { readonly kind: 'Open'; }
+    | { readonly kind: 'Boundary'; }
+    | {
+          readonly kind: 'HumanOnly';
+          readonly diagnosable: boolean;
+      }
+    | { readonly kind: 'Exhausted'; }
+    | { readonly kind: 'Recoverable'; };
+
+/**
+ * Whether two InvestigatorStop values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/investigator-routing.dt:35
+ */
+export function equalInvestigatorStop(a: InvestigatorStop, b: InvestigatorStop): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'HumanOnly') {
+        const y = b as Extract<InvestigatorStop, { readonly kind: 'HumanOnly' }>;
+        return a.diagnosable === y.diagnosable;
+    }
+    return true;
+}
+
+/** @see model/workflow/investigator-routing.dt:43 */
+export type InvestigatorAnswer =
+    | { readonly kind: 'Failed'; }
+    | {
+          readonly kind: 'Invalid';
+          readonly credentialLeak: boolean;
+      }
+    | {
+          readonly kind: 'Diagnosed';
+          readonly classification?: string;
+          readonly recommended: string;
+      };
+
+/**
+ * Whether two InvestigatorAnswer values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/investigator-routing.dt:43
+ */
+export function equalInvestigatorAnswer(a: InvestigatorAnswer, b: InvestigatorAnswer): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'Invalid') {
+        const y = b as Extract<InvestigatorAnswer, { readonly kind: 'Invalid' }>;
+        return a.credentialLeak === y.credentialLeak;
+    }
+    if (a.kind === 'Diagnosed') {
+        const y = b as Extract<InvestigatorAnswer, { readonly kind: 'Diagnosed' }>;
+        return sameOptional(a.classification, y.classification, ($12: string, $13: string) => $12 === $13) && a.recommended === y.recommended;
+    }
+    return true;
+}
+
+/**
+ * @invariant integer.roundTrips: roundTrips contains only integers
+ * @invariant integer.collisions: collisions contains only integers
+ * @invariant savedRoundTrips: validInvestigatorCount(roundTrips)
+ * @invariant savedCollisions: validInvestigatorCount(collisions)
+ * @see model/workflow/investigator-routing.dt:49
+ */
+export interface InvestigatorRoutingCounts {
+    readonly roundTrips?: number;
+    readonly collisions?: number;
+}
+
+/**
+ * Whether two InvestigatorRoutingCounts values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/investigator-routing.dt:49
+ */
+export function equalInvestigatorRoutingCounts(a: InvestigatorRoutingCounts, b: InvestigatorRoutingCounts): boolean {
+    if (a === b) return true;
+    return sameOptional(a.roundTrips, b.roundTrips, ($14: number, $15: number) => $14 === $15) && sameOptional(a.collisions, b.collisions, ($16: number, $17: number) => $16 === $17);
+}
+
+/**
+ * The invariants of InvestigatorRoutingCounts that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/investigator-routing.dt:49
+ */
+export function checkInvestigatorRoutingCounts(investigatorRoutingCounts: InvestigatorRoutingCounts): readonly ('integer.roundTrips' | 'integer.collisions' | 'savedRoundTrips' | 'savedCollisions')[] {
+    const violated: ('integer.roundTrips' | 'integer.collisions' | 'savedRoundTrips' | 'savedCollisions')[] = [];
+    if (investigatorRoutingCounts.roundTrips !== undefined && !Number.isInteger(investigatorRoutingCounts.roundTrips)) violated.push('integer.roundTrips');
+    if (investigatorRoutingCounts.collisions !== undefined && !Number.isInteger(investigatorRoutingCounts.collisions)) violated.push('integer.collisions');
+    if (!(validInvestigatorCount(investigatorRoutingCounts.roundTrips))) violated.push('savedRoundTrips');
+    if (!(validInvestigatorCount(investigatorRoutingCounts.collisions))) violated.push('savedCollisions');
+    return violated;
+}
+
+/**
+ * @invariant integer.roundTrips: roundTrips contains only integers
+ * @invariant integer.collisions: collisions contains only integers
+ * @invariant integer.stageRetries: stageRetries contains only integers
+ * @see model/workflow/investigator-routing.dt:61
+ */
+export interface InvestigatorRoutingLimits {
+    readonly roundTrips?: number;
+    readonly collisions?: number;
+    readonly stageRetries?: number;
+}
+
+/**
+ * Whether two InvestigatorRoutingLimits values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/investigator-routing.dt:61
+ */
+export function equalInvestigatorRoutingLimits(a: InvestigatorRoutingLimits, b: InvestigatorRoutingLimits): boolean {
+    if (a === b) return true;
+    return sameOptional(a.roundTrips, b.roundTrips, ($18: number, $19: number) => $18 === $19) && sameOptional(a.collisions, b.collisions, ($20: number, $21: number) => $20 === $21) && sameOptional(a.stageRetries, b.stageRetries, ($22: number, $23: number) => $22 === $23);
+}
+
+/**
+ * The invariants of InvestigatorRoutingLimits that a value violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/investigator-routing.dt:61
+ */
+export function checkInvestigatorRoutingLimits(investigatorRoutingLimits: InvestigatorRoutingLimits): readonly ('integer.roundTrips' | 'integer.collisions' | 'integer.stageRetries')[] {
+    const violated: ('integer.roundTrips' | 'integer.collisions' | 'integer.stageRetries')[] = [];
+    if (investigatorRoutingLimits.roundTrips !== undefined && !Number.isInteger(investigatorRoutingLimits.roundTrips)) violated.push('integer.roundTrips');
+    if (investigatorRoutingLimits.collisions !== undefined && !Number.isInteger(investigatorRoutingLimits.collisions)) violated.push('integer.collisions');
+    if (investigatorRoutingLimits.stageRetries !== undefined && !Number.isInteger(investigatorRoutingLimits.stageRetries)) violated.push('integer.stageRetries');
+    return violated;
+}
+
+/** @see model/workflow/investigator-routing.dt:67 */
+export interface InvalidInvestigatorRouting {
+    readonly type: 'Workflow.InvalidInvestigatorRouting';
+}
+
+/**
+ * Identifier of InvestigatorRoutingId.
+ * @invariant valid: value != ""
+ * Make it with `makeInvestigatorRoutingId`; never `as InvestigatorRoutingId` (see dt guide lint).
+ * @see model/workflow/investigator-routing.dt:68
+ */
+export type InvestigatorRoutingId = string & { readonly __domain: 'Workflow.InvestigatorRoutingId' };
+
+/**
+ * A value that violates an invariant of InvestigatorRoutingId.
+ * @see model/workflow/investigator-routing.dt:68
+ */
+export interface InvalidInvestigatorRoutingId {
+    readonly type: 'Workflow.InvalidInvestigatorRoutingId';
+    readonly value: string;
+    /** The violated invariant. */
+    readonly invariant: 'valid';
+}
+
+/**
+ * Creates a InvestigatorRoutingId, checking its invariants: generated as `makeInvestigatorRoutingId`, or written by hand.
+ * @see model/workflow/investigator-routing.dt:68
+ */
+export type MakeInvestigatorRoutingId = (value: string) => Result<InvestigatorRoutingId, InvalidInvestigatorRoutingId>;
+
+/**
+ * The invariants of InvestigatorRoutingId that a value violates, in declaration order; empty when it is a InvestigatorRoutingId.
+ * @see model/workflow/investigator-routing.dt:68
+ */
+export function checkInvestigatorRoutingId(value: string): readonly InvalidInvestigatorRoutingId['invariant'][] {
+    const violated: InvalidInvestigatorRoutingId['invariant'][] = [];
+    if (!(!(value === ''))) violated.push('valid');
+    return violated;
+}
+
+/**
+ * Creates a InvestigatorRoutingId, checking its invariants with `checkInvestigatorRoutingId`: the first one violated is reported.
+ * @see model/workflow/investigator-routing.dt:68
+ */
+export const makeInvestigatorRoutingId: MakeInvestigatorRoutingId = (value) => {
+    const [invariant] = checkInvestigatorRoutingId(value);
+    if (invariant === undefined) return ok(value as InvestigatorRoutingId);
+    return err({ type: 'Workflow.InvalidInvestigatorRoutingId', value, invariant });
+};
+
+/**
+ * Fields shared by every state of InvestigatorRouting.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export interface InvestigatorRoutingCommon {
+    readonly id: InvestigatorRoutingId;
+}
+
+/** @see model/workflow/investigator-routing.dt:73 */
+export interface PendingInvestigatorRouting extends InvestigatorRoutingCommon {
+    readonly state: 'Pending';
+}
+
+/** @see model/workflow/investigator-routing.dt:74 */
+export interface RoutedInvestigatorRouting extends InvestigatorRoutingCommon {
+    readonly state: 'Routed';
+}
+
+/** @see model/workflow/investigator-routing.dt:70 */
+export type InvestigatorRouting = PendingInvestigatorRouting | RoutedInvestigatorRouting;
+
+/**
+ * Restores a trusted InvestigatorRouting value after caller-side decoding, validation and migration.
+ * This function does not validate persisted data, invariants or kind–state pairs.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export const restoreInvestigatorRouting = (trusted: InvestigatorRouting): InvestigatorRouting => trusted;
+
+/**
+ * The fields of InvestigatorRouting as data for `decide`: the common fields, and the fields of each state on top of them.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export const InvestigatorRoutingShape: Shape = {
+    fields: ['id'],
+    states: { Pending: [], Routed: [] },
+};
+
+/**
+ * The invariants of InvestigatorRouting (those of every state) that an aggregate violates, in declaration order; empty when it holds them all.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export function checkInvestigatorRoutingCommon(_investigatorRouting: InvestigatorRoutingCommon): readonly never[] {
+    return [];
+}
+
+/**
+ * The parameters of InvestigatorRouting.routeDiagnosis, by name.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export interface RouteDiagnosisInvestigatorRoutingParams {
+    readonly limits: InvestigatorRoutingLimits;
+    readonly stageRetries?: number;
+    readonly consecutiveReplans?: number;
+}
+
+/**
+ * InvestigatorRouting.routeDiagnosis (Pending -> Routed)
+ * @requires roundTripLimit else InvalidInvestigatorRouting: validInvestigatorCount(limits.roundTrips)
+ * @requires collisionLimit else InvalidInvestigatorRouting: validInvestigatorCount(limits.collisions)
+ * @requires stageRetryCount else InvalidInvestigatorRouting: validInvestigatorCount(stageRetries) && validInvestigatorCount(limits.stageRetries)
+ * @requires replanCount else InvalidInvestigatorRouting: validInvestigatorCount(consecutiveReplans)
+ * @changes none — the command changes no common field
+ * @emits nothing
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export type RouteDiagnosisInvestigatorRoutingCommand = (
+    investigatorRouting: PendingInvestigatorRouting,
+    params: RouteDiagnosisInvestigatorRoutingParams,
+) => Result<{
+    readonly Routed: {
+        readonly aggregate: RoutedInvestigatorRouting;
+        readonly events: NoEvents;
+    };
+}, InvalidInvestigatorRouting>;
+
+/**
+ * InvestigatorRouting.routeDiagnosis, decided per source state.
+ * Each outcome gives the fields of `set`; the generated bound constructor supplies the aggregate shape, targets, availability, and contract checks.
+ * @requires roundTripLimit else InvalidInvestigatorRouting: validInvestigatorCount(limits.roundTrips)
+ * @requires collisionLimit else InvalidInvestigatorRouting: validInvestigatorCount(limits.collisions)
+ * @requires stageRetryCount else InvalidInvestigatorRouting: validInvestigatorCount(stageRetries) && validInvestigatorCount(limits.stageRetries)
+ * @requires replanCount else InvalidInvestigatorRouting: validInvestigatorCount(consecutiveReplans)
+ * @changes none — the command changes no common field
+ * Pending -> Routed — set: nothing; carried over: id
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export type RouteDiagnosisInvestigatorRoutingDecision = {
+    /** @emits nothing */
+    readonly Pending: (investigatorRouting: PendingInvestigatorRouting, params: RouteDiagnosisInvestigatorRoutingParams) => Result<{
+        readonly Routed: {
+            readonly set: NoChanges;
+            readonly events: NoEvents;
+        };
+    }, InvalidInvestigatorRouting>;
+};
+
+/**
+ * The first requirement of InvestigatorRouting.routeDiagnosis that does not hold, in declaration order; `undefined` when all hold.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export function checkRouteDiagnosisInvestigatorRoutingRequires(_investigatorRouting: PendingInvestigatorRouting, params: RouteDiagnosisInvestigatorRoutingParams): 'roundTripLimit' | 'collisionLimit' | 'stageRetryCount' | 'replanCount' | undefined {
+    if (!(validInvestigatorCount(params.limits.roundTrips))) return 'roundTripLimit';
+    if (!(validInvestigatorCount(params.limits.collisions))) return 'collisionLimit';
+    if (!(validInvestigatorCount(params.stageRetries) && validInvestigatorCount(params.limits.stageRetries))) return 'stageRetryCount';
+    if (!(validInvestigatorCount(params.consecutiveReplans))) return 'replanCount';
+    return undefined;
+}
+
+/**
+ * The first postcondition of InvestigatorRouting.routeDiagnosis that its success value violates (its `changes`, the fields it leaves unchanged, then its `ensures`); `undefined` when all hold.
+ * The generated bound command constructor runs this check automatically after the handler and choice check.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export function checkRouteDiagnosisInvestigatorRoutingEnsures(investigatorRouting: PendingInvestigatorRouting, _params: RouteDiagnosisInvestigatorRoutingParams, value: SuccessOf<RouteDiagnosisInvestigatorRoutingCommand>): Postcondition<'Workflow.InvestigatorRouting:routeDiagnosis->Routed.unchanged.id'> | undefined {
+    if ('Routed' in value && value.Routed !== undefined && investigatorRouting.state === 'Pending') {
+        if (value.Routed.aggregate.id !== investigatorRouting.id) return { id: 'Workflow.InvestigatorRouting:routeDiagnosis->Routed.unchanged.id', outcome: 'Routed', kind: 'unchanged', field: 'id', source: 'after.id == before.id' };
+    }
+    return undefined;
+}
+/**
+ * Build the InvestigatorRouting.routeDiagnosis command with its generated checks bound.
+ * Checks requirements before the handler, then checks the choice and postconditions after it succeeds.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export function decideRouteDiagnosisInvestigatorRouting(decision: RouteDiagnosisInvestigatorRoutingDecision): RouteDiagnosisInvestigatorRoutingCommand {
+    const targets = { 'Routed': 'Routed' } as const;
+    const requirements = bindDecision<RouteDiagnosisInvestigatorRoutingCommand, NonNullable<ReturnType<typeof checkRouteDiagnosisInvestigatorRoutingRequires>>>(checkRouteDiagnosisInvestigatorRoutingRequires,
+        (failure, _investigatorRouting, _params) => {
+            switch (failure) {
+                case 'roundTripLimit':
+                    return err({ type: 'Workflow.InvalidInvestigatorRouting' } satisfies InvalidInvestigatorRouting);
+                case 'collisionLimit':
+                    return err({ type: 'Workflow.InvalidInvestigatorRouting' } satisfies InvalidInvestigatorRouting);
+                case 'stageRetryCount':
+                    return err({ type: 'Workflow.InvalidInvestigatorRouting' } satisfies InvalidInvestigatorRouting);
+                case 'replanCount':
+                    return err({ type: 'Workflow.InvalidInvestigatorRouting' } satisfies InvalidInvestigatorRouting);
+            }
+            throw new Error('Unreachable requirement failure');
+        },
+    );
+    return decide<RouteDiagnosisInvestigatorRoutingDecision, RouteDiagnosisInvestigatorRoutingCommand>(
+        InvestigatorRoutingShape,
+        decision,
+        targets,
+        {
+            ensures: checkRouteDiagnosisInvestigatorRoutingEnsures,
+            ...requirements,
+        },
+    );
+}
+
+
+/**
+ * Command contracts of InvestigatorRouting. Implement this interface by hand.
+ * Commands are pure functions of the aggregate and their parameters: no I/O, no clock, no randomness. IDs and times are passed in as parameters.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export interface InvestigatorRoutingCommands {
+    readonly routeDiagnosis: RouteDiagnosisInvestigatorRoutingCommand;
+}
+
+/**
+ * Where the commands of InvestigatorRouting can be called: the source states of each command.
+ * Data for `isAvailable`, `availableCommands` and `fromAnyState` of the runtime.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export const InvestigatorRoutingAvailability: Availability = {
+    aggregate: 'Workflow.InvestigatorRouting',
+    commands: {
+        routeDiagnosis: { '*': ['Pending'] },
+    },
+};
+
+/**
+ * Whether InvestigatorRouting.routeDiagnosis can be called on the investigatorRouting in its state (Pending).
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export const canRouteDiagnosisInvestigatorRouting = (investigatorRouting: InvestigatorRouting): investigatorRouting is PendingInvestigatorRouting => isAvailable(InvestigatorRoutingAvailability, 'routeDiagnosis', investigatorRouting);
+
+/**
+ * The error of InvestigatorRouting.routeDiagnosis called through `anyStateInvestigatorRoutingCommands` on the investigatorRouting when its state is not one of its source states.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export type RouteDiagnosisInvestigatorRoutingUnavailable = CommandUnavailable<'Workflow.InvestigatorRouting', 'routeDiagnosis', 'Routed', 'Pending'>;
+
+/**
+ * InvestigatorRouting.routeDiagnosis for the investigatorRouting in any state: the command in a source state (Pending), and `RouteDiagnosisInvestigatorRoutingUnavailable` in another.
+ * @see model/workflow/investigator-routing.dt:76
+ */
+export type RouteDiagnosisInvestigatorRoutingFromAnyState = (
+    investigatorRouting: InvestigatorRouting,
+    params: RouteDiagnosisInvestigatorRoutingParams,
+) => ReturnType<RouteDiagnosisInvestigatorRoutingCommand> | Err<RouteDiagnosisInvestigatorRoutingUnavailable>;
+
+/**
+ * The commands of InvestigatorRouting that take the investigatorRouting, for the investigatorRouting in any state: make it with `anyStateInvestigatorRoutingCommands`.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export interface InvestigatorRoutingCommandsFromAnyState {
+    readonly routeDiagnosis: RouteDiagnosisInvestigatorRoutingFromAnyState;
+}
+
+/**
+ * The hand-written commands of InvestigatorRouting for the investigatorRouting in any state: each returns its `…Unavailable` error, without calling the command, when the investigatorRouting is not in one of its source states.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export const anyStateInvestigatorRoutingCommands = (commands: InvestigatorRoutingCommands): InvestigatorRoutingCommandsFromAnyState => fromAnyState(InvestigatorRoutingAvailability, commands) as InvestigatorRoutingCommandsFromAnyState;
+
+/**
+ * The commands that can be called on the investigatorRouting in its state, in declaration order (for example, to offer them in a UI).
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export const availableInvestigatorRoutingCommands = (investigatorRouting: InvestigatorRouting): (keyof InvestigatorRoutingCommandsFromAnyState)[] => availableCommands(InvestigatorRoutingAvailability, investigatorRouting) as (keyof InvestigatorRoutingCommandsFromAnyState)[];
+
+/**
+ * One observed transition of InvestigatorRouting, for validateInvestigatorRoutingTransition.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export type InvestigatorRoutingTransition = { readonly command: 'routeDiagnosis'; readonly before: InvestigatorRouting; readonly params: RouteDiagnosisInvestigatorRoutingParams; readonly result: ReturnType<RouteDiagnosisInvestigatorRoutingFromAnyState> };
+
+/**
+ * Checks one observed transition of InvestigatorRouting against its generated contracts.
+ * @see model/workflow/investigator-routing.dt:70
+ */
+export function validateInvestigatorRoutingTransition(t: InvestigatorRoutingTransition, _checks?: Record<string, never>): TransitionValidation {
+    const violations: TransitionViolation[] = [];
+    const commandSites = { 'routeDiagnosis': { file: 'model/workflow/investigator-routing.dt', line: 76 } };
+    const requirementSources: Record<string, string> = { ...{ 'roundTripLimit': 'validInvestigatorCount(limits.roundTrips)' }, ...{ 'collisionLimit': 'validInvestigatorCount(limits.collisions)' }, ...{ 'stageRetryCount': 'validInvestigatorCount(stageRetries) && validInvestigatorCount(limits.stageRetries)' }, ...{ 'replanCount': 'validInvestigatorCount(consecutiveReplans)' } };
+    const invalid = (kind: TransitionViolation['kind'], id: string, expected: string, actual: unknown, source = id): void => { violations.push({ kind, id, source, expected, actual, site: commandSites[t.command] }); };
+    const result = (): TransitionValidation => violations.length ? { ok: false, violations } : { ok: true };
+    const transitionErrorType = (value: unknown): string | undefined => { if (!value || typeof value !== 'object' || !('error' in value)) return undefined; const error = value.error; return error && typeof error === 'object' && 'type' in error && typeof error.type === 'string' ? error.type : undefined; };
+    switch (t.command) {
+        case 'routeDiagnosis': {
+                if (!('before' in t)) { invalid('availability', 'routeDiagnosis', 'before aggregate is present', undefined); return result(); }
+                if (!canRouteDiagnosisInvestigatorRouting(t.before)) { if (!t.result.ok && (transitionErrorType(t.result) === ('Command' + 'Unavailable'))) return result(); invalid('availability', 'routeDiagnosis', 'before is a source for InvestigatorRouting.routeDiagnosis', t.before); }
+                const violationsBeforeParams = violations.length;
+                if (t.params.stageRetries !== undefined && !Number.isInteger(t.params.stageRetries)) invalid('requires', 'Workflow.InvestigatorRouting:routeDiagnosis:params:integer.stageRetries', 'Int parameter contains only integers', t.params.stageRetries, 'stageRetries contains only integers');
+                if (t.params.consecutiveReplans !== undefined && !Number.isInteger(t.params.consecutiveReplans)) invalid('requires', 'Workflow.InvestigatorRouting:routeDiagnosis:params:integer.consecutiveReplans', 'Int parameter contains only integers', t.params.consecutiveReplans, 'consecutiveReplans contains only integers');
+                if (violations.length > violationsBeforeParams) return result();
+                let failed: string | undefined;
+                if (t.before.state === 'Pending') failed = checkRouteDiagnosisInvestigatorRoutingRequires(t.before, t.params);
+                if (failed !== undefined) {
+                    const expected: Record<string, string> = { 'roundTripLimit': 'Workflow.InvalidInvestigatorRouting', 'collisionLimit': 'Workflow.InvalidInvestigatorRouting', 'stageRetryCount': 'Workflow.InvalidInvestigatorRouting', 'replanCount': 'Workflow.InvalidInvestigatorRouting' };
+                    const expectedError = expected[failed];
+                    if (t.result.ok) invalid('requires', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:' + failed, expectedError ?? 'the requirement error', 'ok', requirementSources[failed] ?? failed); else if (expectedError === undefined || t.result.error.type !== expectedError) invalid('requires', 'Workflow.InvestigatorRouting:routeDiagnosis:requires:' + failed, expectedError ?? 'the requirement error', t.result.error.type, requirementSources[failed] ?? failed);
+                } else if (!t.result.ok) { const declaredErrors: readonly string[] = []; if (!declaredErrors.includes(t.result.error.type)) invalid('error', 'routeDiagnosis', 'a declared command error other than a requirement error', t.result.error.type); }
+                if (!t.result.ok) return result();
+            if (t.before.state === 'Pending') { const postcondition = checkRouteDiagnosisInvestigatorRoutingEnsures(t.before, t.params, t.result.value);
+              if (postcondition) invalid(postcondition.kind, postcondition.id, 'postcondition holds', postcondition, postcondition.source);
+            }
+            if ('Routed' in t.result.value && t.result.value['Routed'] !== undefined && ['Pending'].includes(t.before.state)) { const eventViolations = eventContractViolations(t.result.value['Routed'].events, [], t.before.state, 'Routed', true, { file: 'model/workflow/investigator-routing.dt', line: 76 });
+                violations.push(...eventViolations);
+            }
+            return result();
+        }
+    }
+    return result();
+}
+
 /** @see model/workflow/stop-reasons.dt:2 */
 export type HumanOnlyStopCode = 'ApprovalInputsUnavailable' | 'ApprovalStale' | 'MergeBlocked' | 'MergeUnconfirmed' | 'MergeRejected' | 'MergeMethodNotAllowed' | 'RemoteChecksFailed' | 'RemoteMergeQueue' | 'PrRetargeted' | 'AuthRequired' | 'AuthenticationFailed' | 'AutoMergeEnabled' | 'CheckConfigInvalid' | 'CodexAuth' | 'ConfigInvalid' | 'CredentialsDetached' | 'EnvUnconfigured' | 'EnvUpdateDisabled' | 'EnvironmentResolveConfigChanged' | 'EnvironmentResolveInterrupted' | 'ForeignHead' | 'GoalDependencyInvalid' | 'GoalTextTooLarge' | 'GoalWaiting' | 'HostCheckEnvMissing' | 'HostCheckInputsUnavailable' | 'HostCheckRequired' | 'HostCheckFault' | 'HostCheckInterrupted' | 'ExecutorQuestion' | 'QuestionSessionUnavailable' | 'HumanReview' | 'HumanReviewDiffUnavailable' | 'HumanReviewRequired' | 'InstructionLayerInvalid' | 'InstructionLayerTooLarge' | 'InstructionLayerUnreadable' | 'MergedUnbound' | 'MissingGoalNote' | 'NoGates' | 'GatesSkipped' | 'PlannerInputTooLarge' | 'PlannerOverturnPending' | 'PrClosed' | 'PublishCloseUnconfirmed' | 'PublishCommentUnsupported' | 'PublishDisabled' | 'PublishFailed' | 'PublishInvalidTitle' | 'PublishNotReady' | 'PublishPollFailed' | 'PublishPrFailed' | 'PublishPushFailed' | 'PublishRemoteHeadChanged' | 'PublishUnavailable' | 'RecoveryDeadlinePassed' | 'RemoteHeadMismatch' | 'ScopeChange' | 'SecretTestRequired' | 'SiwcMissing' | 'SiwcRejected' | 'SiwcUnavailable' | 'Specification' | 'ToolchainProfile' | 'UnexpectedPrState' | 'UsageLimit' | 'VerificationConfigChanged' | 'VerificationUnconfigured' | 'WithdrawPending' | 'WorkerPathRulesTooLarge' | 'WorkflowV1Configured' | 'InvestigatorHuman' | 'InvestigatorReplan' | 'RepairFailed';
 
@@ -15009,7 +15475,7 @@ export interface TaskStageRecord {
  */
 export function equalTaskStageRecord(a: TaskStageRecord, b: TaskStageRecord): boolean {
     if (a === b) return true;
-    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($12: number, $13: number) => $12 === $13) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
+    return a.stage === b.stage && a.hasBase === b.hasBase && a.hasCandidate === b.hasCandidate && a.branchConflict === b.branchConflict && a.journalAttempt === b.journalAttempt && sameOptional(a.prNumber, b.prNumber, ($24: number, $25: number) => $24 === $25) && a.roundTrips === b.roundTrips && a.collisions === b.collisions;
 }
 
 /**
@@ -15272,6 +15738,110 @@ export function goalAllowsExecutionCreation(status: GoalStatus): boolean {
  */
 export function goalAllowsDiscardRequest(status: GoalStatus, authorized: boolean): boolean {
     return (!(status === 'Unknown') && (authorized || goalIsActive(status)));
+}
+
+/**
+ * @returns 2
+ * @see model/workflow/investigator-routing.dt:2
+ */
+export function diagnosisReplanLimit(): number {
+    return 2;
+}
+
+/**
+ * @returns 1
+ * @see model/workflow/investigator-routing.dt:4
+ */
+export function investigatorStageRetryLimit(): number {
+    return 1;
+}
+
+/**
+ * @returns merged ? 0 : count + 1
+ * @see model/workflow/investigator-routing.dt:6
+ */
+export function nextDiagnosisReplanCount(count: number, merged: boolean): number {
+    return (merged ? 0 : (count + 1));
+}
+
+/**
+ * @returns count + 1
+ * @see model/workflow/investigator-routing.dt:10
+ */
+export function nextInvestigatorStageRetryCount(count: number): number {
+    return (count + 1);
+}
+
+/**
+ * @returns prior.stage == current.stage && prior.target == current.target && prior.evidence == current.evidence
+ * @see model/workflow/investigator-routing.dt:22
+ */
+export function investigatorCauseMatches(prior: InvestigatorCause, current: InvestigatorCause): boolean {
+    return (((prior.stage === current.stage) && (prior.target === current.target)) && (prior.evidence === current.evidence));
+}
+
+/**
+ * @returns prior == null ? current == null : current != null && prior == current
+ * @see model/workflow/investigator-routing.dt:26
+ */
+export function investigatorClassMatches(prior: string | undefined, current: string | undefined): boolean {
+    return (!(prior !== undefined) ? !(current !== undefined) : ((current !== undefined) && (prior === current)));
+}
+
+/**
+ * @returns priorClass == currentClass && prior.stage == current.stage && prior.target == current.target
+ * @see model/workflow/investigator-routing.dt:31
+ */
+export function investigatorReplacementMatches(priorClass: string, currentClass: string, prior: InvestigatorCause, current: InvestigatorCause): boolean {
+    return (((priorClass === currentClass) && (prior.stage === current.stage)) && (prior.target === current.target));
+}
+
+/**
+ * @returns count != null && validStageCount(count)
+ * @see model/workflow/investigator-routing.dt:57
+ */
+export function validInvestigatorCount(count: number | undefined): boolean {
+    return ((count !== undefined) && validStageCount(count));
+}
+
+/**
+ * @returns (match (answer) { Invalid { credentialLeak } => credentialLeak, Failed => false, Diagnosed { classification, recommended } => false }) || (match (stop) { Boundary => true, Open => false, HumanOnly { diagnosable } => false, Exhausted => false, Recoverable => false })
+ * @see model/workflow/investigator-routing.dt:84
+ */
+export function investigatorHardStop(stop: InvestigatorStop, answer: InvestigatorAnswer): boolean {
+    return ((answer.kind === 'Invalid' ? answer.credentialLeak : answer.kind === 'Failed' ? false : false) || (stop.kind === 'Boundary' ? true : stop.kind === 'Open' ? false : stop.kind === 'HumanOnly' ? false : stop.kind === 'Exhausted' ? false : false));
+}
+
+/**
+ * @returns investigatorHardStop(stop, answer) ? "hard-stop" : match (stop) { Boundary => "hard-stop", HumanOnly { diagnosable } => diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : "human-only-stop", Exhausted => "recorded-budget-stop", Recoverable => investigatorBudgetRoute(budgetExhausted, counts, limits), Open => investigatorBudgetRoute(budgetExhausted, counts, limits) }
+ * @see model/workflow/investigator-routing.dt:99
+ */
+export function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): string {
+    return (investigatorHardStop(stop, answer) ? 'hard-stop' : (stop.kind === 'Boundary' ? 'hard-stop' : stop.kind === 'HumanOnly' ? (stop.diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : 'human-only-stop') : stop.kind === 'Exhausted' ? 'recorded-budget-stop' : stop.kind === 'Recoverable' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : investigatorBudgetRoute(budgetExhausted, counts, limits)));
+}
+
+/**
+ * @returns exhausted ? taskBudgetHold() : counts.roundTrips != null && limits.roundTrips != null && counts.roundTrips >= limits.roundTrips ? roundTripLimitHold() : counts.collisions != null && limits.collisions != null && counts.collisions >= limits.collisions ? collisionLimitHold() : ""
+ * @see model/workflow/investigator-routing.dt:110
+ */
+export function investigatorBudgetRoute(exhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): string {
+    return (exhausted ? taskBudgetHold() : ((((counts.roundTrips !== undefined) && (limits.roundTrips !== undefined)) && (counts.roundTrips >= limits.roundTrips)) ? roundTripLimitHold() : ((((counts.collisions !== undefined) && (limits.collisions !== undefined)) && (counts.collisions >= limits.collisions)) ? collisionLimitHold() : '')));
+}
+
+/**
+ * @returns repeatHold ? "repeat-hold" : match (answer) { Failed => "investigator-failed", Invalid { credentialLeak } => "invalid-diagnosis", Diagnosed { classification, recommended } => classification != null && classification == "unknown" ? "unknown-class" : classification != null && classification == "" ? "invalid-diagnosis" : repeatedReplacement ? "repeat-replacement-class" : classification == null ? "invalid-diagnosis" : recommended == "executor-fix" ? "recommended-executor-fix" : recommended == "replan" ? (consecutiveReplans != null && consecutiveReplans >= diagnosisReplanLimit() ? "replan-limit" : mayReplaceTask ? "recommended-replan" : "replacement-requires-human") : recommended == "retry-stage" ? (stageRetries != null && stageRetryLimit != null && stageRetries >= stageRetryLimit ? stageRetryLimitHold() : "recommended-retry-stage") : recommended == "human" ? "recommended-human" : "repair-action-rejected" }
+ * @see model/workflow/investigator-routing.dt:116
+ */
+export function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, stageRetryLimit: number | undefined, consecutiveReplans: number | undefined): string {
+    return (repeatHold ? 'repeat-hold' : (answer.kind === 'Failed' ? 'investigator-failed' : answer.kind === 'Invalid' ? 'invalid-diagnosis' : (((answer.classification !== undefined) && (answer.classification === 'unknown')) ? 'unknown-class' : (((answer.classification !== undefined) && (answer.classification === '')) ? 'invalid-diagnosis' : (repeatedReplacement ? 'repeat-replacement-class' : (!(answer.classification !== undefined) ? 'invalid-diagnosis' : ((answer.recommended === 'executor-fix') ? 'recommended-executor-fix' : ((answer.recommended === 'replan') ? (((consecutiveReplans !== undefined) && (consecutiveReplans >= diagnosisReplanLimit())) ? 'replan-limit' : (mayReplaceTask ? 'recommended-replan' : 'replacement-requires-human')) : ((answer.recommended === 'retry-stage') ? ((((stageRetries !== undefined) && (stageRetryLimit !== undefined)) && (stageRetries >= stageRetryLimit)) ? stageRetryLimitHold() : 'recommended-retry-stage') : ((answer.recommended === 'human') ? 'recommended-human' : 'repair-action-rejected'))))))))));
+}
+
+/**
+ * @returns investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) != "" ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : match (stop) { Recoverable => "recoverable-stop", Open => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans), HumanOnly { diagnosable } => investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans), Boundary => "hard-stop", Exhausted => "recorded-budget-stop" }
+ * @see model/workflow/investigator-routing.dt:136
+ */
+export function investigatorRouteReason(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, consecutiveReplans: number | undefined): string {
+    return (!(investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) === '') ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : (stop.kind === 'Recoverable' ? 'recoverable-stop' : stop.kind === 'Open' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'HumanOnly' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'Boundary' ? 'hard-stop' : 'recorded-budget-stop'));
 }
 
 /**
@@ -15890,7 +16460,7 @@ export function validStageChangeReason(utf16Length: number, hasNul: boolean): bo
     return ((1 <= utf16Length && utf16Length <= 256) && !(hasNul));
 }
 /** Aggregates of Workflow. */
-export type Aggregate = MergeApprovalGate | GoalLifecycle | TaskFlow;
+export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;
 
 /** Error `type` values each command decision can return, as declared by the model. */
 export const commandErrors = {
@@ -15898,6 +16468,7 @@ export const commandErrors = {
     'GoalLifecycle.complete': ['Workflow.InvalidGoalTransition'],
     'GoalLifecycle.reopen': ['Workflow.InvalidGoalTransition'],
     'GoalLifecycle.cancel': ['Workflow.InvalidGoalTransition'],
+    'InvestigatorRouting.routeDiagnosis': ['Workflow.InvalidInvestigatorRouting'],
     'TaskFlow.started': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.baseRetry': ['Workflow.InvalidTaskTransition'],
     'TaskFlow.checkpointSaved': ['Workflow.InvalidTaskTransition'],
@@ -15973,6 +16544,7 @@ export const commandRuleRefusals = {
     'GoalLifecycle.complete': [],
     'GoalLifecycle.reopen': [],
     'GoalLifecycle.cancel': [],
+    'InvestigatorRouting.routeDiagnosis': [],
     'TaskFlow.started': [],
     'TaskFlow.baseRetry': [],
     'TaskFlow.checkpointSaved': [],

@@ -32,16 +32,19 @@ export function sameRecoveryCause(a: RecoveryCause, b: RecoveryCause): boolean {
   );
 }
 
-export type RecoveryAttemptKind =
-  | "flaky-check-retry"
-  | "transient-stage-retry"
-  | "investigator-stage-retry"
-  | "investigator-repair-action"
-  | "infrastructure-retry"
-  | "investigator-call"
-  | "planner-question"
-  | "planner-reask"
-  | "clean-rebase-rerun";
+export const recoveryAttemptKinds = [
+  "flaky-check-retry",
+  "transient-stage-retry",
+  "investigator-stage-retry",
+  "investigator-repair-action",
+  "infrastructure-retry",
+  "investigator-call",
+  "planner-question",
+  "planner-reask",
+  "clean-rebase-rerun",
+] as const;
+
+export type RecoveryAttemptKind = (typeof recoveryAttemptKinds)[number];
 
 export interface RecoveryAttempt {
   readonly kind: RecoveryAttemptKind;

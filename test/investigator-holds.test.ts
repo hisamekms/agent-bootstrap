@@ -6,6 +6,7 @@ import {
 } from "../src/local-orchestrator/conductor-execution.ts";
 import { tickInvestigator } from "../src/local-orchestrator/investigator-runtime.ts";
 import { ConfigError } from "../src/config/messages.ts";
+import { CredentialScanIncomplete } from "../src/local-orchestrator/credential-scan.ts";
 import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
 import { escalateQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { heldDiagnosisContext } from "../src/local-orchestrator/investigator-store.ts";
@@ -18,6 +19,7 @@ import {
   auditRejectedTaskHold,
   recordRejectedTaskHold,
 } from "../src/local-orchestrator/task-hold-rejection.ts";
+import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
 import {
   finishV2HostCheck,
   interruptV2HostCheck,
@@ -37,6 +39,7 @@ import {
   fixture,
   type Options,
 } from "./conductor-fixture.ts";
+import { corruptStageCollisions } from "./local-orchestrator-fixture.ts";
 
 type Fixture = ReturnType<typeof fixture>;
 type Setup = (fixture: Fixture, state: V2Task) => void;
@@ -428,8 +431,18 @@ for (const admission of [true, false])
 
 function investigatorTick(
   f: Fixture,
-  options = regularOptions.investigator,
+  options:
+    | Pick<
+        Parameters<typeof tickInvestigator>[0],
+        | "goalPlanner"
+        | "investigate"
+        | "scan"
+        | "workplaceRepair"
+        | "readInvestigatorGuestOutput"
+      >
+    | undefined = regularOptions.investigator,
   onDispatch?: (execution: ConductorExecution) => void,
+  durationNow = () => 0,
 ) {
   const { store } = f;
   f.conductor();
@@ -437,7 +450,7 @@ function investigatorTick(
     { store, currentMain: async () => base, ...options },
     { maxAttempts: 10, maxElapsedMs: 60_000 },
     Date.now,
-    () => 0,
+    durationNow,
     () => () => {},
     () => true,
     () => true,
@@ -458,16 +471,954 @@ function investigatorTick(
   );
 }
 
-function seedInterruptedInvestigation(f: Fixture, state: V2Task) {
+function seedInterruptedInvestigation(
+  f: Fixture,
+  state: V2Task,
+  attachment = false,
+) {
   f.store.workflowWrite((db, audit) =>
     audit.append("task.investigator-started", "task", state.taskId, {
       revision: state.revision,
       executionId: "interrupted-investigation",
       cause: heldDiagnosisContext(db, state, now).cause,
-      attachment: false,
+      attachment,
     }),
   );
 }
+
+function addInvestigatorTask(f: Fixture, name: string) {
+  const original = f.store.getTask(f.taskId)!;
+  const receipt = f.store.proposeTask(
+    { ...original.content, title: name, paths: [`docs/${name}.md`] },
+    { kind: "host" },
+  );
+  assert.equal(receipt.status, "registered");
+  return receipt;
+}
+
+test("investigator routing wiring: legacy records use the held code and existing attempt count", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  f.store.workflowWrite((db, audit) => {
+    db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+      state.taskId,
+      JSON.stringify({ attempts: [] }),
+    );
+    audit.append("task.stage-changed", "task", state.taskId, {
+      revision: state.revision,
+      hold: state.holdReason,
+    });
+  });
+  assert.equal(await investigatorTick(f), true);
+  assert.equal(f.stage().holdReason, "investigator-human");
+  assert.partialDeepStrictEqual(
+    observations(f).findLast(
+      ({ kind }) => kind === "task.investigator-finished",
+    )?.data,
+    { decision: { action: "human", reason: "recommended-human" } },
+  );
+});
+
+for (const [code, canDiagnose] of [
+  ["host-error", true],
+  ["session-busy", true],
+  ["missing-v2-base", false],
+] as const) {
+  test(`investigator routing wiring: conductor-error uses the saved ${code} stop`, async () => {
+    using f = fixture(regularOptions);
+    const stop = classifyStop({ code }, now);
+    const state = task(f, "implement", "conductor-error", {
+      reason: code,
+      stop,
+    });
+    assert.partialDeepStrictEqual(
+      observations(f).findLast(({ kind }) => kind === "task.stage-changed")
+        ?.data,
+      { hold: "conductor-error", stop },
+    );
+    let diagnoses = 0;
+    const changed = await investigatorTick(f, {
+      async investigate() {
+        diagnoses++;
+        return { ...humanDiagnosis, recommended: "retry-stage" };
+      },
+    });
+    assert.deepEqual(f.errors, []);
+    assert.ok(
+      !observations(f).some(
+        ({ kind }) => kind === "task.hold-command-rejected",
+      ),
+    );
+    assert.equal(changed, canDiagnose);
+    assert.equal(diagnoses, canDiagnose ? 1 : 0);
+    if (canDiagnose)
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage: state.stage,
+        holdReason: null,
+        journalAttempt: state.journalAttempt + 1,
+      });
+    else assert.deepEqual(f.stage(), state);
+  });
+}
+
+for (const status of ["none", "queued", "running"] as const) {
+  test(`investigator routing storage rejection: the only Goal slot with execution ${status}`, async () => {
+    using f = fixture({ ...regularOptions, goalConcurrency: 1 });
+    const { store } = f;
+    task(f, "implement", null);
+    const execution =
+      status === "none"
+        ? undefined
+        : store.createExecution({
+            actor: "Executor",
+            mode: "task",
+            requestedBy: { kind: "host" },
+            taskId: f.taskId,
+          });
+    if (execution && status === "running") store.startExecution(execution.id);
+    const state = task(f, "implement", "actor-failed");
+    const sibling = addInvestigatorTask(f, "healthy");
+    store.workflowWrite((_db, audit) =>
+      audit.append("task.stage-changed", "task", state.taskId, {
+        revision: state.revision,
+        hold: state.holdReason,
+        stop: null,
+      }),
+    );
+    assert.equal(store.nextStartableV2Task(), null);
+    assert.equal(await investigatorTick(f), false);
+    assert.equal(store.nextStartableV2Task(), null);
+    if (execution) {
+      store.finishExecution(execution.id, "cancelled");
+    }
+    assert.equal(store.nextStartableV2Task(), null);
+    assert.equal(
+      store.beginV2Stage(
+        sibling.taskId,
+        store.v2Task(sibling.taskId)!.revision,
+      ),
+      false,
+    );
+    assert.deepEqual(f.stage(), state);
+    assert.deepEqual(f.errors, [
+      { taskId: state.taskId, code: "hold-command-rejected" },
+    ]);
+  });
+}
+
+for (const [holdReason, stop] of [
+  ["human-review-required", null],
+  [
+    "executor-question",
+    { kind: "human-only", code: "executor-question", diagnosable: true },
+  ],
+  ["investigator-human", undefined],
+  ["task-budget", undefined],
+  ["replan-retry-limit", undefined],
+  ["repeated-scope-request", undefined],
+  ["replan-limit", undefined],
+] as const) {
+  test(`investigator routing wiring: leaves ${holdReason} with the operator`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "implement", holdReason);
+    f.store.workflowWrite((db, audit) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(state.taskId);
+      if (stop !== undefined)
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop,
+        });
+      if (holdReason === "replan-limit")
+        audit.append("task.scope-routed", "task", state.taskId, {
+          revision: state.revision,
+          action: "human",
+        });
+    });
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate() {
+          assert.fail("Task is waiting for the operator");
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(f.stage(), state);
+    assert.ok(
+      !observations(f).some(
+        ({ kind }) => kind === "task.hold-command-rejected",
+      ),
+    );
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const [holdReason, history] of [
+  ["round-trip-limit", "attached"],
+  ["collision-limit", "attached"],
+  ["round-trip-limit", "exhausted"],
+  ["collision-limit", "repeated"],
+  ["round-trip-limit", "10 attempts with null elapsed time"],
+  ["collision-limit", "11 attempts including a missing cause"],
+] as const) {
+  test(`investigator routing wiring: skips ${holdReason} with ${history} evidence and older invalid history`, async () => {
+    using f = fixture(regularOptions);
+    task(f, "implement", "actor-failed");
+    const state = task(f, "implement", holdReason);
+    f.store.workflowWrite((db, audit) => {
+      audit.append("task.investigator-finished", "task", state.taskId, {
+        revision: state.revision - 2,
+        executionId: "old-investigation",
+        decision: { action: "human", reason: "recommended-human" },
+      });
+      if (history === "exhausted") {
+        recordV2RecoveryDuration(db, audit, state, 60_000);
+      } else if (
+        history === "10 attempts with null elapsed time" ||
+        history === "11 attempts including a missing cause"
+      ) {
+        const attempt = {
+          kind: "investigator-call",
+          cause: heldDiagnosisContext(db, state, now).cause,
+        };
+        const attempts: Partial<typeof attempt>[] = Array.from(
+          { length: 10 },
+          () => attempt,
+        );
+        const elapsedMs =
+          history === "10 attempts with null elapsed time" ? null : 0;
+        if (elapsedMs === 0) attempts.push({ kind: attempt.kind });
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+          state.taskId,
+          JSON.stringify({ attempts, elapsedMs }),
+        );
+      } else {
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - (history === "attached" ? 1 : 2),
+          executionId: "previous-investigation",
+          cause: {
+            ...heldDiagnosisContext(db, state, now).cause,
+            ...(history === "attached" && { evidence: "sha256:previous" }),
+          },
+          decision: {
+            action: "human",
+            reason: history === "attached" ? holdReason : "recommended-human",
+          },
+        });
+      }
+    });
+    const taskEvents = { subjectId: state.taskId, limit: 100 };
+    const before = f.store.listEvents(taskEvents);
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate() {
+          assert.fail("The attachment is outside the routing candidates");
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(f.stage(), state);
+    assert.deepEqual(f.store.listEvents(taskEvents), before);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("investigator routing wiring: finishes the interrupted attachment even when the budget is spent", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "round-trip-limit");
+  seedInterruptedInvestigation(f, state, true);
+  f.store.workflowWrite((db, audit) =>
+    recordV2RecoveryDuration(db, audit, state, 60_000),
+  );
+  const before = observations(f);
+  assert.equal(await investigatorTick(f), true);
+  assert.equal(await investigatorTick(f), false);
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+        decision: { action: "human", reason: "round-trip-limit" },
+      },
+    },
+  ]);
+});
+
+for (const [name, recovery] of [
+  ["null recovery snapshot", "null"],
+  ["non-array recovery attempts", '{"attempts":"[]"}'],
+] as const) {
+  test(`investigator routing storage rejection: ${name} cannot exhaust a round-trip-limit attachment`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "implement", "round-trip-limit");
+    f.store.workflowWrite((db) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+        state.taskId,
+        recovery,
+      );
+    });
+    const before = observations(f);
+    assert.equal(await investigatorTick(f), false);
+    assert.deepEqual(f.stage(), state);
+    const events = observations(f).slice(before.length);
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.hold-command-rejected"],
+    );
+    assert.partialDeepStrictEqual(events[0]?.data, {
+      revision: state.revision,
+      request: { actor: "host", route: "investigator-routing" },
+    });
+  });
+}
+
+test("investigator routing wiring: skips a finished diagnosis at the same revision", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  f.store.workflowWrite((db, audit) =>
+    audit.append("task.investigator-finished", "task", state.taskId, {
+      revision: state.revision,
+      executionId: "finished-investigation",
+      cause: {
+        ...heldDiagnosisContext(db, state, now).cause,
+        evidence: "sha256:other",
+      },
+      decision: { action: "human", reason: "recommended-human" },
+    }),
+  );
+  const before = observations(f);
+  assert.equal(await investigatorTick(f), false);
+  assert.deepEqual(f.stage(), state);
+  assert.deepEqual(observations(f), before);
+  assert.deepEqual(f.errors, []);
+});
+
+test("investigator routing wiring: invalid stages in the rejection loop keep the stage-record audit", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "actor-failed");
+  corruptStageCollisions(f.store, f.taskId);
+  assert.equal(await investigatorTick(f), false);
+  assert.equal(await investigatorTick(f), false);
+  assert.deepEqual(
+    observations(f).filter(({ kind }) => kind === "task.hold-command-rejected"),
+    [
+      {
+        kind: "task.hold-command-rejected",
+        data: {
+          revision: state.revision,
+          recordRevision: String(state.revision),
+          request: { actor: "host", route: "stage-record" },
+        },
+      },
+    ],
+  );
+});
+
+for (const [stage, target, hold] of [
+  ["ai-review", "actor-failed", "stage-retry-limit"],
+  ["ai-review", "review-concern", null],
+  ["check", "actor-failed", null],
+] as const) {
+  test(`investigator routing wiring: stage retry routing counts a prior ${stage} retry for ${target} only when applicable`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "ai-review", "actor-failed");
+    f.store.workflowWrite((db, audit) =>
+      recordV2RecoveryAttempt(
+        db,
+        audit,
+        state.taskId,
+        { maxAttempts: 10, maxElapsedMs: 60_000 },
+        {
+          kind: "investigator-stage-retry",
+          cause: { stage, target, evidence: "sha256:prior" },
+        },
+      ),
+    );
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate() {
+          return { ...humanDiagnosis, recommended: "retry-stage" };
+        },
+      }),
+      true,
+    );
+    assert.equal(f.stage().holdReason, hold);
+    assert.partialDeepStrictEqual(
+      observations(f).findLast(
+        ({ kind }) => kind === "task.investigator-finished",
+      )?.data,
+      hold
+        ? { decision: { action: "human", reason: hold } }
+        : {
+            decision: {
+              action: "retry-stage",
+              reason: "recommended-retry-stage",
+              stageRetries: 1,
+            },
+          },
+    );
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const [name, seed] of [
+  ...[
+    ["null recovery snapshot", null],
+    ["non-array recovery attempts", { attempts: "[]" }],
+    ["null recovery attempt", { attempts: [null] }],
+    ["null recovery elapsed time", { attempts: [], elapsedMs: null }],
+    ["string recovery elapsed time", { attempts: [], elapsedMs: "0" }],
+  ].map(([name, snapshot]): [string, Setup] => [
+    String(name),
+    (f, state) =>
+      f.store.workflowWrite((db) => {
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+          state.taskId,
+          JSON.stringify(snapshot),
+        );
+      }),
+  ]),
+  [
+    "null stop",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: null,
+        }),
+      ),
+  ],
+  [
+    "wrong kind for the saved stop code",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: { kind: "boundary-violation", code: "actor-failed" },
+        }),
+      ),
+  ],
+  [
+    "wrong diagnosable flag for the saved stop code",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.stage-changed", "task", state.taskId, {
+          revision: state.revision,
+          hold: state.holdReason,
+          stop: {
+            kind: "human-only",
+            code: "actor-failed",
+            diagnosable: false,
+          },
+        }),
+      ),
+  ],
+  [
+    "missing historical cause",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical evidence",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: { stage: state.stage, target: state.holdReason, evidence: "" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical stage",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: {
+            stage: "",
+            target: state.holdReason,
+            evidence: "sha256:prior",
+          },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "empty historical target",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "previous-investigation",
+          cause: { stage: state.stage, target: "", evidence: "sha256:prior" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      ),
+  ],
+  [
+    "non-boolean saved run attachment",
+    (f, state) =>
+      f.store.workflowWrite((db, audit) =>
+        audit.append("task.investigator-started", "task", state.taskId, {
+          revision: state.revision,
+          executionId: "interrupted-investigation",
+          cause: heldDiagnosisContext(db, state, now).cause,
+          attachment: "false",
+        }),
+      ),
+  ],
+  ...(
+    [
+      ["null cause", { cause: null }],
+      ["empty execution ID", { executionId: "" }],
+      ["non-string execution ID", { executionId: 12 }],
+    ] as const
+  ).map(([name, invalid]): [string, Setup] => [
+    `saved run with ${name}`,
+    (f, state) =>
+      f.store.workflowWrite((db, audit) =>
+        audit.append("task.investigator-started", "task", state.taskId, {
+          revision: state.revision,
+          executionId: "interrupted-investigation",
+          cause: heldDiagnosisContext(db, state, now).cause,
+          attachment: false,
+          ...invalid,
+        }),
+      ),
+  ]),
+  ...(
+    [
+      [
+        "non-string replacement target",
+        { cause: { stage: "plan", target: 12, evidence: "sha256:prior" } },
+      ],
+      ["replacement history without a cause", {}],
+    ] as const
+  ).map(([name, history]): [string, Setup] => [
+    name,
+    (f, state) => {
+      const prior = addInvestigatorTask(f, "replaced");
+      f.store.workflowWrite((db, audit) => {
+        db.query("INSERT INTO task_supersessions VALUES (?, ?, ?, ?)").run(
+          prior.taskId,
+          state.taskId,
+          f.store.getTask(state.taskId)!.proposalId,
+          audit.at,
+        );
+        audit.append("task.investigator-finished", "task", prior.taskId, {
+          revision: 0,
+          executionId: "previous-investigation",
+          ...history,
+          decision: { action: "replan", reason: "recommended-replan" },
+        });
+        audit.append(
+          "task.diagnosis-withdraw-authorized",
+          "task",
+          prior.taskId,
+          {
+            replacementTaskId: state.taskId,
+            executionId: "previous-investigation",
+            diagnosisClass: "task-content",
+          },
+        );
+      });
+    },
+  ]),
+] satisfies [string, Setup][]) {
+  test(`investigator routing storage rejection: ${name} leaves its sibling eligible`, async () => {
+    const investigated: string[] = [];
+    using f = fixture(regularOptions);
+    const state = task(f, "plan", "actor-failed");
+    seed(f, state);
+    const sibling = addInvestigatorTask(f, "healthy");
+    f.store.transitionV2Task(
+      sibling.taskId,
+      f.store.v2Task(sibling.taskId)!.revision,
+      {
+        stage: "plan",
+        reason: "fixture-sibling",
+        holdReason: "actor-failed",
+      },
+    );
+    const options = {
+      async investigate(input: { taskId: string }) {
+        investigated.push(input.taskId);
+        return humanDiagnosis;
+      },
+    };
+    assert.equal(await investigatorTick(f, options), true);
+    assert.equal(await investigatorTick(f, options), false);
+    assert.deepEqual(investigated, [sibling.taskId]);
+    assert.deepEqual(f.stage(), state);
+    assert.equal(
+      f.store.v2Task(sibling.taskId)?.holdReason,
+      "investigator-human",
+    );
+    assert.deepEqual(
+      observations(f)
+        .filter(({ kind }) => kind === "task.hold-command-rejected")
+        .map(({ data }) => data),
+      [
+        {
+          revision: state.revision,
+          stage: state.stage,
+          holdReason: state.holdReason,
+          request: { actor: "host", route: "investigator-routing" },
+        },
+      ],
+    );
+    assert.deepEqual(f.errors, [
+      { taskId: state.taskId, code: "hold-command-rejected" },
+    ]);
+  });
+}
+
+test("investigator routing storage rejection: a corrupted recovery record rolls back the outcome", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  assert.equal(
+    await investigatorTick(f, {
+      async investigate() {
+        f.store.withoutConductorExecution(() =>
+          f.store.workflowWrite((db) => {
+            db.query(
+              "UPDATE v2_recovery SET data = 'null' WHERE task_id = ?",
+            ).run(f.taskId);
+          }),
+        );
+        return humanDiagnosis;
+      },
+    }),
+    false,
+  );
+  assert.deepEqual(f.stage(), state);
+  const events = observations(f);
+  assert.ok(events.some(({ kind }) => kind === "task.investigator-started"));
+  assert.ok(events.some(({ kind }) => kind === "task.hold-command-rejected"));
+  assert.ok(
+    !events.some(
+      ({ kind }) =>
+        kind === "task.investigator-finished" ||
+        kind === "task.recovery-duration",
+    ),
+  );
+  assert.deepEqual(f.errors, [
+    { taskId: state.taskId, code: "hold-command-rejected" },
+  ]);
+});
+
+for (const [timing, failure] of [
+  ["before candidate selection", "credential-leak"],
+  ["before candidate selection", "scan-incomplete"],
+  ["during evidence preparation", "credential-leak"],
+  ["during evidence preparation", "scan-incomplete"],
+] as const) {
+  test(`investigator routing protection: records ${failure} when records break ${timing}`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "plan", "actor-failed");
+    if (timing === "before candidate selection")
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.investigator-finished", "task", state.taskId, {
+          revision: state.revision - 1,
+          executionId: "old-investigation",
+          cause: { stage: "", target: "", evidence: "" },
+          decision: { action: "human", reason: "recommended-human" },
+        }),
+      );
+    const before = observations(f);
+    const evidence =
+      failure === "credential-leak"
+        ? `Bearer ${"x".repeat(24)}`
+        : "fixture guest output";
+    let calls = 0;
+    let dispatches = 0;
+    assert.equal(
+      await investigatorTick(
+        f,
+        {
+          async readInvestigatorGuestOutput() {
+            if (timing === "during evidence preparation")
+              f.store.withoutConductorExecution(() =>
+                f.store.workflowWrite((db) => {
+                  db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
+                    state.taskId,
+                  );
+                }),
+              );
+            return evidence;
+          },
+          async scan(...sources) {
+            if (failure === "scan-incomplete" && sources.includes(evidence))
+              throw new CredentialScanIncomplete();
+          },
+          async investigate() {
+            calls++;
+            return humanDiagnosis;
+          },
+        },
+        () => dispatches++,
+      ),
+      true,
+    );
+    assert.equal(calls, 0);
+    assert.equal(dispatches, timing === "before candidate selection" ? 0 : 1);
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: state.stage,
+      holdReason: failure,
+      revision: state.revision + 1,
+    });
+    const events = observations(f).slice(before.length);
+    assert.deepEqual(
+      events.map(({ kind }) => kind),
+      ["task.investigator-finished", "task.stage-changed"],
+    );
+    assert.partialDeepStrictEqual(events[0]?.data, {
+      revision: state.revision,
+      executionId: null,
+      cause: { stage: "plan", target: "actor-failed" },
+      failure,
+      decision: { action: "human", reason: "hard-stop" },
+    });
+    assert.ok(!JSON.stringify(events).includes(evidence));
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const [name, duringScreen] of [
+  [
+    "the revision is already rejected",
+    (f, state) =>
+      f.store.workflowWrite((db, audit) =>
+        recordRejectedTaskHold(db, audit, state, {
+          actor: "host",
+          route: "investigator-routing",
+        }),
+      ),
+  ],
+  [
+    "Goal discard is requested",
+    (f, state) =>
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("goal.discard-authorized", "goal", state.goalId, {
+          workflow: "v2",
+          origin: { kind: "operator", channel: "operator-ui" },
+          deferred: [state.taskId],
+        }),
+      ),
+  ],
+  [
+    "a gate check starts",
+    (f, state) =>
+      f.store.beginCheckRun({
+        taskId: state.taskId,
+        name: "fixture-gate-check",
+        location: "host",
+        mode: "gate",
+        point: "before-ai-review",
+        commit: candidate,
+      }),
+  ],
+  [
+    "a host check job starts",
+    (f) =>
+      Object.defineProperty(f.store, "hostCheckJob", {
+        value: () => ({ status: "running" }),
+      }),
+  ],
+] satisfies [string, Setup][]) {
+  test(`investigator routing protection: a rejected candidate leaves the hold unchanged when ${name} during screening`, async (t) => {
+    using f = fixture(regularOptions);
+    const { store } = f;
+    const state = task(f, "check", "actor-failed");
+    store.workflowWrite((db) => {
+      db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(state.taskId);
+    });
+    const taskEvents = { subjectId: state.taskId, limit: 100 };
+    let before: ReturnType<typeof store.listEvents> | undefined;
+    const write = t.mock.method(store, "workflowWrite");
+    assert.equal(
+      await investigatorTick(
+        f,
+        {
+          async readInvestigatorGuestOutput() {
+            duringScreen(f, state);
+            before = store.listEvents(taskEvents);
+            write.mock.resetCalls();
+            return `Bearer ${"x".repeat(24)}`;
+          },
+          async investigate() {
+            assert.fail("A rejected candidate cannot run the Investigator");
+          },
+        },
+        () => assert.fail("A rejected candidate cannot dispatch work"),
+      ),
+      false,
+    );
+    assert.ok(before);
+    assert.deepEqual(f.stage(), state);
+    assert.deepEqual(store.listEvents(taskEvents), before);
+    // The source guard also rejects that revision. The earlier check must
+    // return directly without the rollback and second rejection transaction.
+    assert.equal(write.mock.callCount(), 1);
+  });
+}
+
+test("investigator routing protection: a saved boundary stop finishes after recovery history breaks", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "scan-incomplete", {
+    stop: classifyStop({ code: "scan-incomplete" }, now),
+  });
+  seedInterruptedInvestigation(f, state, true);
+  const before = observations(f);
+  assert.equal(
+    await investigatorTick(f, undefined, () => {
+      f.store.workflowWrite((db) => {
+        db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(
+          state.taskId,
+        );
+      });
+    }),
+    true,
+  );
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+        decision: { action: "human", reason: "hard-stop" },
+      },
+    },
+  ]);
+  assert.deepEqual(f.errors, []);
+});
+
+for (const failure of ["credential-leak", "scan-incomplete"] as const) {
+  test(`investigator routing protection: records ${failure} when recovery history breaks during diagnosis`, async () => {
+    using f = fixture(regularOptions);
+    const state = task(f, "plan", "host-error");
+    const answer =
+      failure === "credential-leak"
+        ? `Bearer ${"x".repeat(24)}`
+        : "fixture scan failure";
+    let elapsedMs = 0;
+    assert.equal(
+      await investigatorTick(
+        f,
+        {
+          async investigate() {
+            f.store.withoutConductorExecution(() =>
+              f.store.workflowWrite((db) => {
+                db.query(
+                  "UPDATE v2_recovery SET data = 'null' WHERE task_id = ?",
+                ).run(state.taskId);
+              }),
+            );
+            return answer;
+          },
+          async scan(...sources) {
+            if (failure === "scan-incomplete" && sources.includes(answer))
+              throw new CredentialScanIncomplete();
+          },
+        },
+        undefined,
+        () => (elapsedMs += 10),
+      ),
+      true,
+    );
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: state.stage,
+      holdReason: failure,
+      revision: state.revision + 1,
+    });
+    const events = f.store.listEvents({ subjectId: state.taskId, limit: 100 });
+    const started = events.find(
+      ({ kind }) => kind === "task.investigator-started",
+    )?.data as { executionId: string; cause: unknown } | undefined;
+    assert.ok(started);
+    assert.partialDeepStrictEqual(started, { repair: "infrastructure" });
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "task.investigator-finished")?.data,
+      {
+        revision: state.revision,
+        executionId: started.executionId,
+        cause: started.cause,
+        failure,
+        decision: { action: "human", reason: "hard-stop" },
+      },
+    );
+    assert.ok(!JSON.stringify(events).includes(answer));
+    assert.ok(
+      !events.some(
+        ({ kind }) =>
+          kind === "task.hold-command-rejected" ||
+          kind === "task.recovery-duration",
+      ),
+    );
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("investigator routing storage rejection: a model rejection fences the held revision", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "plan", "actor-failed");
+  const getTask = f.store.getTask.bind(f.store);
+  f.store.getTask = (taskId) => {
+    const record = getTask(taskId);
+    return (
+      record && {
+        ...record,
+        content: {
+          ...record.content,
+          budgets: { ...record.content.budgets, maxRetries: NaN },
+        },
+      }
+    );
+  };
+  const options = {
+    async investigate() {
+      return { ...humanDiagnosis, recommended: "retry-stage" };
+    },
+  };
+  assert.equal(await investigatorTick(f, options), false);
+  assert.equal(await investigatorTick(f, options), false);
+  assert.deepEqual(f.stage(), state);
+  const events = observations(f);
+  assert.equal(
+    events.filter(({ kind }) => kind === "task.investigator-started").length,
+    1,
+  );
+  assert.ok(!events.some(({ kind }) => kind === "task.investigator-finished"));
+  assert.partialDeepStrictEqual(
+    events.filter(({ kind }) => kind === "task.hold-command-rejected"),
+    [
+      {
+        kind: "task.hold-command-rejected",
+        data: {
+          revision: state.revision,
+          request: { actor: "host", route: "investigator-routing" },
+        },
+      },
+    ],
+  );
+  assert.deepEqual(f.errors, [
+    { taskId: state.taskId, code: "hold-command-rejected" },
+  ]);
+});
 
 test("investigator hold parity: a stale candidate does not apply a failed result", async () => {
   using f = fixture(regularOptions);

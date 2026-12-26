@@ -9,7 +9,26 @@ import {
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
 import type { GoalNote, GoalNoteCredentialScanner } from "./goal-note.ts";
-import { sameRecoveryCause } from "./stop-reasons.ts";
+import {
+  checkInvestigatorCause,
+  checkInvestigatorRoutingCounts,
+  checkRouteDiagnosisInvestigatorRoutingRequires,
+  diagnosisReplanLimit,
+  investigatorCauseMatches,
+  investigatorClassMatches,
+  investigatorHardStop,
+  investigatorReplacementMatches,
+  investigatorRouteReason,
+  investigatorStageRetryLimit,
+  makeInvestigatorRoutingId,
+  nextDiagnosisReplanCount,
+  nextInvestigatorStageRetryCount,
+  nextTaskRoundTrip,
+  type InvestigatorAnswer,
+  type InvestigatorStop,
+  type RouteDiagnosisInvestigatorRoutingParams,
+} from "../generated/domain/Workflow.ts";
+import { safeTime } from "./stop-reasons.ts";
 import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
 
 export const repairClasses = [
@@ -137,6 +156,7 @@ export type DiagnosisDecision =
         | "human-only-stop"
         | Extract<StopReason, { kind: "budget-exhausted" }>["code"]
         | "repeat-hold"
+        | "investigator-routing-record"
         | "investigator-failed"
         | "review-concern-recovery-timeout"
         | "missing-goal-note"
@@ -178,83 +198,158 @@ export function nextConsecutiveReplans(
   count: number,
   event: "merged" | "replanned",
 ): number {
-  return event === "merged" ? 0 : count + 1;
+  return nextDiagnosisReplanCount(count, event === "merged");
 }
+
+function routingStop(stop: StopReason | undefined): InvestigatorStop {
+  switch (stop?.kind) {
+    case "boundary-violation":
+      return { kind: "Boundary" };
+    case "human-only":
+      return { kind: "HumanOnly", diagnosable: stop.diagnosable === true };
+    case "budget-exhausted":
+      return { kind: "Exhausted" };
+    case "recoverable":
+      return { kind: "Recoverable" };
+    default:
+      return { kind: "Open" };
+  }
+}
+
+function routingAnswer(result: DiagnosisResult | "failed"): InvestigatorAnswer {
+  if (result === "failed") return { kind: "Failed" };
+  if (!result.ok)
+    return {
+      kind: "Invalid",
+      credentialLeak: result.error === "credential-leak",
+    };
+  return {
+    kind: "Diagnosed",
+    classification: result.diagnosis.class ?? undefined,
+    recommended: result.diagnosis.recommended,
+  };
+}
+
+export function validInvestigatorCause(value: unknown): value is RecoveryCause {
+  if (!value || typeof value !== "object") return false;
+  const { stage, target, evidence } = value as Record<string, unknown>;
+  return (
+    typeof stage === "string" &&
+    typeof target === "string" &&
+    typeof evidence === "string" &&
+    !checkInvestigatorCause({ stage, target, evidence }).length
+  );
+}
+
+// 診断の振り分けは永続化しない。モデルのコマンドには判定専用の ID を渡す。
+const routingId = makeInvestigatorRoutingId("investigator-routing");
+if (!routingId.ok) throw new Error("invalid-investigator-routing-id");
+const pendingRouting = { id: routingId.value, state: "Pending" } as const;
 
 export function routeDiagnosis(
   result: DiagnosisResult | "failed",
   state: DiagnosisState,
 ): DiagnosisDecision {
   const { stop, holds } = state;
-  if (
-    stop?.kind === "boundary-violation" ||
-    (result !== "failed" && !result.ok && result.error === "credential-leak")
-  )
+  const modeledStop = routingStop(stop);
+  const answer = routingAnswer(result);
+  if (investigatorHardStop(modeledStop, answer))
     return { action: "human", reason: "hard-stop" };
-  if (stop?.kind === "human-only" && !stop.diagnosable)
-    return { action: "human", reason: "human-only-stop" };
-  if (stop?.kind === "budget-exhausted")
-    return { action: "human", reason: stop.code };
-  if (state.taskBudgetExhausted)
-    return { action: "human", reason: "task-budget" };
-  // Round trips measure the Task's content quality: at the limit the Task
-  // goes to the Operator whatever the diagnosis recommends.
-  if (state.roundTrips >= state.roundTripLimit)
-    return { action: "human", reason: "round-trip-limit" };
-  if (state.collisions >= state.collisionLimit)
-    return { action: "human", reason: "collision-limit" };
-  if (stop?.kind === "recoverable")
-    return { action: "use-resume-policy", reason: "recoverable-stop" };
+
+  const roundTrips = safeTime(state.roundTrips);
+  const collisions = safeTime(state.collisions);
+  const roundTripLimit = safeTime(state.roundTripLimit);
+  const collisionLimit = safeTime(state.collisionLimit);
+  const stageRetryLimit = safeTime(state.stageRetryLimit);
+  const stageRetries = safeTime(state.stageRetries);
+  const consecutiveReplans = safeTime(state.consecutiveReplans);
+  const counts = {
+    ...(roundTrips !== undefined && { roundTrips }),
+    ...(collisions !== undefined && { collisions }),
+  };
+  const params: RouteDiagnosisInvestigatorRoutingParams = {
+    limits: {
+      ...(roundTripLimit !== undefined && { roundTrips: roundTripLimit }),
+      ...(collisionLimit !== undefined && { collisions: collisionLimit }),
+      ...(stageRetryLimit !== undefined && { stageRetries: stageRetryLimit }),
+    },
+    ...(stageRetries !== undefined && { stageRetries }),
+    ...(consecutiveReplans !== undefined && { consecutiveReplans }),
+  };
+  if (
+    checkInvestigatorRoutingCounts(counts).length ||
+    checkRouteDiagnosisInvestigatorRoutingRequires(pendingRouting, params) ||
+    (holds.policy === "pr6" &&
+      (!validInvestigatorCause(holds.currentCause) ||
+        !holds.previouslyDiagnosedCauses.every(validInvestigatorCause) ||
+        (holds.replacedTaskDiagnosis &&
+          !validInvestigatorCause(holds.replacedTaskDiagnosis.cause))))
+  )
+    return { action: "human", reason: "investigator-routing-record" };
 
   const repeatHold =
     holds.policy === "pr5"
       ? holds.previouslyDiagnosed
       : holds.previouslyDiagnosedCauses.some((cause) =>
-          sameRecoveryCause(cause, holds.currentCause),
+          investigatorCauseMatches(cause, holds.currentCause),
         );
-  if (repeatHold) return { action: "human", reason: "repeat-hold" };
-  if (result === "failed")
-    return { action: "human", reason: "investigator-failed" };
-  if (!result.ok) return { action: "human", reason: "invalid-diagnosis" };
-
-  const diagnosis = result.diagnosis;
-  if (diagnosis.class === "unknown")
-    return { action: "human", reason: "unknown-class" };
+  const replaced =
+    holds.policy === "pr6" ? holds.replacedTaskDiagnosis : undefined;
+  const diagnosis =
+    result !== "failed" && result.ok ? result.diagnosis : undefined;
   const repeatedReplacement =
-    holds.policy === "pr5"
-      ? holds.replacedTaskClass === diagnosis.class
-      : holds.replacedTaskDiagnosis?.class === diagnosis.class &&
-        holds.replacedTaskDiagnosis.cause.stage === holds.currentCause.stage &&
-        holds.replacedTaskDiagnosis.cause.target === holds.currentCause.target;
-  if (repeatedReplacement)
-    return { action: "human", reason: "repeat-replacement-class" };
-
-  switch (diagnosis.recommended) {
-    case "executor-fix":
+    !!diagnosis &&
+    (holds.policy === "pr5"
+      ? investigatorClassMatches(holds.replacedTaskClass, diagnosis.class)
+      : !!replaced &&
+        diagnosis.class != null &&
+        investigatorReplacementMatches(
+          replaced.class,
+          diagnosis.class,
+          replaced.cause,
+          holds.currentCause,
+        ));
+  const reason = investigatorRouteReason(
+    modeledStop,
+    answer,
+    state.taskBudgetExhausted,
+    counts,
+    params.limits,
+    repeatHold,
+    repeatedReplacement,
+    state.mayReplaceTask,
+    stageRetries,
+    consecutiveReplans,
+  );
+  switch (reason) {
+    case "recorded-budget-stop":
+      if (stop?.kind === "budget-exhausted")
+        return { action: "human", reason: stop.code };
+      return { action: "human", reason: "investigator-routing-record" };
+    case "recoverable-stop":
+      return { action: "use-resume-policy", reason };
+    case "recommended-executor-fix":
       return {
         action: "executor-fix",
-        reason: "recommended-executor-fix",
-        roundTrips: state.roundTrips + 1,
+        reason,
+        roundTrips: nextTaskRoundTrip(roundTrips!),
       };
-    case "replan":
-      if (state.consecutiveReplans >= DIAGNOSIS_REPLAN_LIMIT)
-        return { action: "human", reason: "replan-limit" };
-      return state.mayReplaceTask
-        ? { action: "replan", reason: "recommended-replan" }
-        : { action: "human", reason: "replacement-requires-human" };
-    case "retry-stage":
-      if (state.stageRetries >= state.stageRetryLimit)
-        return { action: "human", reason: "stage-retry-limit" };
+    case "recommended-replan":
+      return { action: "replan", reason };
+    case "recommended-retry-stage":
       return {
         action: "retry-stage",
-        reason: "recommended-retry-stage",
-        stageRetries: state.stageRetries + 1,
+        reason,
+        stageRetries: nextInvestigatorStageRetryCount(stageRetries!),
       };
-    case "human":
-      return { action: "human", reason: "recommended-human" };
     default:
-      // These operations require the host's repair-specific preconditions.
-      return { action: "human", reason: "repair-action-rejected" };
+      return {
+        action: "human",
+        reason: reason as Extract<
+          DiagnosisDecision,
+          { action: "human" }
+        >["reason"],
+      };
   }
 }
 
@@ -269,5 +364,5 @@ export interface InvestigatorInput {
   repair?: "stalled" | RepairClass;
 }
 
-export const DIAGNOSIS_REPLAN_LIMIT = 2;
-export const INVESTIGATOR_STAGE_RETRY_LIMIT = 1;
+export const DIAGNOSIS_REPLAN_LIMIT = diagnosisReplanLimit();
+export const INVESTIGATOR_STAGE_RETRY_LIMIT = investigatorStageRetryLimit();

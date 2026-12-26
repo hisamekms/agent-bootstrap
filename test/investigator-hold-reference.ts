@@ -26,7 +26,14 @@ preloadStoreHoldSource(
       ),
       "utf8",
     );
+    const legacyImports =
+      name === "investigator-runtime"
+        ? 'import { EMPTY_RECOVERY_SNAPSHOT, sameRecoveryCause } from "./stop-reasons.ts";\n' +
+          'import { v2Diagnosis } from "./investigator-store.ts";\n' +
+          'import { v2RecoverySnapshot } from "./workflow-store.ts";\n'
+        : "";
     return (
+      legacyImports +
       current.slice(0, current.indexOf(start)) +
       before +
       (end ? current.slice(current.indexOf(end)) : "")
