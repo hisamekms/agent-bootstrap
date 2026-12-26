@@ -149,12 +149,16 @@ function wiringMutations() {
       investigator,
       [
         ["holdReviewConcernHandoff", "expired review"],
+        [
+          "holdInvestigatorFailure",
+          "records scan-incomplete when records break before candidate selection",
+        ],
         ["holdInvestigatorRepairFailure", "workplace restart exhausted"],
         ["holdInvestigatorLimit", "collision limit"],
         ["holdRepeatedInvestigatorCause", "repeat cause"],
-        ["holdInvestigatorFailure", "diagnosis credential"],
         ["holdInvestigatorFailure", "diagnosis prerequisite"],
         ["holdInvestigatorRepairFailure", "diagnosis repair failed"],
+        ["holdInvestigatorFailure", "diagnosis credential"],
         ["holdInvestigatorDiagnosis", "diagnosis human"],
         ["holdInvestigatorRepairFailure", "blocked repair"],
         ["holdInvestigatorConfiguration", "slot configuration"],
@@ -216,7 +220,14 @@ function wiringMutations() {
     [
       investigator,
       "saved run on credential-leak",
-      "recordRejectedTaskHold(db, audit, current);",
+      `recordRejectedTaskHold(
+            db,
+            audit,
+            current,
+            error.routingRecord
+              ? { actor: "host", route: "investigator-routing" }
+              : undefined,
+          );`,
       "void current;",
     ],
     [
@@ -234,8 +245,8 @@ function wiringMutations() {
     [
       rejected,
       "only one committed hold rejection",
-      "if (hasRejectedTaskHold(db, taskId, revision)) return;",
-      "void revision;",
+      ": hasRejectedTaskHold(db, taskId, revision)",
+      ": false",
     ],
     [
       store,

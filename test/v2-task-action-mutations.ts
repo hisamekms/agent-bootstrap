@@ -104,6 +104,7 @@ const mutationIndex = "AB_TASK_ACTION_MUTATION_INDEX";
 const tests = [
   "test/v2-task-action-rules-equivalence.test.ts",
   "test/local-orchestrator-v2-task-action-rules.test.ts",
+  "test/task-resume-model.test.ts",
 ];
 
 function runTests(args: string[]) {

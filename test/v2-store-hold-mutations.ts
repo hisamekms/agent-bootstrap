@@ -120,10 +120,10 @@ const storeMutations = [
     path: storePath,
     label: "store: write an approval-inputs hold even when requires rejects it",
     before: `if (!change) return null;
-        return transitionV2Task(db, audit, state.taskId, state.revision, {
+        return transitionV2Task(db, audit, current.taskId, current.revision, {
           ...change,
           reason: approvalInputsUnavailableHold(),`,
-    after: `return transitionV2Task(db, audit, state.taskId, state.revision, {
+    after: `return transitionV2Task(db, audit, current.taskId, current.revision, {
           ...(change ?? { stage: state.stage, holdReason: approvalInputsUnavailableHold() }),
           reason: approvalInputsUnavailableHold(),`,
   },
