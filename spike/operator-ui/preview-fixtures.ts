@@ -2526,7 +2526,11 @@ export function createPreviewMethods(
                 .filter(
                   ({ status, released }) => status !== "done" && !released,
                 )
-                .map(({ id, ref }) => ({ id, ref }));
+                .map((entry) =>
+                  entry.status === "missing"
+                    ? { id: null, ref: "依存先不明" }
+                    : { id: entry.id, ref: entry.ref },
+                );
         return {
           id: goal.id,
           ref: goal.ref,

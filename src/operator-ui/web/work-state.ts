@@ -82,6 +82,7 @@ export function goalWorkState({
       if (owner === "ai" || publish.closeDiscard) return "waiting";
       break;
     case "decomposition-input-too-large":
+    case "dependency-missing":
       return "failed";
     case "waiting-for-goals":
     case "dependency-cancelled":

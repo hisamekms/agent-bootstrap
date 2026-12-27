@@ -445,6 +445,32 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
   }
 });
 
+test("readyTasks skips only the Goal with a missing dependency", () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const blocked = registerGoal(store);
+  const healthy = registerGoal(store);
+  const blockedTask = store.proposeTask({ ...task, goalId: blocked }, operator);
+  const healthyTask = store.proposeTask({ ...task, goalId: healthy }, operator);
+  assert.equal(blockedTask.status, "registered");
+  assert.equal(healthyTask.status, "registered");
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [blockedTask.taskId, healthyTask.taskId],
+  );
+
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), blocked);
+  });
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [healthyTask.taskId],
+  );
+  assert.equal(store.claimTask(blockedTask.taskId), null);
+});
+
 test("automatic decomposition waits and retries before pinning a dependent Goal", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;

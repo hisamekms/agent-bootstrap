@@ -3917,7 +3917,10 @@ export function createInboxPanel(
       }
       return row;
     }
-    if (item.kind === "goal-dependency-cancelled") {
+    if (
+      item.kind === "goal-dependency-cancelled" ||
+      item.kind === "goal-dependency-missing"
+    ) {
       const { goalId, goalRef } = item.subject;
       const links = goalLink(goalId, goalRef);
       for (const link of links)
@@ -5466,6 +5469,8 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
       return `待機中（${reason.goalRefs.join("、")} の完了待ち）`;
     case "dependency-cancelled":
       return `依存先の Goal が取り消されました（${reason.goalRefs.join("、")}）`;
+    case "dependency-missing":
+      return "依存先が見つかりません";
     case "failed":
       return `${reason.taskRef} · ${failureGuide(reason.code).summary}`;
     case "decomposing":
@@ -6709,8 +6714,11 @@ function goalDependencies(
       group(
         "ul",
         "stack",
-        ...goal.dependencies.map(({ id, ref, title, status, released }) =>
-          group(
+        ...goal.dependencies.map((dependency) => {
+          if (dependency.status === "missing")
+            return textElement("li", "依存先が見つかりません");
+          const { id, ref, title, status, released } = dependency;
+          return group(
             "li",
             "rowline",
             action(ref, `dependency:${id}`, () => selectGoal(id), "link"),
@@ -6734,8 +6742,8 @@ function goalDependencies(
                   ),
                 ]
               : []),
-          ),
-        ),
+          );
+        }),
       ),
     ]),
   ];
@@ -12066,11 +12074,12 @@ function goalDependencyReleaseAction(
         current.ref !== goal.ref ||
         current.status !== "active" ||
         !current.dependencies?.some(
-          ({ id, ref, status, released }) =>
-            id === dependency.id &&
-            ref === dependency.ref &&
-            status !== "done" &&
-            !released,
+          (entry) =>
+            entry.status !== "missing" &&
+            entry.id === dependency.id &&
+            entry.ref === dependency.ref &&
+            entry.status !== "done" &&
+            !entry.released,
         )
       )
         throw new Error("stale-confirmation");
@@ -16691,7 +16700,9 @@ export function createHostPanel(
           const goalDecisions = splitDecisions(decisions);
           const humanDecisions = goalDecisions.human.filter(
             ({ kind }) =>
-              kind !== "pr-merge" && kind !== "goal-dependency-cancelled",
+              kind !== "pr-merge" &&
+              kind !== "goal-dependency-cancelled" &&
+              kind !== "goal-dependency-missing",
           );
           const compact = goalDecisionDisclosures.get(detail.id) ?? {};
           goalDecisionDisclosures.set(detail.id, compact);

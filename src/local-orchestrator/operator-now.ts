@@ -188,7 +188,11 @@ function activeGoals(
   const entries = selected.map(({ id, ref, content, createdAt }) => {
     const waitingFor = (dependencies.get(id) ?? [])
       .filter(({ status, released }) => status !== "done" && !released)
-      .map(({ id, ref }) => ({ id, ref }));
+      .map((entry) =>
+        entry.status === "missing"
+          ? { id: null, ref: "依存先不明" }
+          : { id: entry.id, ref: entry.ref },
+      );
     const rows = tasksForGoal.all(id, remaining + 1);
     const omittedTasks = rows.length > remaining;
     if (omittedTasks) {

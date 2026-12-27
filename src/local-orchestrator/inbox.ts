@@ -50,6 +50,7 @@ export type ConciergePlannerAskUnavailable = {
 type Kind =
   | "goal-registration"
   | "goal-dependency-cancelled"
+  | "goal-dependency-missing"
   | "task-registration"
   | "integration"
   | "host-check"
@@ -250,7 +251,8 @@ export async function conciergeInbox(
             entry.kind === "task-v2-merge" ||
             entry.kind === "task-v2-held" ||
             entry.kind === "goal-v2-held" ||
-            entry.kind === "goal-dependency-cancelled")),
+            entry.kind === "goal-dependency-cancelled" ||
+            entry.kind === "goal-dependency-missing")),
     );
   const proposals = pending.flatMap(({ entry: { kind, subject } }) => {
     if (
@@ -300,7 +302,11 @@ export async function conciergeInbox(
         next: "オペレーターが Workplace の「判断待ち」で「判断をメモに書く」を選んで回答してください。",
         plannerAsk,
       };
-    if (kind === "goal-dependency-cancelled") return { ...item, next };
+    if (
+      kind === "goal-dependency-cancelled" ||
+      kind === "goal-dependency-missing"
+    )
+      return { ...item, next };
     if (
       kind === "task-v2-review" ||
       kind === "task-v2-merge" ||
@@ -585,6 +591,9 @@ function readInbox(
     const task = taskRef ?? taskId?.slice(0, 8);
 
     const taskReview = kind === "task-v2-review";
+    const dependencyNotice =
+      kind === "goal-dependency-cancelled" ||
+      kind === "goal-dependency-missing";
     const taskMerge =
       kind === "task-v2-merge" ||
       kind === "task-v2-auto-merge-sample" ||
@@ -755,6 +764,10 @@ function readInbox(
         title = `${goalRef} の依存先 ${row.modelText} が取り消されました`;
         next = "Workplace で依存を外すか、この Goal を取り消してください。";
         break;
+      case "goal-dependency-missing":
+        title = `${goalRef} の依存先が見つかりません`;
+        next = "Workplace でこの Goal を破棄してください。";
+        break;
       case "task-succeeded":
       case "task-running":
         weight = "info";
@@ -785,7 +798,7 @@ function readInbox(
         workplace: "Workplace の Task 詳細で失敗と保留理由を確認してください。",
       }),
       next:
-        kind === "goal-dependency-cancelled" || taskReview || taskMerge
+        dependencyNotice || taskReview || taskMerge
           ? next
           : needsWorkplace
             ? workplace
@@ -799,7 +812,7 @@ function readInbox(
         ...(proposalId && { proposalId }),
         ...(executionId && { executionId }),
       },
-      ...(kind !== "goal-dependency-cancelled" &&
+      ...(!dependencyNotice &&
         row.modelText && {
           modelText: escapeTerminalControls(row.modelText),
         }),

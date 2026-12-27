@@ -179,6 +179,10 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
       },
       "yours",
     ],
+    "dependency-missing": [
+      { owner: "human", reason: { kind: "dependency-missing" } },
+      "failed",
+    ],
     "waiting-for-goals": [
       {
         owner: "idle",
