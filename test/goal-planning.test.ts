@@ -50,6 +50,10 @@ import {
 } from "../src/local-orchestrator/goal-note.ts";
 import { writeGoalNote } from "../src/local-orchestrator/goal-planning-store.ts";
 import {
+  idlePlanningGoals,
+  planningTrigger,
+} from "../src/local-orchestrator/goal-planning-store.ts";
+import {
   planGoal,
   GoalPlannerFailure,
   type GoalPlanner,
@@ -64,6 +68,7 @@ import {
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import {
+  operatorGoal,
   operatorProblems,
   readOperatorProblems,
   operatorTask,
@@ -279,6 +284,139 @@ function addTask(store: Store, goalId: string) {
   assert.equal(receipt.status, "registered");
   return receipt.taskId;
 }
+
+test("prepareGoalHandoffs records a withdrawn Task's executor handoff", async () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const taskId = addTask(f.store, goalId);
+  const doneTaskId = addTask(f.store, goalId);
+  const doneInitial = f.store.transitionV2Task(doneTaskId, 0, {
+    stage: "implement",
+    reason: "fixture",
+    baseMainCommit: main,
+    candidateCommit: candidate,
+  })!;
+  f.store.transitionV2Task(doneTaskId, doneInitial.revision, {
+    stage: "done",
+    reason: "pr-merged",
+  });
+  const initial = f.store.transitionV2Task(taskId, 0, {
+    stage: "implement",
+    reason: "fixture",
+    baseMainCommit: main,
+    candidateCommit: candidate,
+  })!;
+  const executionId = randomUUID();
+  f.store.workflowWrite((db, audit) => {
+    audit.append("conductor.execution-started", "task", taskId, {
+      executionId,
+      reservedGoalId: goalId,
+      work: "task",
+    });
+    saveExecutorCheckpoint(
+      db,
+      audit,
+      initial,
+      candidate,
+      "Verified the local fixture.",
+      executionId,
+    );
+    transitionV2Task(db, audit, taskId, initial.revision, {
+      stage: "withdrawn",
+      reason: "operator-withdraw",
+    });
+    audit.append("conductor.execution-finished", "task", taskId, {
+      executionId,
+      outcome: "succeeded",
+    });
+  });
+
+  assert.equal(f.store.prepareGoalHandoffs(goalId), true);
+  assert.equal(
+    f.store
+      .getGoalNote(goalId)!
+      .sections["findings-handoff"].some(
+        ({ provenance }) =>
+          provenance.taskId === taskId &&
+          provenance.executionId === executionId,
+      ),
+    true,
+  );
+  assert.equal(
+    f.store
+      .getGoalNote(goalId)!
+      .sections["host-records"]?.some(
+        ({ provenance, stage }) =>
+          provenance.taskId === taskId && stage === "withdrawn",
+      ),
+    true,
+  );
+});
+
+test("idle planning and planning triggers include both terminal stage records", () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const terminalTask = (stage: "done" | "withdrawn") => {
+    const taskId = addTask(f.store, goalId);
+    const state = f.store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    })!;
+    f.store.transitionV2Task(taskId, state.revision, {
+      stage,
+      reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+    });
+    return taskId;
+  };
+  terminalTask("done");
+  const withdrawnTaskId = terminalTask("withdrawn");
+  const withdrawnEvent = f.store
+    .listEvents({ subjectId: withdrawnTaskId, limit: 20 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.stage-changed" &&
+        (data as { to?: string }).to === "withdrawn",
+    );
+  assert.ok(withdrawnEvent);
+  f.store.workflowRead((db) => {
+    assert.deepEqual(idlePlanningGoals(db), [{ id: goalId }]);
+    assert.equal(planningTrigger(db, goalId), withdrawnEvent.id);
+  });
+});
+
+test("discarding Goal ownership ignores done and withdrawn Tasks", () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const terminal = (stage: "done" | "withdrawn") => {
+    const taskId = addTask(f.store, goalId);
+    const started = f.store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+      holdReason: "publish-disabled",
+    })!;
+    f.store.transitionV2Task(taskId, started.revision, {
+      stage,
+      reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+      holdReason: "publish-disabled",
+    });
+  };
+  terminal("done");
+  terminal("withdrawn");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("goal.discard-authorized", "goal", goalId, {
+      workflow: "v2",
+      origin: "fixture",
+    }),
+  );
+  assert.deepEqual(operatorGoal(f.store, goalId)?.turn, {
+    owner: "ai",
+    reason: { kind: "discarding" },
+  });
+});
 
 test("v2 Planner registers Goal-external paths and records them as plan evidence", async () => {
   using f = fixture();

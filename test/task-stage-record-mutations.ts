@@ -276,7 +276,7 @@ const wiring = [
     label: "show a terminal stage record rejection in the inbox",
     path: orchestrator,
     before:
-      "AND s.stage NOT IN ('done', 'withdrawn')\n            AND (${v2StageRecordRejected",
+      "AND s.stage NOT IN (${terminalStageList})\n            AND (${v2StageRecordRejected",
     after: "AND (${v2StageRecordRejected",
   },
   {
