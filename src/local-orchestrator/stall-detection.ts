@@ -1,6 +1,7 @@
 import type { Connection } from "./store.ts";
 import { automaticRetryAttempt } from "../generated/domain/Workflow.ts";
 import { safeTime } from "./stop-reasons.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
 import {
@@ -134,7 +135,7 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       WHERE g.status = 'active' AND (NOT ?3 OR EXISTS (
         SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
       )) AND NOT ${v2GoalDiscardAuthorized("g.id")}
-        AND (s.stage NOT IN ('done', 'withdrawn') OR t.status IN ('running', 'awaiting-host-check', 'failed'))
+        AND (s.stage NOT IN (${terminalStageList}) OR t.status IN ('running', 'awaiting-host-check', 'failed'))
         AND NOT EXISTS (SELECT 1 FROM events start
           WHERE start.subject_id = t.id AND start.subject_kind = 'task'
             AND start.kind = 'task.investigator-started' AND json_extract(start.data, '$.revision') = s.revision

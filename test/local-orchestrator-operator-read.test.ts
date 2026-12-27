@@ -399,6 +399,30 @@ function stallFixture() {
   };
 }
 
+test("stall observation ignores done and withdrawn Task stages", () => {
+  for (const stage of ["done", "withdrawn"] as const) {
+    using f = stallFixture();
+    const id = f.add(`${stage} Task`, stage);
+    f.observe(10_000, { implement: 1 });
+    assert.deepEqual(f.events(id), []);
+  }
+});
+
+test("stall observation clears a withdrawn Task's earlier stall as inactive", () => {
+  using f = stallFixture();
+  const id = f.add("Withdrawn Task", "withdrawn");
+  f.event(f.at, "task.stall-detected", id, {
+    stage: "implement",
+    lastProgressAt: f.at,
+    thresholdMs: 1_000,
+  });
+  f.observe(10_000);
+  assert.partialDeepStrictEqual(f.events(id)[0], {
+    kind: "task.stall-cleared",
+    data: { reason: "inactive" },
+  });
+});
+
 for (const stage of [
   "plan",
   "implement",
