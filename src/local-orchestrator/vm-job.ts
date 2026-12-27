@@ -18,7 +18,6 @@ import {
 } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import type { ProfileResources } from "../sandbox-profiles.ts";
-import type { executorPromptChanged } from "./conductor.ts";
 import { OrchestratorStore } from "./store.ts";
 
 interface Connection {
@@ -91,7 +90,7 @@ export function hasSharedVmJobs(env: NodeJS.ProcessEnv): boolean {
 
 export class ExecutorVmStartCancelled extends Error {
   readonly code:
-    "interrupted" | typeof executorPromptChanged | "workplace-drain-active";
+    "interrupted" | "executor-prompt-changed" | "workplace-drain-active";
 
   constructor(code: ExecutorVmStartCancelled["code"] = "interrupted") {
     super(code);

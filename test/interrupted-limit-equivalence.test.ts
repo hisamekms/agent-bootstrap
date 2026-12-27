@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import {
+  interruptionRetryReason,
+  stageRetryReason,
+} from "../src/generated/domain/Workflow.ts";
 import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
 import type { Connection } from "../src/local-orchestrator/store.ts";
 import {
@@ -62,6 +67,12 @@ function records(stage: Stage): RecordData[] {
     { ...same, reason: "operator-resume", revision: "3" },
     { ...same, reason: "operator-resume", revision: null },
     { ...same },
+    ...(stage === "implement"
+      ? ([
+          { from: otherStage, to: stage, revision: "not-an-integer" },
+          { from: otherStage, to: stage, revision: null },
+        ] as const)
+      : []),
   ];
 }
 
@@ -86,6 +97,43 @@ function stageEventDatabase() {
     ) STRICT`);
   return db;
 }
+
+test("モデルの既知のやり直し理由を SQL の候補が網羅する", () => {
+  const model = readFileSync(
+    new URL("../model/workflow/task-flow.dt", import.meta.url),
+    "utf8",
+  );
+  const reasons = new Set([
+    ...Array.from(model.matchAll(/"([a-z][a-z0-9-]*)"/g), (match) => match[1]!),
+    ...records("check").flatMap(({ reason }) => (reason ? [reason] : [])),
+  ]);
+  const db = stageEventDatabase();
+  try {
+    const insert = db.query(
+      "INSERT INTO events VALUES ('task', ?, 'task.stage-changed', ?)",
+    );
+    const state = { taskId: task.id, stage: "check" } as const;
+    const record = (reason: string) =>
+      JSON.stringify({ from: "check", to: "check", reason });
+    for (const reason of reasons) {
+      db.exec("DELETE FROM events");
+      insert.run(task.id, record("interrupted"));
+      insert.run(task.id, record(reason));
+      assert.equal(
+        lastV2StageReason(db, task.id, { skipStageRetry: true }),
+        stageRetryReason(reason) ? undefined : reason,
+        reason,
+      );
+      assert.equal(
+        v2InterruptionLimitReached(db, state),
+        reason === "interrupted" || interruptionRetryReason(reason),
+        reason,
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
 
 test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限は意図した並びだけが変わる", () => {
   const db = stageEventDatabase();
@@ -143,7 +191,7 @@ test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限�
             history[lastRelevant]?.reason === "interrupted" &&
             lastRelevant < history.length - 1;
           const before = previous.interruptionLimitReached(task, state);
-          const after = v2InterruptionLimitReached(db, task.id, state);
+          const after = v2InterruptionLimitReached(db, state);
           if (expectedChange) {
             assert.equal(before, false, context);
             assert.equal(after, true, context);
@@ -198,7 +246,7 @@ test("保留・段階の変更・理由の欠落は中断上限の検索を止�
         }),
       );
       assert.equal(
-        v2InterruptionLimitReached(db, task.id, {
+        v2InterruptionLimitReached(db, {
           taskId: task.id,
           stage: "check",
         }),
@@ -218,7 +266,7 @@ test("壊れた中断と再開の記録はその Task の中断上限だけに�
       "INSERT INTO events VALUES ('task', ?, 'task.stage-changed', ?)",
     );
     const reached = (taskId: string) =>
-      v2InterruptionLimitReached(db, taskId, { taskId, stage: "implement" });
+      v2InterruptionLimitReached(db, { taskId, stage: "implement" });
     for (const taskId of ["broken", "fresh", "interrupted"]) {
       record.run(
         taskId,

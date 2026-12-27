@@ -59,10 +59,19 @@ const rules: Mutation[] = [
   {
     label: "上限を 1 から 2 にする",
     path: model,
-    functionName: "interruptionLimitReached",
-    before: ">= 1",
-    after: ">= 2",
+    functionName: "maxAutomaticInterruptionRestarts",
+    before: "return 1;",
+    after: "return 2;",
     testPattern: limitTests,
+  },
+  {
+    label: "SQL の候補にない理由をモデルのやり直し理由に加える",
+    path: model,
+    functionName: "stageRetryReason",
+    before: "(reason === 'executor-vm-not-started')",
+    after:
+      "((reason === 'executor-vm-not-started') || (reason === 'unknown-reason'))",
+    testPattern: "モデルの既知のやり直し理由を SQL の候補が網羅する",
   },
   {
     label: "implement とほかの段階の分岐を入れ替える",
@@ -141,9 +150,39 @@ const wiring: Mutation[] = [
     testPattern: limitTests,
   },
   {
+    label: "operator-resume を中断の数え直しの起点から外す",
+    path: store,
+    before: '  "operator-resume",\n  "environment-resolution-resumed",',
+    after: '  "environment-resolution-resumed",',
+    testPattern:
+      "operator resume resets the implementation interruption allowance",
+  },
+  {
+    label: "中断を数えるラウンドの始まりを常に 0 にする",
+    path: store,
+    before: ".get(taskId, v2ImplementationRoundStart(db, state))!.count",
+    after: ".get(taskId, 0)!.count",
+    testPattern: "an interruption before the implementation round start",
+  },
+  {
+    label: "実装ラウンドの起点と同じ revision の中断を数える",
+    path: store,
+    before: "OR json_extract(data, '$.revision') > COALESCE(",
+    after: "OR json_extract(data, '$.revision') >= COALESCE(",
+    testPattern: "an interruption at the implementation round start",
+  },
+  {
+    label: "Check のフィードバックを探すときやり直しの記録を飛ばさない",
+    path: runtime,
+    before: "lastV2StageReason(db, state.taskId, { skipStageRetry: true })",
+    after: "lastV2StageReason(db, state.taskId)",
+    testPattern:
+      "resolution recovery ignores earlier Check feedback after a stage retry",
+  },
+  {
     label: "Conductor がモデルの上限判定を使わない",
     path: runtime,
-    before: "v2InterruptionLimitReached(db, task.id, state)",
+    before: "v2InterruptionLimitReached(db, state)",
     after: "false",
     testPattern: limitTests,
   },

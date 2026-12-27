@@ -131,17 +131,18 @@ const interruptionResetReasons = [
   "operator-resume",
   "environment-resolution-resumed",
 ] as const;
-const possibleStageRetryReasons = [
+// モデルにやり直し理由を足すときは、この候補にも足す。
+const stageRetryReasonCandidates = [
   interruptedStageReason,
   executorPromptChanged,
   executorVmNotStarted,
   ...interruptionResetReasons,
 ];
 const stageRetryReasonList = sqlList(
-  possibleStageRetryReasons.filter(stageRetryReason),
+  stageRetryReasonCandidates.filter(stageRetryReason),
 );
 const interruptionRetryReasonList = sqlList(
-  possibleStageRetryReasons.filter(interruptionRetryReason),
+  stageRetryReasonCandidates.filter(interruptionRetryReason),
 );
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
@@ -1673,9 +1674,9 @@ export function v2StageRecoveryReasons(db: Connection, taskId: string) {
 
 export function v2InterruptionLimitReached(
   db: Connection,
-  taskId: string,
   state: Pick<V2Task, "stage" | "taskId">,
 ) {
+  const { taskId } = state;
   const implementing = state.stage === "implement";
   const interruptedInRound = implementing
     ? db

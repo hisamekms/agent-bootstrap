@@ -6684,7 +6684,7 @@ export class Conductor {
     } = {},
   ) {
     const limitReached = this.#options.store.workflowRead((db) =>
-      v2InterruptionLimitReached(db, task.id, state),
+      v2InterruptionLimitReached(db, state),
     );
     if (
       limitReached &&

@@ -759,7 +759,10 @@ context Workflow {
     stageRetryReason(reason) && reason != "interrupted"
   }
 
+  function maxAutomaticInterruptionRestarts(): Int { 1 }
+
+  // 実装はラウンド内の中断回数で、ほかの段階は直前の理由が中断かどうかで判定する。
   function interruptionLimitReached(interruptedInRound: Int, lastReasonInterrupted: Bool, implementing: Bool): Bool {
-    (implementing ? interruptedInRound : lastReasonInterrupted ? 1 : 0) >= 1
+    implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
   }
 }

@@ -16485,11 +16485,19 @@ export function interruptionRetryReason(reason: string): boolean {
 }
 
 /**
- * @returns (implementing ? interruptedInRound : lastReasonInterrupted ? 1 : 0) >= 1
+ * @returns 1
  * @see model/workflow/task-flow.dt:762
  */
+export function maxAutomaticInterruptionRestarts(): number {
+    return 1;
+}
+
+/**
+ * @returns implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
+ * @see model/workflow/task-flow.dt:765
+ */
 export function interruptionLimitReached(interruptedInRound: number, lastReasonInterrupted: boolean, implementing: boolean): boolean {
-    return ((implementing ? interruptedInRound : (lastReasonInterrupted ? 1 : 0)) >= 1);
+    return (implementing ? (interruptedInRound >= maxAutomaticInterruptionRestarts()) : lastReasonInterrupted);
 }
 /** Aggregates of Workflow. */
 export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;

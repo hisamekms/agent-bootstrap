@@ -45,6 +45,7 @@ import {
   recordV2RecoveryAttempt,
   recordV2RecoveryDuration,
   restartV2CheckChange,
+  saveV2CheckEvidence,
   v2CheckFeedback,
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
@@ -2106,6 +2107,28 @@ test("an intervening retry record keeps the implementation interruption limit", 
   assert.equal(f.stage().journalAttempt, 1);
 });
 
+test("operator resume resets the implementation interruption allowance", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  const interruption = { kind: "requested", base, target: digest, at } as const;
+  for (const attempt of [0, 1]) {
+    f.journal(attempt).push(interruption);
+    await conductor.tick();
+  }
+  const held = f.stage();
+  assert.equal(held.holdReason, "interrupted-limit");
+  const resumed = f.store.resumeV2Task(f.taskId, held.revision, "operator-ui")!;
+  assert.equal(f.stageEvents().at(-1)?.reason, "operator-resume");
+  f.journal(resumed.journalAttempt).push(interruption);
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: null,
+    journalAttempt: resumed.journalAttempt + 1,
+  });
+});
+
 test("two consecutive Check interruptions reach the interruption limit on the pinned candidate", async () => {
   using f = fixture();
   const conductor = f.conductor();
@@ -2242,6 +2265,36 @@ function recordImplementationEvent(
   );
 }
 
+for (const [offset, boundary] of [
+  [0, "before"],
+  [1, "at"],
+] as const) {
+  test(`an interruption ${boundary} the implementation round start does not use its allowance`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    await conductor.tick();
+    const state = f.stage();
+    const round = f.store.transitionV2Task(f.taskId, state.revision, {
+      stage: "implement",
+      reason: "candidate-rejected",
+    })!;
+    assert.equal(round.revision, state.revision + 1);
+    recordImplementationEvent(f, "interrupted", state.revision + offset);
+    f.journal(round.journalAttempt).push({
+      kind: "requested",
+      base,
+      target: digest,
+      at,
+    });
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: null,
+      journalAttempt: round.journalAttempt + 1,
+    });
+  });
+}
+
 for (const revision of [null, "invalid", 0.5]) {
   test(`an interrupted record with revision ${JSON.stringify(revision)} uses the implementation allowance`, async () => {
     using f = fixture();
@@ -2323,6 +2376,48 @@ for (const latest of [
     assert.ok(!f.calls.includes("worker"));
   });
 }
+
+test("resolution recovery ignores earlier Check feedback after a stage retry", async () => {
+  using f = fixture({ resolve: true });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const resumed = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "environment-resolution-resumed",
+    candidateCommit: candidate,
+    candidateDigest: digest,
+  })!;
+  f.store.workflowWrite((db) =>
+    saveV2CheckEvidence(db, f.taskId, resumed.revision, "feedback", {
+      candidate,
+      digest,
+      notes: "Earlier Check feedback",
+    }),
+  );
+  const retry = f.store.transitionV2Task(f.taskId, resumed.revision, {
+    stage: "implement",
+    reason: "executor-vm-not-started",
+  })!;
+  assert.equal(
+    f.store.workflowRead((db) => v2CheckFeedback(db, retry))?.notes,
+    "Earlier Check feedback",
+  );
+  f.journal(retry.journalAttempt).push({
+    kind: "candidate.created",
+    candidate,
+    digest,
+    resolved: true,
+    at,
+  });
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: candidate,
+    holdReason: null,
+  });
+  assert.deepEqual(f.feedback, []);
+  assert.ok(!f.calls.includes("revise"));
+});
 
 test("recovery pins a completed resolve without running it again", async () => {
   using f = fixture({ resolve: true, stopAfterResolve: true });
