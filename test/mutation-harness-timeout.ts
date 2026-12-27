@@ -26,15 +26,16 @@ export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
       continue;
     if (!/^ code: "ERR_TEST_FAILURE"\s*$/.test(lines[index + 1] ?? ""))
       continue;
-    const failed = lines
-      .slice(index + 2, index + 6)
-      .find((line) => /^\(fail\) (?!<unknown>)([^\n]+)/.test(line));
-    const match = failed
-      ? /^\(fail\) (?!<unknown>)([^\n]+)/.exec(failed)
-      : undefined;
-    return match
-      ? match[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "")
-      : "node:test timeout";
+    for (const line of lines.slice(index + 2, index + 32)) {
+      if (/^\(pass\) |^\s*error: /.test(line)) break;
+      if (line.startsWith("(fail) ")) {
+        const match = /^\(fail\) (?!<unknown>)([^\n]+)/.exec(line);
+        return match
+          ? match[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "")
+          : "node:test timeout";
+      }
+    }
+    return "node:test timeout";
   }
   return undefined;
 }
