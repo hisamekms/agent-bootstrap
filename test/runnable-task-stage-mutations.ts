@@ -2,6 +2,10 @@
 // 各変異は preload で読み込ませる。モデルや生成物は書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { readFileSync } from "node:fs";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
@@ -86,8 +90,14 @@ function run(testFile: string, index?: number) {
         AB_RUNNABLE_TASK_STAGE_MUTATION: index?.toString(),
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: mutationHarnessTimeoutMs,
     },
+  );
+  throwIfMutationHarnessTimedOut(
+    result,
+    index === undefined
+      ? `runnable-task-stage baseline ${testFile}`
+      : `runnable-task-stage mutation ${mutations[index]!.label}`,
   );
   assert.ifError(result.error);
   return result;

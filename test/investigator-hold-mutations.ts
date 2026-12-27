@@ -2,6 +2,10 @@
 // in-memory source replacement and must fail a test assertion on that change.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
@@ -339,8 +343,14 @@ function run(mutation?: Mutation, selection?: Mutation["test"]) {
           : undefined,
       },
       encoding: "utf8",
-      timeout: 24_000,
+      timeout: mutationHarnessTimeoutMs,
     },
+  );
+  throwIfMutationHarnessTimedOut(
+    result,
+    mutation
+      ? `investigator-hold mutation ${mutation.label}`
+      : `investigator-hold baseline ${selection ?? "default"}`,
   );
   if (result.error) throw result.error;
   return { status: result.status, output: result.stdout + result.stderr };

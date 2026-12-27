@@ -2,6 +2,10 @@
 // 変異は Bun の preload で適用し、作業ツリーの生成物を書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
@@ -400,8 +404,14 @@ function run(index?: number) {
         AB_STAGE_RECORD_MUTATION: index?.toString(),
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: mutationHarnessTimeoutMs,
     },
+  );
+  throwIfMutationHarnessTimedOut(
+    execution,
+    index === undefined
+      ? "task-stage-record baseline"
+      : `task-stage-record mutation ${mutations[index]!.label}`,
   );
   assert.ifError(execution.error);
   return execution;

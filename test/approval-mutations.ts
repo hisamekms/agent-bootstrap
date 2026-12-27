@@ -3,6 +3,10 @@
 // モデル、生成物、テスト対象のファイルは書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
@@ -273,8 +277,14 @@ function run(index?: number) {
       cwd: import.meta.dirname + "/..",
       env: { ...process.env, AB_APPROVAL_MUTATION: index?.toString() },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: mutationHarnessTimeoutMs,
     },
+  );
+  throwIfMutationHarnessTimedOut(
+    result,
+    index === undefined
+      ? "approval baseline"
+      : `approval mutation ${mutations[index]!.label}`,
   );
   assert.ifError(result.error);
   return result;
