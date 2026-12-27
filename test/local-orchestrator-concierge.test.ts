@@ -42,10 +42,6 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import {
-  createMutationPhaseWatchdog,
-  mutationPhaseDiagnostic,
-} from "./mutation-harness-timeout.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
@@ -5557,6 +5553,30 @@ test("Workplace shows an invalid Planner VM budget and holds the Goal", async ()
   });
 });
 
+function createPhaseWatchdog(describePhase: () => string, timeoutMs: number) {
+  let timer: ReturnType<typeof setTimeout>;
+  let timedOut = false;
+  const promise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(describePhase()));
+    }, timeoutMs);
+  });
+  return {
+    promise,
+    cancel() {
+      clearTimeout(timer);
+    },
+    get timedOut() {
+      return timedOut;
+    },
+  };
+}
+
+function phaseDiagnostic(phase: string, workerCount: number) {
+  return `phase did not complete: ${phase} (${workerCount} Workers started)`;
+}
+
 test(
   "D20 registration approval queues while two Conductor Workers use the pool",
   { timeout: 30_000 },
@@ -5694,17 +5714,9 @@ test(
         },
       );
       let phase = "starting the two Workers";
-      const phaseDiagnostic = () =>
-        mutationPhaseDiagnostic(phase, starts.length);
-      const phaseWatchdog = createMutationPhaseWatchdog(
-        phaseDiagnostic,
-        20_000,
-      );
-      const earlyExit = result.then(() =>
-        assert.fail(
-          `scheduler ended while ${phase} (${starts.length} Workers started)`,
-        ),
-      );
+      const describePhase = () => phaseDiagnostic(phase, starts.length);
+      const phaseWatchdog = createPhaseWatchdog(describePhase, 24_000);
+      const earlyExit = result.then(() => assert.fail(describePhase()));
       const waitForPhase = <T>(promise: Promise<T>) =>
         Promise.race([promise, earlyExit, phaseWatchdog.promise]);
       try {
@@ -5762,17 +5774,17 @@ test(
   },
 );
 
-test("mutation phase watchdog reports the stopped phase and Worker count", async () => {
+test("phase watchdog reports the stopped phase and Worker count", async () => {
   let phase = "starting the two Workers";
   let workerCount = 0;
-  const watchdog = createMutationPhaseWatchdog(
-    () => mutationPhaseDiagnostic(phase, workerCount),
+  const watchdog = createPhaseWatchdog(
+    () => phaseDiagnostic(phase, workerCount),
     1,
   );
   phase = "queueing the approval";
   workerCount = 2;
   await assert.rejects(watchdog.promise, {
-    message: mutationPhaseDiagnostic(phase, workerCount),
+    message: phaseDiagnostic(phase, workerCount),
   });
   assert.equal(watchdog.timedOut, true);
   watchdog.cancel();

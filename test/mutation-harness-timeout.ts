@@ -5,41 +5,34 @@ export const mutationHarnessTimeoutMs = 180_000;
 export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
   const lines = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.split("\n");
   for (let index = 0; index < lines.length; index++) {
-    if (!lines[index]!.includes("timed out after")) continue;
-    for (let previous = index - 1; previous >= 0; previous--) {
-      const failed = /^\(fail\) (?!<unknown>)([^\n]+)/.exec(lines[previous]!);
-      if (failed) return failed[1];
-      if (lines[previous]!.endsWith(":")) break;
+    const bunTimeout =
+      /^\s+\^ this test timed out after \d+(?:\.\d+)?ms\.?\s*$/.test(
+        lines[index]!,
+      );
+    if (bunTimeout && index > 0) {
+      const failed = /^\(fail\) (?!<unknown>)([^\n]+)/.exec(lines[index - 1]!);
+      if (failed) return failed[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "");
     }
+
+    if (
+      !/^\s*error: test timed out after \d+ms(?:\s+code: ["']ERR_TEST_FAILURE["'])?\s*$/.test(
+        lines[index]!,
+      )
+    )
+      continue;
+    const failure =
+      /\bcode: ["']ERR_TEST_FAILURE["']/.test(lines[index]!) ||
+      lines
+        .slice(index + 1)
+        .some((line) => /^\s*code: ["']ERR_TEST_FAILURE["']\s*$/.test(line));
+    if (!failure) continue;
+    const failed = lines
+      .slice(index + 1)
+      .map((line) => /^\(fail\) (?!<unknown>)([^\n]+)/.exec(line))
+      .find(Boolean);
+    if (failed) return failed[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "");
   }
   return undefined;
-}
-
-export function createMutationPhaseWatchdog(
-  describePhase: () => string,
-  timeoutMs: number,
-) {
-  let timer: ReturnType<typeof setTimeout>;
-  let timedOut = false;
-  const promise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      reject(new Error(describePhase()));
-    }, timeoutMs);
-  });
-  return {
-    promise,
-    cancel() {
-      clearTimeout(timer);
-    },
-    get timedOut() {
-      return timedOut;
-    },
-  };
-}
-
-export function mutationPhaseDiagnostic(phase: string, workerCount: number) {
-  return `scheduler did not finish while ${phase} (${workerCount} Workers started)`;
 }
 
 export function throwIfMutationTestTimedOut(
