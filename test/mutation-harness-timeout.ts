@@ -6,7 +6,13 @@ export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
   const lines = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.split("\n");
   for (let index = 0; index < lines.length; index++) {
     const bunTimeout =
-      /^\s+\^ this test timed out after \d+(?:\.\d+)?ms\.?\s*$/.test(
+      /^\s+\^ this test timed out after \d+(?:\.\d+)?ms\.\s*$/.test(
+        lines[index]!,
+      ) ||
+      /^\s+\^ this test timed out after \d+(?:\.\d+)?ms, before its done callback was called\./.test(
+        lines[index]!,
+      ) ||
+      /^\s+\^ a (?:beforeEach|afterEach) hook timed out for this test\.$/.test(
         lines[index]!,
       );
     if (bunTimeout && index > 0) {
@@ -15,22 +21,11 @@ export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
     }
 
     if (
-      !/^\s*error: test timed out after \d+ms(?:\s+code: ["']ERR_TEST_FAILURE["'])?\s*$/.test(
-        lines[index]!,
-      )
+      !/^\s*error: test timed out after \d+(?:\.\d+)?ms\s*$/.test(lines[index]!)
     )
       continue;
-    const failure =
-      /\bcode: ["']ERR_TEST_FAILURE["']/.test(lines[index]!) ||
-      lines
-        .slice(index + 1)
-        .some((line) => /^\s*code: ["']ERR_TEST_FAILURE["']\s*$/.test(line));
-    if (!failure) continue;
-    const failed = lines
-      .slice(index + 1)
-      .map((line) => /^\(fail\) (?!<unknown>)([^\n]+)/.exec(line))
-      .find(Boolean);
-    if (failed) return failed[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "");
+    if (/^\s+code: "ERR_TEST_FAILURE"\s*$/.test(lines[index + 1] ?? ""))
+      return "node:test timeout";
   }
   return undefined;
 }

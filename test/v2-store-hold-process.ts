@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import {
+  mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
-const v2StoreHoldTimeoutMs = 30_000;
+const v2StoreHoldTimeoutMs = mutationHarnessTimeoutMs;
 
 declare const Bun: {
   plugin(options: {

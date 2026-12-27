@@ -24,10 +24,42 @@ test("detects Bun's standard test timeout output", () => {
   assert.equal(
     mutationTestTimeout(
       output(
-        "error: test timed out after 50ms\ncode: 'ERR_TEST_FAILURE'\n(fail) expires [50.01ms]",
+        "(fail) expires [5000.01ms]\n     ^ this test timed out after 5000ms, before its done callback was called. If a done callback was not intended, remove the last parameter from the test callback function",
       ),
     ),
     "expires",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        "(fail) expires [50.01ms]\n ^ a beforeEach hook timed out for this test.",
+      ),
+    ),
+    "expires",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        '(fail) expires [5000.01ms]\n    error: test timed out after 5000ms\n      code: "ERR_TEST_FAILURE"',
+      ),
+    ),
+    "node:test timeout",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        '    error: test timed out after 5000ms\n      code: "ERR_TEST_FAILURE"\n(fail) expires [5000.01ms]',
+      ),
+    ),
+    "node:test timeout",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        'error: test timed out after 5000ms\nstack detail\n  code: "ERR_TEST_FAILURE"',
+      ),
+    ),
+    undefined,
   );
 });
 
@@ -45,9 +77,8 @@ test(
           timeout: 15_000,
         });
         assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
-        assert.equal(
+        assert.ok(
           mutationTestTimeout(result),
-          "expires",
           `${result.stdout}\n${result.stderr}`,
         );
         assert.throws(() =>
@@ -60,6 +91,26 @@ test(
           );
         console.log(`${name} timeout output:\n${lines.join("\n")}`);
       };
+      const defaultTimeoutFile = join(directory, "node-default.test.ts");
+      await writeFile(
+        defaultTimeoutFile,
+        'import { test } from "node:test"; test("expires", () => new Promise(() => {}));\n',
+      );
+      const defaultTimeoutResult = spawnSync(
+        process.execPath,
+        ["test", defaultTimeoutFile],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      assert.equal(defaultTimeoutResult.status, 1);
+      for (const label of ["baseline", "mutation"]) {
+        assert.throws(() =>
+          throwIfMutationTestTimedOut(defaultTimeoutResult, label),
+        );
+      }
+      assert.ok(mutationTestTimeout(defaultTimeoutResult));
+      console.log(
+        `node-test default timeout harness experiment: baseline and mutation rejected (status ${defaultTimeoutResult.status})`,
+      );
       await runTimeout(
         "node-test",
         'import { test } from "node:test"; test("expires", { timeout: 50 }, () => new Promise(() => {}));\n',
@@ -82,4 +133,8 @@ test("does not mistake assertion text or test names for a timeout", () => {
   assert.doesNotThrow(() =>
     throwIfMutationTestTimedOut(ordinaryFailure, "ordinary failure"),
   );
+  const assertionPair = output(
+    '(fail) expires [1.00ms]\nAssertionError: expected something\n  source excerpt: "timed out after 5000ms"\n\nAssertionError: second assertion\n  expected: "timed out after"',
+  );
+  assert.equal(mutationTestTimeout(assertionPair), undefined);
 });

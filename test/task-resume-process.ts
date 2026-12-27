@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import {
+  mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
-const taskResumeTimeoutMs = 60_000;
+const taskResumeTimeoutMs = mutationHarnessTimeoutMs;
 
 export const resumeSnapshotPrefix = "TASK_RESUME_SNAPSHOT ";
 

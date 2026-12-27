@@ -5559,7 +5559,7 @@ function createPhaseWatchdog(describePhase: () => string, timeoutMs: number) {
   const promise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
-      reject(new Error(describePhase()));
+      reject(new Error(`watchdog expired: ${describePhase()}`));
     }, timeoutMs);
   });
   return {
@@ -5716,7 +5716,9 @@ test(
       let phase = "starting the two Workers";
       const describePhase = () => phaseDiagnostic(phase, starts.length);
       const phaseWatchdog = createPhaseWatchdog(describePhase, 24_000);
-      const earlyExit = result.then(() => assert.fail(describePhase()));
+      const earlyExit = result.then(() =>
+        assert.fail(`scheduler ended early: ${describePhase()}`),
+      );
       const waitForPhase = <T>(promise: Promise<T>) =>
         Promise.race([promise, earlyExit, phaseWatchdog.promise]);
       try {
@@ -5784,7 +5786,7 @@ test("phase watchdog reports the stopped phase and Worker count", async () => {
   phase = "queueing the approval";
   workerCount = 2;
   await assert.rejects(watchdog.promise, {
-    message: phaseDiagnostic(phase, workerCount),
+    message: `watchdog expired: ${phaseDiagnostic(phase, workerCount)}`,
   });
   assert.equal(watchdog.timedOut, true);
   watchdog.cancel();

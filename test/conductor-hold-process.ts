@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import {
+  mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
-const conductorHoldTimeoutMs = 30_000;
+const conductorHoldTimeoutMs = mutationHarnessTimeoutMs;
 
 export const snapshotPrefix = "CONDUCTOR_HOLD ";
 export const recoveryHoldCases = "./test/conductor-hold-rejection-cases.ts";

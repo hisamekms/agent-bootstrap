@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import {
+  mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
-const terminalStageLiteralsTimeoutMs = 60_000;
+const terminalStageLiteralsTimeoutMs = mutationHarnessTimeoutMs;
 
 type Mutation = {
   label: string;
