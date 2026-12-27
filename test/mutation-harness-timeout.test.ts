@@ -121,7 +121,6 @@ test(
       await runTimeout(
         "node-default",
         'import { test } from "node:test"; test("expires", () => new Promise(() => {}));\n',
-        "expires",
       );
       await runTimeout(
         "node-test-timeout",
