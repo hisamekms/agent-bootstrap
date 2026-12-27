@@ -2,11 +2,12 @@
 // 各変異は別プロセスに読み込ませる。モデルや生成物は書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
-import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
@@ -238,13 +239,16 @@ function run(index?: number, target?: TestTarget) {
       env: { ...process.env, AB_GOAL_STATUS_MUTATION: index?.toString() },
       encoding: "utf8",
       timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
   throwIfMutationHarnessTimedOut(
     result,
-    index === undefined
-      ? "goal-status baseline"
-      : `goal-status mutation ${mutations[index]!.label}`,
+    `${index === undefined ? "goal-status baseline" : `goal-status mutation ${mutations[index]!.label}`}${target ? ` (${target.name})` : ""}`,
+  );
+  throwIfMutationTestTimedOut(
+    result,
+    `${index === undefined ? "goal-status baseline" : `goal-status mutation ${mutations[index]!.label}`}${target ? ` (${target.name})` : ""}`,
   );
   assert.ifError(result.error);
   return result;

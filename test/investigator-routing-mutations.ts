@@ -2,11 +2,12 @@
 // 変異は Bun の preload で適用し、生成物は書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
-import { readFileSync } from "node:fs";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
@@ -376,9 +377,16 @@ function run(index?: number) {
       },
       encoding: "utf8",
       timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
   throwIfMutationHarnessTimedOut(
+    result,
+    index === undefined
+      ? "investigator-routing baseline"
+      : `investigator-routing mutation ${mutations[index]!.label}`,
+  );
+  throwIfMutationTestTimedOut(
     result,
     index === undefined
       ? "investigator-routing baseline"

@@ -1,5 +1,9 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+import {
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 
 export const snapshotPrefix = "CONDUCTOR_HOLD ";
 export const recoveryHoldCases = "./test/conductor-hold-rejection-cases.ts";
@@ -29,12 +33,16 @@ export function runConductorHoldTests({
   preload,
   snapshots = false,
   mutation,
+  label = mutation === undefined
+    ? `conductor-hold baseline ${file ?? "test/conductor-runtime.test.ts"} (${pattern})`
+    : `conductor-hold mutation ${mutation} (${pattern})`,
 }: {
   file?: string | undefined;
   pattern?: string;
   preload?: string;
   snapshots?: boolean;
   mutation?: number;
+  label?: string;
 } = {}) {
   const result = spawnSync(
     process.execPath,
@@ -54,8 +62,11 @@ export function runConductorHoldTests({
       },
       encoding: "utf8",
       timeout: 30_000,
+      killSignal: "SIGKILL",
     },
   );
+  throwIfMutationHarnessTimedOut(result, label, 30_000);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   const lines = result.stdout.split("\n");
   return {

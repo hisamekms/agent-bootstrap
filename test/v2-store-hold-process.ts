@@ -1,4 +1,8 @@
 import { spawnSync } from "node:child_process";
+import {
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 
 declare const Bun: {
   plugin(options: {
@@ -30,7 +34,13 @@ export function preloadStoreHoldSource(
 
 export const snapshotPrefix = "STORE_HOLD_SNAPSHOT ";
 
-export function runStoreHoldTests(selection?: string, compare = false) {
+export function runStoreHoldTests(
+  selection?: string,
+  compare = false,
+  label = selection === undefined
+    ? "v2-store-hold baseline"
+    : `v2-store-hold mutation ${selection}`,
+) {
   const result = spawnSync(
     process.execPath,
     [
@@ -54,8 +64,11 @@ export function runStoreHoldTests(selection?: string, compare = false) {
       },
       encoding: "utf8",
       timeout: 30_000,
+      killSignal: "SIGKILL",
     },
   );
+  throwIfMutationHarnessTimedOut(result, label, 30_000);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return {
     status: result.status,

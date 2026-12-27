@@ -2,11 +2,12 @@
 // 各変異は preload で読み込ませる。モデルや生成物は書き換えない。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
-import { readFileSync } from "node:fs";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
@@ -73,6 +74,10 @@ const wiring: Mutation[] = [
 const mutations = [...rules, ...wiring];
 
 function run(testFile: string, index?: number) {
+  const label =
+    index === undefined
+      ? `runnable-task-stage baseline ${testFile}`
+      : `runnable-task-stage mutation ${mutations[index]!.label}`;
   const result = spawnSync(
     process.execPath,
     [
@@ -91,14 +96,11 @@ function run(testFile: string, index?: number) {
       },
       encoding: "utf8",
       timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    result,
-    index === undefined
-      ? `runnable-task-stage baseline ${testFile}`
-      : `runnable-task-stage mutation ${mutations[index]!.label}`,
-  );
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }

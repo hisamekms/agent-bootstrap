@@ -42,6 +42,10 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import {
+  createMutationPhaseWatchdog,
+  mutationPhaseDiagnostic,
+} from "./mutation-harness-timeout.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
@@ -5690,13 +5694,21 @@ test(
         },
       );
       let phase = "starting the two Workers";
+      const phaseDiagnostic = () =>
+        mutationPhaseDiagnostic(phase, starts.length);
+      const phaseWatchdog = createMutationPhaseWatchdog(
+        phaseDiagnostic,
+        20_000,
+      );
       const earlyExit = result.then(() =>
         assert.fail(
           `scheduler ended while ${phase} (${starts.length} Workers started)`,
         ),
       );
+      const waitForPhase = <T>(promise: Promise<T>) =>
+        Promise.race([promise, earlyExit, phaseWatchdog.promise]);
       try {
-        await Promise.race([started.promise, earlyExit]);
+        await waitForPhase(started.promise);
         store.setProjectDefaults(
           { "task-registration": "agent" },
           { kind: "operator" },
@@ -5713,7 +5725,7 @@ test(
         assert.equal(store.proposalAwaitsAgentApproval(pending.id), true);
         phase = "queueing the approval";
         wake?.();
-        await Promise.race([queued.promise, earlyExit]);
+        await waitForPhase(queued.promise);
         store.transitionV2Task(third, paused.revision, {
           stage: "plan",
           reason: "fixture-resumed",
@@ -5724,7 +5736,7 @@ test(
         // With one Worker still running, the later Worker cannot use the free
         // shared slot ahead of the registration approval's exclusive request.
         wake?.();
-        await Promise.race([firstFinished.promise, earlyExit]);
+        await waitForPhase(firstFinished.promise);
         assert.equal(
           vmJobHeld(target.env).slots.filter(({ held }) => held).length,
           1,
@@ -5735,19 +5747,36 @@ test(
         assert.ok(!starts.includes(third));
         workers[1]!.resolve();
         phase = "starting the approval Reviewer";
-        assert.deepEqual(await Promise.race([reviewed.promise, earlyExit]), {
+        assert.deepEqual(await waitForPhase(reviewed.promise), {
           mode: "approval",
           workers: [first.id, second.id].sort(),
           slots: 8,
         });
       } finally {
+        phaseWatchdog.cancel();
         for (const worker of workers) worker.resolve();
         stop.abort();
-        await result;
+        if (!phaseWatchdog.timedOut) await result;
       }
     });
   },
 );
+
+test("mutation phase watchdog reports the stopped phase and Worker count", async () => {
+  let phase = "starting the two Workers";
+  let workerCount = 0;
+  const watchdog = createMutationPhaseWatchdog(
+    () => mutationPhaseDiagnostic(phase, workerCount),
+    1,
+  );
+  phase = "queueing the approval";
+  workerCount = 2;
+  await assert.rejects(watchdog.promise, {
+    message: mutationPhaseDiagnostic(phase, workerCount),
+  });
+  assert.equal(watchdog.timedOut, true);
+  watchdog.cancel();
+});
 
 for (const exclusiveWork of [
   "ActorRunner Planner",

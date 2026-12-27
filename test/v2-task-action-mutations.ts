@@ -2,11 +2,12 @@
 // 条件を 1 つだけ外した Workflow を各テストプロセスへメモリ上で読み込む。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
-import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
@@ -168,8 +169,10 @@ function runTests(args: string[], label: string) {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
     encoding: "utf8",
     timeout: mutationHarnessTimeoutMs,
+    killSignal: "SIGKILL",
   });
   throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return result;
 }

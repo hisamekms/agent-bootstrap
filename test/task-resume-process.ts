@@ -1,4 +1,8 @@
 import { spawnSync } from "node:child_process";
+import {
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 
 export const resumeSnapshotPrefix = "TASK_RESUME_SNAPSHOT ";
 
@@ -6,6 +10,9 @@ export function runTaskResumeTests(
   selection?: string,
   file = "test/task-resume.test.ts",
   pattern?: string,
+  label = selection === undefined
+    ? `task-resume baseline ${file} (${pattern ?? "all"})`
+    : `task-resume mutation ${selection} (${file}; ${pattern ?? "all"})`,
 ) {
   const result = spawnSync(
     process.execPath,
@@ -29,9 +36,12 @@ export function runTaskResumeTests(
       },
       encoding: "utf8",
       timeout: 60_000,
+      killSignal: "SIGKILL",
       maxBuffer: 8 * 1024 * 1024,
     },
   );
+  throwIfMutationHarnessTimedOut(result, label, 60_000);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   const lines = result.stdout.split("\n");
   return {
