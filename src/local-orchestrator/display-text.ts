@@ -1,19 +1,4 @@
-import type { GoalDependency } from "./store.ts";
-
 export const MISSING_GOAL_DEPENDENCY = "依存先が見つかりません";
-
-export function goalDependencySummary(
-  dependencies: readonly GoalDependency[],
-): { goalDependencyMissing?: true; waitingForGoals?: string[] } {
-  if (dependencies.some(({ status }) => status === "missing"))
-    return { goalDependencyMissing: true };
-  const waitingForGoals = dependencies.flatMap((entry) =>
-    entry.status !== "missing" && entry.status !== "done" && !entry.released
-      ? [entry.ref]
-      : [],
-  );
-  return waitingForGoals.length ? { waitingForGoals } : {};
-}
 
 /** A fresh global pattern per call, so callers never share `lastIndex`. */
 export function terminalControlPattern(): RegExp {

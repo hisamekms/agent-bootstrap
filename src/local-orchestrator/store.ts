@@ -461,7 +461,7 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
-import { goalDependencySummary } from "./display-text.ts";
+import { goalDependencySummary } from "./goal-dependency-summary.ts";
 import type { InboxRow, InboxTaskMerge } from "./inbox.ts";
 import {
   operatorInstructionDigest,

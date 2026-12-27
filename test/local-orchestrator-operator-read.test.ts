@@ -1048,6 +1048,153 @@ test("Goal waiting stays idle with a legacy pending Task and a cancelled depende
   );
 });
 
+test("v2 missing Goal dependencies put the Goal in your turn and mark its Tasks", () => {
+  using fixture = orchestratorFixture("lo-v2-missing-dependency-read-");
+  const { store, root } = fixture;
+  store.enableV2Runtime();
+  const origin = { kind: "operator" } as const;
+  const proposal = store.proposeGoal(goal, origin);
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const task = store.proposeTask(
+    {
+      title: "依存 Task",
+      goalId,
+      description: "",
+      acceptance: ["Pass"],
+      actor: "Executor",
+      profile: "base",
+      paths: ["src/a.ts"],
+      budgets: goal.scope.budgets,
+      dependsOn: [],
+    },
+    { kind: "actor", actor: "Planner" },
+  );
+  assert.equal(task.status, "registered");
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), goalId);
+  });
+
+  const summary = operatorGoalList(store).find(({ id }) => id === goalId)!;
+  assert.deepEqual(summary.turn, {
+    owner: "human",
+    reason: { kind: "dependency-missing" },
+  });
+  const current = operatorNow({ store, target: root });
+  assert.equal(current.yourTurn.count, 1);
+  assert.equal(
+    current.goals.entries.find(({ id }) => id === goalId)?.state,
+    "dependency-missing",
+  );
+  assert.equal(operatorTask(store, task.taskId)?.goalDependencyMissing, true);
+  assert.equal(
+    operatorTaskList(store, goalId)?.[0]?.goalDependencyMissing,
+    true,
+  );
+
+  const emptyProposal = store.proposeGoal(goal, origin);
+  const { goalId: emptyGoalId } = store.decide(emptyProposal.id, {
+    digest: emptyProposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(emptyGoalId);
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), emptyGoalId);
+  });
+  assert.equal(
+    operatorGoalList(store).find(({ id }) => id === emptyGoalId)?.turn.reason
+      .kind,
+    "dependency-missing",
+  );
+  assert.equal(operatorNow({ store, target: root }).yourTurn.count, 2);
+
+  store.workflowWrite((db) => {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+  });
+  assert.equal(
+    operatorTask(store, task.taskId)?.goalDependencyMissing,
+    undefined,
+  );
+});
+
+for (const released of [false, true]) {
+  test(`v2 ${released ? "released" : "cancelled"} plus missing Goal dependencies stay in your turn`, () => {
+    using fixture = orchestratorFixture("lo-v2-mixed-missing-dependency-");
+    const { store, root } = fixture;
+    store.enableV2Runtime();
+    const origin = { kind: "operator" } as const;
+    const prerequisiteProposal = store.proposeGoal(goal, origin);
+    const { goalId: prerequisiteId } = store.decide(prerequisiteProposal.id, {
+      digest: prerequisiteProposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(prerequisiteId);
+    const blockedProposal = store.proposeGoal(goal, origin);
+    const { goalId: blockedId } = store.decide(blockedProposal.id, {
+      digest: blockedProposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(blockedId);
+    const task = store.proposeTask(
+      {
+        title: "混在依存 Task",
+        goalId: blockedId,
+        description: "",
+        acceptance: ["Pass"],
+        actor: "Executor",
+        profile: "base",
+        paths: ["src/a.ts"],
+        budgets: goal.scope.budgets,
+        dependsOn: [],
+      },
+      { kind: "actor", actor: "Planner" },
+    );
+    assert.equal(task.status, "registered");
+    store.workflowWrite((db) => {
+      db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(
+        prerequisiteId,
+      );
+      db.query(
+        "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?, ?)) WHERE id = ?",
+      ).run(prerequisiteId, randomUUID(), blockedId);
+    });
+    if (released) store.releaseGoalDependency(blockedId, prerequisiteId);
+
+    const summary = operatorGoalList(store).find(({ id }) => id === blockedId)!;
+    assert.deepEqual(summary.turn, {
+      owner: "human",
+      reason: { kind: "dependency-missing" },
+    });
+    const current = operatorNow({ store, target: root });
+    const entry = current.goals.entries.find(({ id }) => id === blockedId)!;
+    assert.equal(entry.state, "dependency-missing");
+    assert.deepEqual(
+      entry.tasks.map(({ state }) => state),
+      ["human"],
+    );
+    assert.equal("waitingFor" in entry, false);
+    for (const taskSummary of [
+      operatorTask(store, task.taskId),
+      operatorTaskList(store, blockedId)?.[0],
+    ]) {
+      assert.ok(taskSummary);
+      assert.equal(taskSummary.goalDependencyMissing, true);
+      assert.equal("waitingForGoals" in taskSummary, false);
+    }
+  });
+}
+
 test("Goal registration details resolve, escape, and strictly screen dependencies", async () => {
   using fixture = orchestratorFixture("lo-goal-dependency-read-");
   const { store, root } = fixture;

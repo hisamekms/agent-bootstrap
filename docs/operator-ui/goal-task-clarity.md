@@ -31,23 +31,23 @@ Goal と Task のどちらも、次の 5 つのどれか 1 つで表す。一覧
 
 **Goal**：`turn.owner` と `nextAction` から決める。
 
-| 状態        | 対応するもの                                                                                                                                                                                 |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、`dependency-cancelled`、または `turn.reason.kind` が `dependency-missing`                                    |
-| あなたの番  | 上のどれでもない人の `nextAction`。`approvals`、`pr-review`、`host-check`、`not-planned`、`empty-decomposition`、`merged`（手で完了にする）、`idle`（Task が残っているのに進んでいない）など |
-| AI が作業中 | `owner` が `ai`                                                                                                                                                                              |
-| 待ち        | ほかの Goal の完了待ち（`waiting-for-goals`）。`waiting-for-pr`、`waiting-for-work`、自動マージ待ち、GitHub のチェック中                                                                     |
-| 完了        | `done`、`cancelled`                                                                                                                                                                          |
+| 状態        | 対応するもの                                                                                                                                                                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、または `dependency-cancelled`                                                                                                                                  |
+| あなたの番  | `turn.reason.kind` が `dependency-missing`、または上のどれでもない人の `nextAction`。`approvals`、`pr-review`、`host-check`、`not-planned`、`empty-decomposition`、`merged`（手で完了にする）、`idle`（Task が残っているのに進んでいない）など |
+| AI が作業中 | `owner` が `ai`                                                                                                                                                                                                                                |
+| 待ち        | ほかの Goal の完了待ち（`waiting-for-goals`）。`waiting-for-pr`、`waiting-for-work`、自動マージ待ち、GitHub のチェック中                                                                                                                       |
+| 完了        | `done`、`cancelled`                                                                                                                                                                                                                            |
 
 **Task**：`status` と `stage` から決める。
 
-| 状態        | 対応するもの                                                                            |
-| ----------- | --------------------------------------------------------------------------------------- |
-| 失敗        | `failed`。ホスト検査での停止も含む                                                      |
-| あなたの番  | 人が判断する統合待ち。ホスト検査の判断待ち                                              |
-| AI が作業中 | `running`、review、verify。依存の解決中、環境の準備中                                   |
-| 待ち        | `registered`（順番待ち、依存 Task 待ち、ほかの Goal の完了待ち）。AI が判断する統合待ち |
-| 完了        | `succeeded`、`cancelled`                                                                |
+| 状態        | 対応するもの                                                                                        |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| 失敗        | `failed`。ホスト検査での停止も含む                                                                  |
+| あなたの番  | `goalDependencyMissing`（依存先の Goal が見つからない）。人が判断する統合待ち。ホスト検査の判断待ち |
+| AI が作業中 | `running`、review、verify。依存の解決中、環境の準備中                                               |
+| 待ち        | `registered`（順番待ち、依存 Task 待ち、ほかの Goal の完了待ち）。AI が判断する統合待ち             |
+| 完了        | `succeeded`、`cancelled`                                                                            |
 
 ## 表現のルール
 

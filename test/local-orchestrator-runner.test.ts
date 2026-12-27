@@ -45,7 +45,10 @@ import {
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
 
-import { readOperatorGoal } from "../src/local-orchestrator/operator-api.ts";
+import {
+  operatorAction,
+  readOperatorGoal,
+} from "../src/local-orchestrator/operator-api.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
@@ -61,6 +64,7 @@ import {
   operatorTaskList,
 } from "../src/local-orchestrator/operator-read.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
+import { workflowV1RemovedNext } from "../src/local-orchestrator/workflow-runtime.ts";
 import {
   corruptGoalStatus,
   openTestStore,
@@ -477,7 +481,7 @@ test("readyTasks skips only the Goal with a missing dependency", () => {
 });
 
 for (const released of [false, true]) {
-  test(`v1 projects discard and a human turn when a ${released ? "released" : "cancelled"} dependency coexists with missing Goals`, async () => {
+  test(`v1 displays discard for a ${released ? "released" : "cancelled"} dependency alongside missing Goals`, async () => {
     using fixture = orchestratorFixture("local-runner-");
     const { store, root } = fixture;
     const prerequisite = registerGoal(store);
@@ -503,6 +507,20 @@ for (const released of [false, true]) {
     assert.equal(store.v2Runtime, false);
     const source = { store, target: root };
     const detail = await readOperatorGoal(store, root, blocked);
+    const listed = operatorGoalList(store).find(({ id }) => id === blocked);
+    assert.equal(listed?.discardWithoutPr, true);
+    assert.deepEqual(
+      operatorAction(store, "goal.discard", {
+        id: blocked,
+        confirm: blocked,
+      }),
+      {
+        error: {
+          code: "workflow-v1-removed",
+          message: workflowV1RemovedNext,
+        },
+      },
+    );
     assert.partialDeepStrictEqual(detail, {
       turn: { owner: "human", reason: { kind: "dependency-missing" } },
       discardWithoutPr: true,

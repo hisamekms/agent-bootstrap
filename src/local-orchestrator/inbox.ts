@@ -1,4 +1,3 @@
-import { MISSING_GOAL_DEPENDENCY } from "./display-text.ts";
 import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
@@ -27,6 +26,7 @@ import {
   shellWord,
 } from "./secret-test-record.ts";
 import { holdReason, researcherUnavailable } from "./operator-attention.ts";
+import { MISSING_GOAL_DEPENDENCY } from "./display-text.ts";
 import type { Connection, OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;

@@ -1,8 +1,8 @@
-import { goalDependencySummary } from "./display-text.ts";
 import type { CheckRun } from "./check-runner.ts";
 
 import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
+import { goalDependencySummary } from "./goal-dependency-summary.ts";
 import { goalIsActive } from "./goal-status.ts";
 import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {

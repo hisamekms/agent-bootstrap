@@ -4,6 +4,7 @@ import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import { outputLanguageSetting } from "../src/operator-ui/web/output-language-setting.ts";
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { join } from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
 import { watchAuthRenewalNotices } from "../src/local-orchestrator/auth-notices.ts";
 import {
   operatorActivityRevision,
+  operatorNow,
   projectOperatorInbox,
 } from "../src/local-orchestrator/operator-read.ts";
 import { configEnv } from "./config-fixture.ts";
@@ -2455,6 +2457,7 @@ test("a Goal and its Task show a missing dependency as the operator's turn", asy
     status: "registered",
     stage: "registered",
     goalDependencyMissing: true,
+    waitingFor: ["G1-0"],
     slow: null,
     retries: 0,
     attempt: { current: 0, max: 1 },
@@ -2500,6 +2503,7 @@ test("a Goal and its Task show a missing dependency as the operator's turn", asy
   const flow = detail.querySelector("ol.task-flow")!;
   assert.ok(byName(flow, "あなたの番"));
   assert.equal(flow.textContent.match(/依存先が見つかりません/g)?.length, 1);
+  assert.doesNotMatch(flow.textContent, /G1-0 待ち/);
   assert.doesNotMatch(flow.textContent, /完了待ち| のあと|順番待ち/);
   const section = detail
     .querySelectorAll("section")
@@ -2510,6 +2514,52 @@ test("a Goal and its Task show a missing dependency as the operator's turn", asy
     section?.textContent.match(/依存先が見つかりません/g)?.length,
     1,
   );
+});
+
+test("a database Goal with no Tasks and a missing dependency is your turn", async (t) => {
+  const { elements } = hostDocument(t);
+  using fixture = orchestratorFixture("lo-v2-empty-missing-panel-");
+  const { store, root } = fixture;
+  store.enableV2Runtime();
+  const content = {
+    title: "依存先がない Goal",
+    description: "",
+    acceptance: ["Pass"],
+    scope: {
+      paths: ["src/"],
+      profiles: ["base"],
+      actors: ["Executor"],
+      maxTasks: 4,
+      budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+    },
+  };
+  const proposal = store.proposeGoal(content, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), goalId);
+  });
+  const now = operatorNow({ store, target: root });
+  const entry = now.goals.entries.find(({ id }) => id === goalId)!;
+  assert.equal(entry.state, "dependency-missing");
+  assert.deepEqual(entry.tasks, []);
+
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "workplace.now" ? (now as never) : request(method, params);
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const home = elements.get("home-goal-rows")!;
+  assert.match(home.visibleText, /あなたの番.*依存先が見つかりません/);
+  assert.doesNotMatch(home.visibleText, /順番待ち/);
 });
 
 test("Workplace refresh updates and clears its application badge when supported", async (t) => {
