@@ -1,4 +1,5 @@
 import { acceptedUnknownVerdictRefLimit } from "./review-criteria.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import { contentDigest } from "./model.ts";
 import { plannerQuestionCandidateCategory } from "./executor-question.ts";
 import type { PlannerQuestionGrounding } from "./question-schema.ts";
@@ -280,7 +281,7 @@ export function decisionSnapshot(db: Connection): DecisionSnapshot {
            AND a.kind = 'task.question-answered' AND json_extract(a.data, '$.writer') = 'planner'
            AND json_extract(a.data, '$.grayId') = c.id
          WHERE c.kind = 'policy.gray-allowed' AND json_extract(c.data, '$.category') = ?
-           AND s.stage NOT IN ('done', 'withdrawn')
+           AND s.stage NOT IN (${terminalStageList})
            AND NOT EXISTS (
              SELECT 1 FROM events m WHERE m.subject_kind = 'task' AND m.subject_id = t.id
                AND m.kind = 'task.publish-result'

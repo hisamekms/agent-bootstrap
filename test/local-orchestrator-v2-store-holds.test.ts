@@ -891,6 +891,7 @@ for (const [reason, auditFails = false] of [
       seed(store, "merge-queue", "credential-leak"),
       seed(store, "human-review", "merged-unbound"),
       seed(store, "done"),
+      seed(store, "withdrawn"),
     ];
     const malformed = seed(store, "plan");
     store.workflowWrite((db) => {
@@ -937,6 +938,7 @@ for (const [reason, auditFails = false] of [
         auditFails ||
         state === inactive ||
         state.stage === "done" ||
+        state.stage === "withdrawn" ||
         (state.holdReason !== null && !replace)
       ) {
         unchanged(store, state, after);

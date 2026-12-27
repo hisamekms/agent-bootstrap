@@ -8,6 +8,7 @@ import {
   RELEASABLE_MAIN,
 } from "../src/local-orchestrator/next-task.ts";
 import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
+import { plannerQuestionCandidateCategory } from "../src/local-orchestrator/executor-question.ts";
 import { conciergeInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   operatorProblems,
@@ -19,6 +20,7 @@ import {
   boundV2CheckApprovalRequest,
   MAX_V2_JOURNAL_ATTEMPT,
   saveV2CheckEvidence,
+  v2BaseFenced,
   v2CheckApprovalRequest,
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
@@ -625,6 +627,216 @@ test("v1 configuration holds unfinished v2 Tasks with the workflow-specific reas
   store.holdSuspendedV2Tasks("workflow-v1-configured");
   assert.equal(store.v2Task(task!.id)?.holdReason, "workflow-v1-configured");
   assert.equal(store.nextStartableV2Task(), null);
+});
+
+test("Goal turn facts exclude held done and withdrawn Tasks", () => {
+  using state = orchestratorFixture("conductor-store-terminal-facts-");
+  const { store } = state;
+  const done = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const terminal = (taskId: string, stage: "done" | "withdrawn") => {
+    const held = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+      holdReason: "publish-disabled",
+    })!;
+    assert.ok(
+      store.transitionV2Task(taskId, held.revision, {
+        stage,
+        reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+        holdReason: "publish-disabled",
+      }),
+    );
+  };
+  terminal(done.first.id, "done");
+  terminal(withdrawn.first.id, "withdrawn");
+  const facts = store.goalTurnFacts([done.id, withdrawn.id]);
+  assert.equal(facts.get(done.id)?.heldTasks, 0);
+  assert.equal(facts.get(withdrawn.id)?.heldTasks, 0);
+});
+
+test("inbox rows omit held done and withdrawn Tasks", () => {
+  using state = orchestratorFixture("conductor-store-terminal-inbox-");
+  const { store } = state;
+  const done = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const terminal = (taskId: string, stage: "done" | "withdrawn") => {
+    const held = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+      holdReason: "publish-disabled",
+    })!;
+    assert.ok(
+      store.transitionV2Task(taskId, held.revision, {
+        stage,
+        reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+        holdReason: "publish-disabled",
+      }),
+    );
+  };
+  terminal(done.first.id, "done");
+  terminal(withdrawn.first.id, "withdrawn");
+  const rows = store.inboxRows(false, "1970-01-01T00:00:00.000Z");
+  assert.equal(
+    rows.some(({ taskId }) => taskId === done.first.id),
+    false,
+  );
+  assert.equal(
+    rows.some(({ taskId }) => taskId === withdrawn.first.id),
+    false,
+  );
+});
+
+test("inbox omits a withdrawn Task with unreadable recovery", (t) => {
+  using state = orchestratorFixture("conductor-store-terminal-recovery-");
+  const { store } = state;
+  const { first } = registerV2Task(store);
+  t.mock.method(console, "warn", () => {});
+  const held = store.transitionV2Task(first.id, 0, {
+    stage: "implement",
+    reason: "fixture",
+    baseMainCommit: base,
+    holdReason: "task-budget",
+  })!;
+  assert.ok(
+    store.transitionV2Task(first.id, held.revision, {
+      stage: "withdrawn",
+      reason: "operator-withdraw",
+      holdReason: "task-budget",
+    }),
+  );
+  store.workflowWrite((db) =>
+    db.query("INSERT INTO v2_recovery VALUES (?, 'null')").run(first.id),
+  );
+  assert.throws(() => store.v2TaskOperatorView(first.id), {
+    code: "read-failed",
+  });
+  assert.equal(
+    store
+      .inboxRows(false, "1970-01-01T00:00:00.000Z")
+      .some(({ taskId }) => taskId === first.id),
+    false,
+  );
+});
+
+test("operator problems omit held done and withdrawn Tasks", () => {
+  using state = orchestratorFixture("conductor-store-terminal-problems-");
+  const { store } = state;
+  const done = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const terminal = (taskId: string, stage: "done" | "withdrawn") => {
+    const held = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+      holdReason: "publish-disabled",
+    })!;
+    assert.ok(
+      store.transitionV2Task(taskId, held.revision, {
+        stage,
+        reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+        holdReason: "publish-disabled",
+      }),
+    );
+  };
+  terminal(done.first.id, "done");
+  terminal(withdrawn.first.id, "withdrawn");
+  const problems = operatorProblems(store);
+  assert.equal(
+    problems.some(({ taskId }) => taskId === done.first.id),
+    false,
+  );
+  assert.equal(
+    problems.some(({ taskId }) => taskId === withdrawn.first.id),
+    false,
+  );
+});
+
+test("base fence ignores authorized merges for done and withdrawn Tasks", () => {
+  using state = orchestratorFixture("conductor-store-terminal-fence-");
+  const { store } = state;
+  const done = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const terminal = (taskId: string, stage: "done" | "withdrawn") => {
+    const started = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+    })!;
+    assert.ok(
+      store.transitionV2Task(taskId, started.revision, {
+        stage,
+        reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+      }),
+    );
+  };
+  terminal(done.first.id, "done");
+  terminal(withdrawn.first.id, "withdrawn");
+  const destination = {
+    remote: "origin",
+    repository: "example/docs",
+    base: "main",
+    branch: "main",
+  };
+  store.workflowWrite((_db, audit) =>
+    audit.append("task.publish-authorized", "task", withdrawn.first.id, {
+      operationId: randomUUID(),
+      destination,
+      step: "merge",
+      head: "b".repeat(40),
+      base,
+      number: 7,
+      method: "squash",
+    }),
+  );
+  assert.equal(
+    store.workflowRead((db) => v2BaseFenced(db, destination, base)),
+    false,
+  );
+});
+
+test("decision snapshot excludes candidates from done and withdrawn Tasks", () => {
+  using state = orchestratorFixture("conductor-store-terminal-decisions-");
+  const { store } = state;
+  const done = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const terminal = (taskId: string, stage: "done" | "withdrawn") => {
+    const started = store.transitionV2Task(taskId, 0, {
+      stage: "implement",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: "b".repeat(40),
+    })!;
+    store.transitionV2Task(taskId, started.revision, {
+      stage,
+      reason: stage === "done" ? "pr-merged" : "operator-withdraw",
+    });
+    store.workflowWrite((_db, audit) => {
+      const grayId = audit.append("policy.gray-allowed", "task", taskId, {
+        category: plannerQuestionCandidateCategory,
+        basis: "acceptance-criteria",
+        digest: "c".repeat(64),
+        questionText: "Which behavior should be preserved?",
+      });
+      audit.append("task.question-answered", "task", taskId, {
+        writer: "planner",
+        grayId,
+        text: "Preserve the documented behavior.",
+      });
+    });
+  };
+  terminal(done.first.id, "done");
+  terminal(withdrawn.first.id, "withdrawn");
+  assert.deepEqual(
+    store.humanDecisionSnapshot().plannerQuestionCandidates ?? [],
+    [],
+  );
 });
 
 test("startup recovery leaves live and v1 executions alone", () => {

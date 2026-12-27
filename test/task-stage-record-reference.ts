@@ -33,7 +33,14 @@ preloadStoreHoldSource(
         .slice(0, original.indexOf(functionStart))
         .trim()
         .split("\n");
-      for (const line of [terminal!, ...limits]) head = replaceLine(head, line);
+      const terminalImport =
+        'import { terminalStageList, terminalStages } from "./terminal-stages.ts";';
+      assert.equal(head.split(terminalImport).length - 1, 1);
+      head = head.replace(
+        terminalImport,
+        `import { terminalStageList } from "./terminal-stages.ts";\n${terminal}`,
+      );
+      for (const line of limits) head = replaceLine(head, line);
       return (
         head +
         branch +

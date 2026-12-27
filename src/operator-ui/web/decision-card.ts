@@ -552,6 +552,8 @@ export function decisionPresentation(
     return heading("機密", "機密の取り扱い");
   if (item.kind === "goal-dependency-cancelled")
     return heading("承認 · 依存関係", "依存関係の解除");
+  if (item.kind === "goal-dependency-missing")
+    return heading("Goal の依存関係", item.title);
   const actor = "askBack" in item ? item.askBack.actor : undefined;
   if (ask || actor === "Planner")
     return heading(
