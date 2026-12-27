@@ -4605,6 +4605,110 @@ test("Task detail and Goal Task list identify an approval carry in progress", ()
   }
 });
 
+for (const savedAs of ["missing ID", "legacy ref"] as const) {
+  test(`a Goal with a ${savedAs} waits for discard while a healthy Goal is planned`, async () => {
+    using f = fixture();
+    const { store } = f;
+    const blocked = register(store);
+    const healthy = register(store);
+    const ref = store.getGoal(blocked)!.ref;
+    const missing =
+      savedAs === "missing ID" ? randomUUID() : store.getGoal(healthy)!.ref;
+    store.workflowWrite((db) => {
+      db.query(
+        "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?, ?)) WHERE id = ?",
+      ).run(missing, randomUUID(), blocked);
+    });
+
+    assert.throws(() => store.assertGoalPlanningReady(blocked), {
+      code: "goal-waiting",
+    });
+    store.assertGoalPlanningReady(healthy);
+    assert.throws(() => store.releaseGoalDependency(blocked, missing), {
+      code: "invalid-transition",
+    });
+    assert.throws(() => store.releaseGoalDependency(blocked, healthy), {
+      code: "invalid-transition",
+    });
+    assert.deepEqual(
+      store.workflowRead((db) =>
+        db.query("SELECT * FROM goal_dependency_releases").all(),
+      ),
+      [],
+    );
+
+    const source = { store, target: f.root };
+    const notices = () =>
+      projectOperatorInbox(source).filter(
+        ({ kind }) => kind === "goal-dependency-missing",
+      );
+    const id = `goal-dependency-missing:${blocked}`;
+    const assertNotice = () => {
+      const items = notices();
+      assert.equal(items.length, 1);
+      assert.partialDeepStrictEqual(items[0], {
+        id,
+        title: `${ref} の依存先が見つかりません`,
+        weight: "action",
+        subject: { goalId: blocked, goalRef: ref },
+      });
+    };
+    assertNotice();
+    const detail = await readOperatorGoal(store, f.root, blocked);
+    assert.deepEqual(detail?.turn, {
+      owner: "human",
+      reason: { kind: "dependency-missing" },
+    });
+    assert.ok(detail?.v2Discard);
+
+    const planned: string[] = [];
+    const conductor = new Conductor({
+      store,
+      tasks: {
+        readV2VerificationDigest: () => "f".repeat(64),
+        initializeV2: async () => assert.fail("unexpected Task initialization"),
+        openV2: async () => assert.fail("unexpected Task opening"),
+      },
+      currentMain: async () => main,
+      tryVmJobSlot: () => () => {},
+      goalPlanner: {
+        contains: async () => false,
+        async run(input) {
+          planned.push(input.goalId);
+          return answer(input, nextTask());
+        },
+      },
+    });
+    await conductor.tick();
+    assert.deepEqual(planned, [healthy]);
+    assert.deepEqual(store.listTasks(blocked), []);
+    assert.equal(store.nextGoalPlanningTurn(), undefined);
+    assertNotice();
+    await conductor.tick();
+    assert.deepEqual(planned, [healthy]);
+    assertNotice();
+    store.markInboxSeen([id]);
+    assertNotice();
+    assert.equal(
+      (await conciergeInbox(source)).filter((item) => item.id === id).length,
+      1,
+    );
+
+    assert.equal(
+      store.discardV2Goal(blocked, ref, "operator-ui").status,
+      "cancelled",
+    );
+    assert.equal(store.getGoal(healthy)?.status, "active");
+    assert.deepEqual(notices(), []);
+    assert.equal(
+      projectInbox(source, { includeResolved: true }).find(
+        (item) => item.id === id,
+      )?.state,
+      "resolved",
+    );
+  });
+}
+
 test("a late Planner answer is audited and cannot advance a discarding Goal", async () => {
   using f = fixture();
   const { store } = f;

@@ -4,6 +4,7 @@ import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import { outputLanguageSetting } from "../src/operator-ui/web/output-language-setting.ts";
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { join } from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
 import { watchAuthRenewalNotices } from "../src/local-orchestrator/auth-notices.ts";
 import {
   operatorActivityRevision,
+  operatorNow,
   projectOperatorInbox,
 } from "../src/local-orchestrator/operator-read.ts";
 import { configEnv } from "./config-fixture.ts";
@@ -2438,6 +2440,127 @@ function fixtureNow(
     repairBanner: null,
   };
 }
+
+test("a Goal and its Task show a missing dependency as the operator's turn", async (t) => {
+  const { elements, findAction, click } = hostDocument(t);
+  const goal = fixtureGoal("blocked-goal", "G1");
+  goal.turn = { owner: "human", reason: { kind: "dependency-missing" } };
+  goal.dependencies = [
+    { status: "missing", released: false },
+    { status: "missing", released: false },
+  ];
+  goal.progress.total = 1;
+  const task = {
+    id: "blocked-task",
+    ref: "G1-1",
+    title: "実行できない Task",
+    status: "registered",
+    stage: "registered",
+    goalDependencyMissing: true,
+    waitingFor: ["G1-0"],
+    slow: null,
+    retries: 0,
+    attempt: { current: 0, max: 1 },
+    elapsedMs: 0,
+    estimate: { remainingMs: null, basis: "current-plan" },
+  } satisfies GoalDetail["tasks"][number];
+  goal.tasks = [task];
+  const now = fixtureNow(1);
+  now.goals.entries = [
+    {
+      id: goal.id,
+      ref: goal.ref,
+      title: goal.title,
+      state: "dependency-missing",
+      tasks: [{ id: task.id, ref: task.ref, state: "human" }],
+      runningTasks: [],
+    },
+  ];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "workplace.now" ? (now as never) : request(method, params);
+
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const home = elements.get("home-goal-rows")!;
+  assert.match(home.visibleText, /あなたの番.*依存先が見つかりません/);
+  assert.doesNotMatch(home.visibleText, /順番待ち/);
+
+  host.show("activity");
+  await settle();
+  const activity = findAction(
+    `now-goal:${goal.id}`,
+    elements.get("activity-content")!,
+  )!;
+  assert.match(activity.visibleText, /依存先が見つかりません/);
+  assert.ok(byName(activity, "あなたの番"));
+  assert.doesNotMatch(activity.visibleText, /順番待ち/);
+  click(`now-goal:${goal.id}`, activity);
+  await settle();
+  const detail = elements.get("goal-content")!;
+  const flow = detail.querySelector("ol.task-flow")!;
+  assert.ok(byName(flow, "あなたの番"));
+  assert.equal(flow.textContent.match(/依存先が見つかりません/g)?.length, 1);
+  assert.doesNotMatch(flow.textContent, /G1-0 待ち/);
+  assert.doesNotMatch(flow.textContent, /完了待ち| のあと|順番待ち/);
+  const section = detail
+    .querySelectorAll("section")
+    .find(
+      (section) => section.querySelector("h2")?.textContent === "依存先の Goal",
+    );
+  assert.equal(
+    section?.textContent.match(/依存先が見つかりません/g)?.length,
+    1,
+  );
+});
+
+test("a database Goal with no Tasks and a missing dependency is your turn", async (t) => {
+  const { elements } = hostDocument(t);
+  using fixture = orchestratorFixture("lo-v2-empty-missing-panel-");
+  const { store, root } = fixture;
+  store.enableV2Runtime();
+  const content = {
+    title: "依存先がない Goal",
+    description: "",
+    acceptance: ["Pass"],
+    scope: {
+      paths: ["src/"],
+      profiles: ["base"],
+      actors: ["Executor"],
+      maxTasks: 4,
+      budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+    },
+  };
+  const proposal = store.proposeGoal(content, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), goalId);
+  });
+  const now = operatorNow({ store, target: root });
+  const entry = now.goals.entries.find(({ id }) => id === goalId)!;
+  assert.equal(entry.state, "dependency-missing");
+  assert.deepEqual(entry.tasks, []);
+
+  const channel = goalChannel([]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "workplace.now" ? (now as never) : request(method, params);
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const home = elements.get("home-goal-rows")!;
+  assert.match(home.visibleText, /あなたの番.*依存先が見つかりません/);
+  assert.doesNotMatch(home.visibleText, /順番待ち/);
+});
 
 test("Workplace refresh updates and clears its application badge when supported", async (t) => {
   hostDocument(t);

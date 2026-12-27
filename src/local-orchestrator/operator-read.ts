@@ -2,6 +2,7 @@ import type { CheckRun } from "./check-runner.ts";
 
 import { taskRoundLimit } from "../generated/domain/Workflow.ts";
 import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
+import { goalDependencySummary } from "./goal-dependency-summary.ts";
 import { goalIsActive } from "./goal-status.ts";
 import { decisionAskBackProgress } from "./decision-ask-back.ts";
 import {
@@ -1427,13 +1428,20 @@ export function operatorGoalTurn(
       reason: { kind: "pr-closed", prNumber: pr.number },
     } as const;
   const waiting = waitingGoalDependencies(goal, dependencies);
-  const cancelled = waiting.filter(({ status }) => status === "cancelled");
+  if (waiting.some(({ status }) => status === "missing"))
+    return {
+      owner: "human",
+      reason: { kind: "dependency-missing" },
+    } as const;
+  const cancelled = waiting.flatMap((entry) =>
+    entry.status === "cancelled" ? [entry.ref] : [],
+  );
   if (cancelled.length)
     return {
       owner: "human",
       reason: {
         kind: "dependency-cancelled",
-        goalRefs: cancelled.map(({ ref }) => ref),
+        goalRefs: cancelled,
       },
     } as const;
   if (waiting.length)
@@ -1441,7 +1449,9 @@ export function operatorGoalTurn(
       owner: "idle",
       reason: {
         kind: "waiting-for-goals",
-        goalRefs: waiting.map(({ ref }) => ref),
+        goalRefs: waiting.flatMap((entry) =>
+          "ref" in entry ? [entry.ref] : [],
+        ),
       },
     } as const;
   if (!v2 && decomposition?.retryable)
@@ -1732,9 +1742,11 @@ function goalNextAction(
     case "dependency-cancelled":
       return {
         kind: reason.kind,
-        dependencies: dependencies
-          .filter(({ status, released }) => status === "cancelled" && !released)
-          .map(({ id, ref }) => ({ id, ref })),
+        dependencies: dependencies.flatMap((entry) =>
+          entry.status === "cancelled" && !entry.released
+            ? [{ id: entry.id, ref: entry.ref }]
+            : [],
+        ),
         ...(!taskPullRequests && {
           discard: goalDiscardable(store, goal.id, { withoutPr: true }),
         }),
@@ -1846,7 +1858,8 @@ function goalSummary(
     !publish.taskPullRequests &&
     status === "active" &&
     (turn.owner === "done" ||
-      turn.reason.kind === "decomposition-input-too-large") &&
+      turn.reason.kind === "decomposition-input-too-large" ||
+      turn.reason.kind === "dependency-missing") &&
     publish.prNumber === undefined &&
     goalDiscardable(store, id, { withoutPr: true });
   const { lastTaskRef, lastTaskStatus } = facts;
@@ -1949,7 +1962,7 @@ function taskSummary(
   dependencyFor?: (
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
-  waitingForGoals: readonly string[] = [],
+  goalWait: ReturnType<typeof goalDependencySummary> = {},
   v2 = false,
   workflow?: ReturnType<OrchestratorStore["v2Task"]>,
 ) {
@@ -2028,7 +2041,7 @@ function taskSummary(
     }),
     retries,
     ...(waitingFor.length ? { waitingFor } : {}),
-    ...(waitingToStart && waitingForGoals.length > 0 && { waitingForGoals }),
+    ...(waitingToStart && goalWait),
     attempt: {
       current: attempts,
       max: (retries + 1) * (taskRoundLimit(content.budgets.maxRetries) + 1),
@@ -2064,8 +2077,8 @@ function taskSummaries(
 ) {
   const tasks = store.listTasks(goal.id, inboxLimit);
   const v2 = store.goalWorkflow(goal.id) === "v2";
-  const waitingForGoals = waitingGoalDependencies(goal, dependencies).map(
-    ({ ref }) => ref,
+  const goalWait = goalDependencySummary(
+    goal.status === "active" ? dependencies : [],
   );
   return tasks.map((task) =>
     taskSummary(
@@ -2073,7 +2086,7 @@ function taskSummaries(
       task,
       context,
       (id) => store.taskDependency(goal.id, id),
-      waitingForGoals,
+      goalWait,
       v2,
       v2 ? store.v2Task(task.id) : undefined,
     ),
@@ -2206,10 +2219,11 @@ export function operatorGoal(
     acceptance,
     scope,
     ...(dependencies.length && {
-      dependencies: dependencies.map((dependency) => ({
-        ...dependency,
-        title: escapeTerminalControls(dependency.title),
-      })),
+      dependencies: dependencies.map((dependency) =>
+        dependency.status === "missing"
+          ? dependency
+          : { ...dependency, title: escapeTerminalControls(dependency.title) },
+      ),
     }),
     budgets: scope.budgets,
     baseCommit: goal.baseCommit,
@@ -2335,12 +2349,10 @@ export function operatorTask(
       ? category
       : undefined;
   const goal = store.getGoal(goalId)!;
-  const waitingForGoals =
-    task.status === "registered"
-      ? waitingGoalDependencies(goal, store.goalDependencies(goalId)).map(
-          ({ ref }) => ref,
-        )
-      : [];
+  const goalWait =
+    task.status === "registered" && goal.status === "active"
+      ? goalDependencySummary(store.goalDependencies(goalId))
+      : {};
   const pr = v2 ? undefined : store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
   const workflow = store.v2TaskOperatorView(id);
@@ -2350,15 +2362,7 @@ export function operatorTask(
         .map(escapeTerminalControls)
     : [];
   return {
-    ...taskSummary(
-      store,
-      task,
-      context,
-      undefined,
-      waitingForGoals,
-      v2,
-      workflow,
-    ),
+    ...taskSummary(store, task, context, undefined, goalWait, v2, workflow),
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),
