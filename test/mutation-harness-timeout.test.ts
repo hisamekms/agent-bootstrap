@@ -3,6 +3,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import {
   mutationTestTimeout,
@@ -11,6 +12,11 @@ import {
 
 const output = (stdout: string) =>
   ({ stdout, stderr: "" }) as SpawnSyncReturns<string>;
+const bunTest = (
+  createRequire(import.meta.url)("bun:test") as {
+    test: (name: string, fn: () => Promise<void>, timeout: number) => void;
+  }
+).test;
 
 test("detects Bun's standard test timeout output", () => {
   assert.equal(
@@ -79,9 +85,8 @@ test("detects Bun's standard test timeout output", () => {
   );
 });
 
-test(
+bunTest(
   "detects node:test and bun:test timeouts through the harness Bun uses",
-  { timeout: 45_000 },
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "mutation-timeout-"));
     try {
@@ -121,6 +126,7 @@ test(
       await runTimeout(
         "node-default",
         'import { test } from "node:test"; test("expires", () => new Promise(() => {}));\n',
+        "expires",
       );
       await runTimeout(
         "node-test-timeout",
@@ -152,6 +158,7 @@ test(
       await rm(directory, { recursive: true, force: true });
     }
   },
+  45_000,
 );
 
 test("does not mistake assertion text or test names for a timeout", () => {
