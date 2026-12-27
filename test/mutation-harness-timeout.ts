@@ -12,7 +12,7 @@ export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
       /^\s+\^ this test timed out after \d+(?:\.\d+)?ms, before its done callback was called\./.test(
         lines[index]!,
       ) ||
-      /^\s+\^ a (?:beforeEach|afterEach) hook timed out for this test\.$/.test(
+      /^\s+\^ a beforeEach\/afterEach hook timed out (?:for this test\.\s*$|before its done callback was called\.)/.test(
         lines[index]!,
       );
     if (bunTimeout && index > 0) {
@@ -24,8 +24,17 @@ export function mutationTestTimeout(result: SpawnSyncReturns<string>) {
       !/^\s*error: test timed out after \d+(?:\.\d+)?ms\s*$/.test(lines[index]!)
     )
       continue;
-    if (/^\s+code: "ERR_TEST_FAILURE"\s*$/.test(lines[index + 1] ?? ""))
-      return "node:test timeout";
+    if (!/^ code: "ERR_TEST_FAILURE"\s*$/.test(lines[index + 1] ?? ""))
+      continue;
+    const failed = lines
+      .slice(index + 2, index + 6)
+      .find((line) => /^\(fail\) (?!<unknown>)([^\n]+)/.test(line));
+    const match = failed
+      ? /^\(fail\) (?!<unknown>)([^\n]+)/.exec(failed)
+      : undefined;
+    return match
+      ? match[1]!.replace(/\s+\[\d+(?:\.\d+)?ms\]$/, "")
+      : "node:test timeout";
   }
   return undefined;
 }

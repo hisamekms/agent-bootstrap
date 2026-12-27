@@ -32,7 +32,7 @@ test("detects Bun's standard test timeout output", () => {
   assert.equal(
     mutationTestTimeout(
       output(
-        "(fail) expires [50.01ms]\n ^ a beforeEach hook timed out for this test.",
+        "(fail) expires [50.01ms]\n  ^ a beforeEach/afterEach hook timed out for this test.",
       ),
     ),
     "expires",
@@ -40,15 +40,31 @@ test("detects Bun's standard test timeout output", () => {
   assert.equal(
     mutationTestTimeout(
       output(
-        '(fail) expires [5000.01ms]\n    error: test timed out after 5000ms\n      code: "ERR_TEST_FAILURE"',
+        "(fail) expires [5000.01ms]\n  ^ a beforeEach/afterEach hook timed out before its done callback was called. If a done callback was not intended, remove the last parameter from the hook callback function",
       ),
     ),
-    "node:test timeout",
+    "expires",
   );
   assert.equal(
     mutationTestTimeout(
       output(
-        '    error: test timed out after 5000ms\n      code: "ERR_TEST_FAILURE"\n(fail) expires [5000.01ms]',
+        '(fail) expires [5000.01ms]\nerror: test timed out after 5000ms\n code: "ERR_TEST_FAILURE"\n\n(fail) expires [5000.01ms]',
+      ),
+    ),
+    "expires",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        'error: test timed out after 5000ms\n code: "ERR_TEST_FAILURE"\n\n(fail) expires [5000.01ms]',
+      ),
+    ),
+    "expires",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        'error: test timed out after 5000ms\n code: "ERR_TEST_FAILURE"\n\n(fail) <unknown> [5000.01ms]',
       ),
     ),
     "node:test timeout",
@@ -69,7 +85,11 @@ test(
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "mutation-timeout-"));
     try {
-      const runTimeout = async (name: string, source: string) => {
+      const runTimeout = async (
+        name: string,
+        source: string,
+        expectedName?: string,
+      ) => {
         const testFile = join(directory, `${name}.test.ts`);
         await writeFile(testFile, source);
         const result = spawnSync(process.execPath, ["test", testFile], {
@@ -77,13 +97,20 @@ test(
           timeout: 15_000,
         });
         assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
-        assert.ok(
-          mutationTestTimeout(result),
-          `${result.stdout}\n${result.stderr}`,
-        );
-        assert.throws(() =>
-          throwIfMutationTestTimedOut(result, `${name} experiment`),
-        );
+        const testName = mutationTestTimeout(result);
+        if (expectedName)
+          assert.equal(
+            testName,
+            expectedName,
+            `${result.stdout}\n${result.stderr}`,
+          );
+        else assert.ok(testName, `${result.stdout}\n${result.stderr}`);
+        for (const label of ["baseline", "mutation"]) {
+          assert.throws(
+            () => throwIfMutationTestTimedOut(result, `${name} ${label}`),
+            `${name} ${label} harness must fail`,
+          );
+        }
         const lines = `${result.stdout}\n${result.stderr}`
           .split("\n")
           .filter((line) =>
@@ -91,33 +118,36 @@ test(
           );
         console.log(`${name} timeout output:\n${lines.join("\n")}`);
       };
-      const defaultTimeoutFile = join(directory, "node-default.test.ts");
-      await writeFile(
-        defaultTimeoutFile,
+      await runTimeout(
+        "node-default",
         'import { test } from "node:test"; test("expires", () => new Promise(() => {}));\n',
-      );
-      const defaultTimeoutResult = spawnSync(
-        process.execPath,
-        ["test", defaultTimeoutFile],
-        { encoding: "utf8", timeout: 15_000 },
-      );
-      assert.equal(defaultTimeoutResult.status, 1);
-      for (const label of ["baseline", "mutation"]) {
-        assert.throws(() =>
-          throwIfMutationTestTimedOut(defaultTimeoutResult, label),
-        );
-      }
-      assert.ok(mutationTestTimeout(defaultTimeoutResult));
-      console.log(
-        `node-test default timeout harness experiment: baseline and mutation rejected (status ${defaultTimeoutResult.status})`,
+        "expires",
       );
       await runTimeout(
-        "node-test",
+        "node-test-timeout",
         'import { test } from "node:test"; test("expires", { timeout: 50 }, () => new Promise(() => {}));\n',
+        "expires",
       );
       await runTimeout(
-        "bun-test",
+        "bun-test-timeout",
         'import { test } from "bun:test"; test("expires", () => new Promise(() => {}), 50);\n',
+        "expires",
+      );
+      await runTimeout(
+        "node-test-before",
+        'import { before, test } from "node:test"; before(() => new Promise(() => {})); test("expires", () => {});\n',
+      );
+      await runTimeout(
+        "bun-test-beforeEach",
+        'import { beforeEach, test } from "bun:test"; beforeEach(() => new Promise(() => {}), 50); test("expires", () => {});\n',
+      );
+      await runTimeout(
+        "bun-test-afterEach",
+        'import { afterEach, test } from "bun:test"; afterEach(() => new Promise(() => {}), 50); test("expires", () => {});\n',
+      );
+      await runTimeout(
+        "bun-test-beforeAll",
+        'import { beforeAll, test } from "bun:test"; beforeAll(() => new Promise(() => {}), 50); test("expires", () => {});\n',
       );
     } finally {
       await rm(directory, { recursive: true, force: true });
