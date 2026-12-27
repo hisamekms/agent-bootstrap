@@ -2439,6 +2439,79 @@ function fixtureNow(
   };
 }
 
+test("a Goal and its Task show a missing dependency as the operator's turn", async (t) => {
+  const { elements, findAction, click } = hostDocument(t);
+  const goal = fixtureGoal("blocked-goal", "G1");
+  goal.turn = { owner: "human", reason: { kind: "dependency-missing" } };
+  goal.dependencies = [
+    { status: "missing", released: false },
+    { status: "missing", released: false },
+  ];
+  goal.progress.total = 1;
+  const task = {
+    id: "blocked-task",
+    ref: "G1-1",
+    title: "実行できない Task",
+    status: "registered",
+    stage: "registered",
+    goalDependencyMissing: true,
+    slow: null,
+    retries: 0,
+    attempt: { current: 0, max: 1 },
+    elapsedMs: 0,
+    estimate: { remainingMs: null, basis: "current-plan" },
+  } satisfies GoalDetail["tasks"][number];
+  goal.tasks = [task];
+  const now = fixtureNow(1);
+  now.goals.entries = [
+    {
+      id: goal.id,
+      ref: goal.ref,
+      title: goal.title,
+      state: "dependency-missing",
+      tasks: [{ id: task.id, ref: task.ref, state: "human" }],
+      runningTasks: [],
+    },
+  ];
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  channel.request = async (method, params) =>
+    method === "workplace.now" ? (now as never) : request(method, params);
+
+  const host = createHostPanel(channel);
+  host.connect();
+  await settle();
+  const home = elements.get("home-goal-rows")!;
+  assert.match(home.visibleText, /あなたの番.*依存先が見つかりません/);
+  assert.doesNotMatch(home.visibleText, /順番待ち/);
+
+  host.show("activity");
+  await settle();
+  const activity = findAction(
+    `now-goal:${goal.id}`,
+    elements.get("activity-content")!,
+  )!;
+  assert.match(activity.visibleText, /依存先が見つかりません/);
+  assert.ok(byName(activity, "あなたの番"));
+  assert.doesNotMatch(activity.visibleText, /順番待ち/);
+  click(`now-goal:${goal.id}`, activity);
+  await settle();
+  const detail = elements.get("goal-content")!;
+  const flow = detail.querySelector("ol.task-flow")!;
+  assert.ok(byName(flow, "あなたの番"));
+  assert.equal(flow.textContent.match(/依存先が見つかりません/g)?.length, 1);
+  assert.doesNotMatch(flow.textContent, /完了待ち| のあと|順番待ち/);
+  const section = detail
+    .querySelectorAll("section")
+    .find(
+      (section) => section.querySelector("h2")?.textContent === "依存先の Goal",
+    );
+  assert.equal(
+    section?.textContent.match(/依存先が見つかりません/g)?.length,
+    1,
+  );
+});
+
 test("Workplace refresh updates and clears its application badge when supported", async (t) => {
   hostDocument(t);
   const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");

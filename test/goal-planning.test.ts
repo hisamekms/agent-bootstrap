@@ -4546,6 +4546,9 @@ for (const savedAs of ["missing ID", "legacy ref"] as const) {
     assert.deepEqual(store.listTasks(blocked), []);
     assert.equal(store.nextGoalPlanningTurn(), undefined);
     assertNotice();
+    await conductor.tick();
+    assert.deepEqual(planned, [healthy]);
+    assertNotice();
     store.markInboxSeen([id]);
     assertNotice();
     assert.equal(

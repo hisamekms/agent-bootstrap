@@ -461,6 +461,7 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
+import { goalDependencySummary } from "./display-text.ts";
 import type { InboxRow, InboxTaskMerge } from "./inbox.ts";
 import {
   operatorInstructionDigest,
@@ -16915,14 +16916,10 @@ ${result.tail}`,
       const dependencies = this.goalDependenciesByGoal([...goalIds]);
       return rows.map(
         ({ preparingEnvironment, queuedAt, dependsOn, ...row }) => {
-          const waitingForGoals =
+          const goalWait =
             row.status === "registered" && row.goalId
-              ? (dependencies.get(row.goalId) ?? [])
-                  .filter(
-                    ({ status, released }) => status !== "done" && !released,
-                  )
-                  .map((entry) => ("ref" in entry ? entry.ref : "依存先不明"))
-              : [];
+              ? goalDependencySummary(dependencies.get(row.goalId) ?? [])
+              : {};
           const waitingFor =
             row.goalId && dependsOn
               ? (JSON.parse(dependsOn) as string[]).flatMap((id) => {
@@ -16936,7 +16933,7 @@ ${result.tail}`,
             ...row,
             ...(queuedAt && { queuedAt }),
             ...(waitingFor.length > 0 && { waitingFor }),
-            ...(waitingForGoals.length > 0 && { waitingForGoals }),
+            ...goalWait,
             ...(preparingEnvironment && {
               preparingEnvironment: true as const,
             }),

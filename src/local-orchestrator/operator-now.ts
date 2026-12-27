@@ -186,13 +186,15 @@ function activeGoals(
       AND kind = 'goal.planner-authorized' ORDER BY rowid DESC LIMIT 1
   `);
   const entries = selected.map(({ id, ref, content, createdAt }) => {
-    const waitingFor = (dependencies.get(id) ?? [])
-      .filter(({ status, released }) => status !== "done" && !released)
-      .map((entry) =>
-        entry.status === "missing"
-          ? { id: null, ref: "依存先不明" }
-          : { id: entry.id, ref: entry.ref },
-      );
+    const prerequisites = dependencies.get(id) ?? [];
+    const missingDependency = prerequisites.some(
+      ({ status }) => status === "missing",
+    );
+    const waitingFor = prerequisites.flatMap((entry) =>
+      entry.status !== "missing" && entry.status !== "done" && !entry.released
+        ? [{ id: entry.id, ref: entry.ref }]
+        : [],
+    );
     const rows = tasksForGoal.all(id, remaining + 1);
     const omittedTasks = rows.length > remaining;
     if (omittedTasks) {
@@ -212,10 +214,10 @@ function activeGoals(
                 kind === "infrastructure-retry"),
           ).length
         : undefined;
-      return currentTask(
+      const task = currentTask(
         retries ? { ...row, retries } : row,
         humanTasks.get(row.id),
-        waitingFor.length > 0,
+        missingDependency || waitingFor.length > 0,
         stalls.tasks.get(row.id),
         stalls.outage !== null,
         repair?.status === "repairing" || repair?.status === "investigating"
@@ -224,6 +226,9 @@ function activeGoals(
         row.hold !== null && store.v2HoldOwnedByAi(row.id),
         now,
       );
+      return missingDependency && task.state === "pending"
+        ? { ...task, state: "human" as const }
+        : task;
     });
     const runningTasks = tasks.flatMap((task) =>
       task.state === "running" ? [task] : [],
@@ -241,23 +246,25 @@ function activeGoals(
       id,
       ref,
       title: escapeTerminalControls(content.title),
-      ...(waitingFor.length
-        ? { state: "dependency-wait" as const, waitingFor }
-        : planning
-          ? {
-              state: "planning" as const,
-              planningElapsedMs: elapsed(
-                (decomposition?.executionId &&
-                  store.getExecution(decomposition.executionId)?.startedAt) ||
-                  rows.reduce(
-                    (latest, task) =>
-                      task.stageAt > latest ? task.stageAt : latest,
-                    planningSince.get(id)?.at ?? createdAt,
-                  ),
-                now,
-              ),
-            }
-          : { state: "active" as const }),
+      ...(missingDependency
+        ? { state: "dependency-missing" as const }
+        : waitingFor.length
+          ? { state: "dependency-wait" as const, waitingFor }
+          : planning
+            ? {
+                state: "planning" as const,
+                planningElapsedMs: elapsed(
+                  (decomposition?.executionId &&
+                    store.getExecution(decomposition.executionId)?.startedAt) ||
+                    rows.reduce(
+                      (latest, task) =>
+                        task.stageAt > latest ? task.stageAt : latest,
+                      planningSince.get(id)?.at ?? createdAt,
+                    ),
+                  now,
+                ),
+              }
+            : { state: "active" as const }),
       tasks,
       runningTasks,
     };

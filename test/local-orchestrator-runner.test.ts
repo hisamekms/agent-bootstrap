@@ -45,15 +45,20 @@ import {
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
 
+import { readOperatorGoal } from "../src/local-orchestrator/operator-api.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   aiPending,
   goalListGroup,
 } from "../src/local-orchestrator/operator-attention.ts";
 import {
+  operatorActivity,
   operatorGoalList,
+  operatorNow,
   operatorInbox,
   operatorProposal,
+  operatorTask,
+  operatorTaskList,
 } from "../src/local-orchestrator/operator-read.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 import {
@@ -470,6 +475,82 @@ test("readyTasks skips only the Goal with a missing dependency", () => {
   );
   assert.equal(store.claimTask(blockedTask.taskId), null);
 });
+
+for (const released of [false, true]) {
+  test(`v1 projects discard and a human turn when a ${released ? "released" : "cancelled"} dependency coexists with missing Goals`, async () => {
+    using fixture = orchestratorFixture("local-runner-");
+    const { store, root } = fixture;
+    const prerequisite = registerGoal(store);
+    const blocked = registerGoal(store);
+    const registered = store.proposeTask(
+      { ...task, goalId: blocked },
+      operator,
+    );
+    assert.equal(registered.status, "registered");
+    const taskId = registered.taskId;
+    seedLegacyGoalCancellation(store, prerequisite);
+    store.workflowWrite((db) => {
+      db.query(
+        "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+      ).run(prerequisite, blocked);
+    });
+    if (released) store.releaseGoalDependency(blocked, prerequisite);
+    store.workflowWrite((db) => {
+      db.query(
+        "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn[#]', ?, '$.dependsOn[#]', ?) WHERE id = ?",
+      ).run(randomUUID(), randomUUID(), blocked);
+    });
+    assert.equal(store.v2Runtime, false);
+    const source = { store, target: root };
+    const detail = await readOperatorGoal(store, root, blocked);
+    assert.partialDeepStrictEqual(detail, {
+      turn: { owner: "human", reason: { kind: "dependency-missing" } },
+      discardWithoutPr: true,
+      discardBinding: { withoutPr: true },
+    });
+    assert.equal(detail?.nextAction, undefined);
+    assert.equal(store.goalDependencies(blocked)[0]?.released, released);
+    assert.throws(() => store.assertGoalPlanningReady(blocked), {
+      code: "goal-waiting",
+    });
+    assert.equal(store.claimTask(taskId), null);
+
+    const current = operatorNow(source).goals.entries.find(
+      ({ id }) => id === blocked,
+    );
+    assert.equal(current?.state, "dependency-missing");
+    assert.equal(current && "waitingFor" in current, false);
+    assert.deepEqual(
+      current?.tasks.map(({ state }) => state),
+      ["human"],
+    );
+    for (const summary of [
+      detail?.tasks[0],
+      operatorTaskList(store, blocked)?.[0],
+      operatorTask(store, taskId),
+      operatorActivity(source).queued.find((row) => row.taskId === taskId),
+    ]) {
+      assert.ok(summary);
+      assert.equal(summary.goalDependencyMissing, true);
+      assert.equal("waitingForGoals" in summary, false);
+    }
+
+    const notices = projectInbox(source).filter(
+      ({ subject }) => subject.goalId === blocked,
+    );
+    assert.equal(
+      notices.filter(({ kind }) => kind === "goal-dependency-missing").length,
+      1,
+    );
+    const cancelled = notices.find(
+      ({ kind }) => kind === "goal-dependency-cancelled",
+    );
+    assert.equal(
+      cancelled?.next,
+      released ? undefined : "Workplace でこの Goal を破棄してください。",
+    );
+  });
+}
 
 test("automatic decomposition waits and retries before pinning a dependent Goal", async () => {
   using state = orchestratorFixture("local-runner-");

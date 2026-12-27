@@ -2519,34 +2519,41 @@ export function createPreviewMethods(
               }
             : { ...subject, state: "pending" as const };
         });
+        const missingDependency = goal.dependencies?.some(
+          ({ status }) => status === "missing",
+        );
         const waitingFor =
           goal.id === idleWithTask.id && hostCheckGoal.status === "active"
             ? [{ id: hostCheckGoal.id, ref: hostCheckGoal.ref }]
-            : (goal.dependencies ?? [])
-                .filter(
-                  ({ status, released }) => status !== "done" && !released,
-                )
-                .map((entry) =>
-                  entry.status === "missing"
-                    ? { id: null, ref: "依存先不明" }
-                    : { id: entry.id, ref: entry.ref },
-                );
+            : (goal.dependencies ?? []).flatMap((entry) =>
+                entry.status !== "missing" &&
+                entry.status !== "done" &&
+                !entry.released
+                  ? [{ id: entry.id, ref: entry.ref }]
+                  : [],
+              );
         return {
           id: goal.id,
           ref: goal.ref,
           title: goal.title,
-          tasks,
+          tasks: tasks.map((task) =>
+            missingDependency && task.state === "pending"
+              ? { ...task, state: "human" as const }
+              : task,
+          ),
           runningTasks: tasks.filter((task) => task.state === "running"),
-          ...(waitingFor.length
-            ? { state: "dependency-wait" as const, waitingFor }
-            : goal.turn.reason.kind === "decomposing" ||
-                goal.turn.reason.kind === "planning" ||
-                !tasks.length
-              ? {
-                  state: "planning" as const,
-                  planningElapsedMs: elapsed(goal.createdAt),
-                }
-              : { state: "active" as const }),
+          ...(missingDependency
+            ? { state: "dependency-missing" as const }
+            : waitingFor.length
+              ? { state: "dependency-wait" as const, waitingFor }
+              : goal.turn.reason.kind === "decomposing" ||
+                  goal.turn.reason.kind === "planning" ||
+                  !tasks.length
+                ? {
+                    state: "planning" as const,
+                    planningElapsedMs: elapsed(goal.createdAt),
+                  }
+                : { state: "active" as const }),
         };
       });
     const week = [3, 4, 2, 0, 4, 3, 4];

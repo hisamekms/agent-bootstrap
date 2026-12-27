@@ -1,3 +1,4 @@
+import { MISSING_GOAL_DEPENDENCY } from "./display-text.ts";
 import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
@@ -575,6 +576,15 @@ function readInbox(
     limit,
     taskMerges,
   );
+  const cancelledDependencyGoals = new Set(
+    rows.flatMap(({ kind, goalId }) =>
+      kind === "goal-dependency-cancelled" && goalId ? [goalId] : [],
+    ),
+  );
+  const dependencies = cancelledDependencyGoals.size
+    ? store.goalDependenciesByGoal([...cancelledDependencyGoals])
+    : undefined;
+  const discardDependencyGoal = "Workplace でこの Goal を破棄してください。";
   const items = rows.map((row): InboxItem => {
     const {
       id,
@@ -762,11 +772,15 @@ function readInbox(
         break;
       case "goal-dependency-cancelled":
         title = `${goalRef} の依存先 ${row.modelText} が取り消されました`;
-        next = "Workplace で依存を外すか、この Goal を取り消してください。";
+        next =
+          goalId &&
+          dependencies?.get(goalId)?.some(({ status }) => status === "missing")
+            ? discardDependencyGoal
+            : "Workplace で依存を外すか、この Goal を取り消してください。";
         break;
       case "goal-dependency-missing":
-        title = `${goalRef} の依存先が見つかりません`;
-        next = "Workplace でこの Goal を破棄してください。";
+        title = `${goalRef} の${MISSING_GOAL_DEPENDENCY}`;
+        next = discardDependencyGoal;
         break;
       case "task-succeeded":
       case "task-running":

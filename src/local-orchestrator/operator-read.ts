@@ -1,3 +1,4 @@
+import { goalDependencySummary } from "./display-text.ts";
 import type { CheckRun } from "./check-runner.ts";
 
 import { taskRoundLimit } from "../generated/domain/Workflow.ts";
@@ -1856,7 +1857,8 @@ function goalSummary(
     !publish.taskPullRequests &&
     status === "active" &&
     (turn.owner === "done" ||
-      turn.reason.kind === "decomposition-input-too-large") &&
+      turn.reason.kind === "decomposition-input-too-large" ||
+      turn.reason.kind === "dependency-missing") &&
     publish.prNumber === undefined &&
     goalDiscardable(store, id, { withoutPr: true });
   const { lastTaskRef, lastTaskStatus } = facts;
@@ -1959,7 +1961,7 @@ function taskSummary(
   dependencyFor?: (
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
-  waitingForGoals: readonly string[] = [],
+  goalWait: ReturnType<typeof goalDependencySummary> = {},
   v2 = false,
   workflow?: ReturnType<OrchestratorStore["v2Task"]>,
 ) {
@@ -2038,7 +2040,7 @@ function taskSummary(
     }),
     retries,
     ...(waitingFor.length ? { waitingFor } : {}),
-    ...(waitingToStart && waitingForGoals.length > 0 && { waitingForGoals }),
+    ...(waitingToStart && goalWait),
     attempt: {
       current: attempts,
       max: (retries + 1) * (taskRoundLimit(content.budgets.maxRetries) + 1),
@@ -2074,8 +2076,8 @@ function taskSummaries(
 ) {
   const tasks = store.listTasks(goal.id, inboxLimit);
   const v2 = store.goalWorkflow(goal.id) === "v2";
-  const waitingForGoals = waitingGoalDependencies(goal, dependencies).map(
-    (entry) => ("ref" in entry ? entry.ref : "依存先不明"),
+  const goalWait = goalDependencySummary(
+    goal.status === "active" ? dependencies : [],
   );
   return tasks.map((task) =>
     taskSummary(
@@ -2083,7 +2085,7 @@ function taskSummaries(
       task,
       context,
       (id) => store.taskDependency(goal.id, id),
-      waitingForGoals,
+      goalWait,
       v2,
       v2 ? store.v2Task(task.id) : undefined,
     ),
@@ -2346,12 +2348,10 @@ export function operatorTask(
       ? category
       : undefined;
   const goal = store.getGoal(goalId)!;
-  const waitingForGoals =
-    task.status === "registered"
-      ? waitingGoalDependencies(goal, store.goalDependencies(goalId)).map(
-          (entry) => ("ref" in entry ? entry.ref : "依存先不明"),
-        )
-      : [];
+  const goalWait =
+    task.status === "registered" && goal.status === "active"
+      ? goalDependencySummary(store.goalDependencies(goalId))
+      : {};
   const pr = v2 ? undefined : store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
   const workflow = store.v2TaskOperatorView(id);
@@ -2361,15 +2361,7 @@ export function operatorTask(
         .map(escapeTerminalControls)
     : [];
   return {
-    ...taskSummary(
-      store,
-      task,
-      context,
-      undefined,
-      waitingForGoals,
-      v2,
-      workflow,
-    ),
+    ...taskSummary(store, task, context, undefined, goalWait, v2, workflow),
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),

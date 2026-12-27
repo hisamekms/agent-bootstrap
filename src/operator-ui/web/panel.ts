@@ -10,6 +10,7 @@ import { workflowActivityPanel } from "./workflow-activity-panel.ts";
 import {
   escapeTerminalControls,
   gitDiffCommand,
+  MISSING_GOAL_DEPENDENCY,
 } from "../../local-orchestrator/display-text.ts";
 import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
@@ -5470,7 +5471,7 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
     case "dependency-cancelled":
       return `依存先の Goal が取り消されました（${reason.goalRefs.join("、")}）`;
     case "dependency-missing":
-      return "依存先が見つかりません";
+      return MISSING_GOAL_DEPENDENCY;
     case "failed":
       return `${reason.taskRef} · ${failureGuide(reason.code).summary}`;
     case "decomposing":
@@ -5598,6 +5599,7 @@ function taskFlowNote(
     !workflowHoldReason &&
     (task.stage === "registered" || workflowStage === "plan")
   ) {
+    if (task.goalDependencyMissing) return "";
     const dependencies = task.waitingFor ?? [];
     if (task.waitingForGoals?.length)
       return `${task.waitingForGoals.join("、")} の完了待ち`;
@@ -5660,6 +5662,7 @@ function taskRemaining(task: TaskSummary, state: WorkState) {
   return remainingWording({
     state,
     remainingMs: task.estimate.remainingMs,
+    goalDependencyMissing: task.goalDependencyMissing === true,
     dependencyRef: task.waitingForGoals?.[0] ?? task.waitingFor?.[0] ?? null,
     slow: task.slow,
   });
@@ -6714,9 +6717,8 @@ function goalDependencies(
       group(
         "ul",
         "stack",
-        ...goal.dependencies.map((dependency) => {
-          if (dependency.status === "missing")
-            return textElement("li", "依存先が見つかりません");
+        ...goal.dependencies.flatMap((dependency) => {
+          if (dependency.status === "missing") return [];
           const { id, ref, title, status, released } = dependency;
           return group(
             "li",
@@ -6744,6 +6746,9 @@ function goalDependencies(
               : []),
           );
         }),
+        ...(goal.dependencies.some(({ status }) => status === "missing")
+          ? [textElement("li", MISSING_GOAL_DEPENDENCY)]
+          : []),
       ),
     ]),
   ];

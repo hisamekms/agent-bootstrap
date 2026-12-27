@@ -33,7 +33,7 @@ Goal と Task のどちらも、次の 5 つのどれか 1 つで表す。一覧
 
 | 状態        | 対応するもの                                                                                                                                                                                 |
 | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、`dependency-cancelled`                                                                                       |
+| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、`dependency-cancelled`、または `turn.reason.kind` が `dependency-missing`                                    |
 | あなたの番  | 上のどれでもない人の `nextAction`。`approvals`、`pr-review`、`host-check`、`not-planned`、`empty-decomposition`、`merged`（手で完了にする）、`idle`（Task が残っているのに進んでいない）など |
 | AI が作業中 | `owner` が `ai`                                                                                                                                                                              |
 | 待ち        | ほかの Goal の完了待ち（`waiting-for-goals`）。`waiting-for-pr`、`waiting-for-work`、自動マージ待ち、GitHub のチェック中                                                                     |
