@@ -1,11 +1,5 @@
-import { terminalTaskStage } from "../generated/domain/Workflow.ts";
-import { stages } from "./conductor.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import type { Connection } from "./store.ts";
-
-const terminalStageList = stages
-  .filter(terminalTaskStage)
-  .map((stage) => `'${stage}'`)
-  .join(", ");
 
 export const v2GoalDiscardAuthorized = (goalId: string) => `
   EXISTS (SELECT 1 FROM events discard

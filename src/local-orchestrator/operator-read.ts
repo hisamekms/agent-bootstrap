@@ -17,6 +17,7 @@ import {
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import type { DecisionAskCard } from "./decision-ask-card.ts";
 import {
   reviewConcernSources,
@@ -1385,7 +1386,7 @@ export function operatorGoalTurn(
         .query<{ id: string; ref: string; holdReason: string }>(
           `SELECT t.id, t.ref, s.hold_reason AS holdReason FROM task_stages s
          JOIN tasks t ON t.id = s.task_id WHERE s.goal_id = ?
-           AND s.stage NOT IN ('done', 'withdrawn')
+           AND s.stage NOT IN (${terminalStageList})
            AND s.hold_reason <> 'withdraw-pending' ORDER BY s.rowid LIMIT 1`,
         )
         .get(goal.id),
