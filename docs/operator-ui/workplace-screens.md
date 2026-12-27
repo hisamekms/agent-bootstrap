@@ -173,7 +173,9 @@ ab の修理件数と AI の稼働を札で示す。
 ホストの監査に通信の全体障害が記録されている場合や、直近 30 分の複数 Task の実行で同じ
 通信障害または同じハーネスとモデルの混雑が作業全体に一致する場合は、プロジェクトの
 `project.stall-outage-detected` として 1 件にまとめる。解除は `project.stall-outage-cleared` に
-記録する。全体障害の間は `workplace.now.outage` に原因と検出時刻が入り、`repairCount` は
+記録する。Task やプロジェクトの最新の止まり・全体障害の記録を読めない場合は、
+`stall.record-rejected` に元のイベント ID と種類を 1 回だけ記録する。
+全体障害の間は `workplace.now.outage` に原因と検出時刻が入り、`repairCount` は
 1 件になる。ふだんは検出中の止まりと修理記録のある Task を `repairCount` に数える。
 両方に当てはまる Task は 1 件とする。修理役は記録された止まりを使い、既存の結果や
 中断を照合したうえで再試行を提案する。
