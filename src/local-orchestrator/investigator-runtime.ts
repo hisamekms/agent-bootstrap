@@ -31,6 +31,7 @@ import {
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { buildFeedbackBundle } from "./feedback-bundle.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import {
   goalEvidenceCandidates,
   plannerGoalTasks,
@@ -679,7 +680,7 @@ export async function tickInvestigator(
         WHERE g.status = 'active' AND t.status = 'registered' AND s.hold_reason IS NOT NULL
           AND NOT ${v2GoalDiscardAuthorized("g.id")}
           AND NOT ${v2HoldCommandRejected("s.task_id", "s.revision")}
-          AND s.stage NOT IN ('done', 'withdrawn') ORDER BY s.updated_at, s.task_id`,
+          AND s.stage NOT IN (${terminalStageList}) ORDER BY s.updated_at, s.task_id`,
       )
       .all()
       .flatMap(({ taskId }) => {

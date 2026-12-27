@@ -18,6 +18,7 @@ import {
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 
 function immutableRows(table: string, binding: string) {
   return `
@@ -378,7 +379,7 @@ export function readCompletionEvidence(
 const idleGoal = `
   g.status = 'active' AND NOT ${v2GoalDiscardAuthorized("g.id")}
   AND NOT EXISTS (SELECT 1 FROM tasks t LEFT JOIN task_stages s ON s.task_id = t.id
-    WHERE t.goal_id = g.id AND (s.stage NOT IN ('done', 'withdrawn')
+    WHERE t.goal_id = g.id AND (s.stage NOT IN (${terminalStageList})
       OR (s.stage IS NULL AND t.status NOT IN ('succeeded', 'cancelled'))))
   AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.kind = 'task' AND p.status = 'pending'
     AND json_extract(p.content_json, '$.goalId') = g.id)`;
@@ -462,7 +463,7 @@ export function planningTrigger(db: Connection, goalId: string) {
       (e.subject_kind = 'goal' AND e.subject_id = g.id AND e.kind IN ('goal.registered', 'goal.note-human-edited', 'goal.boundary-hold-cleared'))
       OR (e.subject_kind = 'task'
         AND e.subject_id IN (SELECT id FROM tasks WHERE goal_id = g.id)
-        AND ((e.kind = 'task.stage-changed' AND json_extract(e.data, '$.to') IN ('done', 'withdrawn'))
+        AND ((e.kind = 'task.stage-changed' AND json_extract(e.data, '$.to') IN (${terminalStageList}))
           OR (e.kind = 'decision.planner-overturned' AND json_extract(e.data, '$.afterMerge') = 1)))
       OR (e.subject_kind = 'proposal' AND e.kind = 'proposal.decided'
         AND e.subject_id IN (SELECT id FROM proposals WHERE kind = 'task'
@@ -788,7 +789,7 @@ export function appendTerminalTaskNotes(
         .query<{ id: string; at: string; stage: "done" | "withdrawn" }>(
           `SELECT e.id, e.at, s.stage FROM events e JOIN task_stages s
              ON s.task_id = e.subject_id
-           WHERE s.task_id = ? AND s.goal_id = ? AND s.stage IN ('done', 'withdrawn')
+           WHERE s.task_id = ? AND s.goal_id = ? AND s.stage IN (${terminalStageList})
              AND e.subject_kind = 'task' AND e.kind = 'task.stage-changed'
              AND json_extract(e.data, '$.to') = s.stage
              AND json_extract(e.data, '$.from') IS NOT s.stage

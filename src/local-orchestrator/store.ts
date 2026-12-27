@@ -369,6 +369,7 @@ import {
   type PlannerOverturnSource,
 } from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 
 import type { CheckRunStart } from "./check-runner.ts";
 import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
@@ -3983,7 +3984,7 @@ export class OrchestratorStore {
         .query<{ taskId: string }>(
           `SELECT s.task_id AS taskId FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
-          AND s.stage NOT IN ('done', 'withdrawn')`,
+          AND s.stage NOT IN (${terminalStageList})`,
         )
         .all()) {
         const state = v2Task(db, taskId)!;
@@ -6151,7 +6152,7 @@ ${text}`,
     if (v2GoalDiscardOrigin(db, goalId)) return false;
     const tasks = db
       .query<{ id: string }>(
-        "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
+        `SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN (${terminalStageList}) ORDER BY updated_at, task_id`,
       )
       .all(goalId);
     for (const { id } of tasks)
@@ -17115,7 +17116,7 @@ ${result.tail}`,
                  THEN s.stage IN ('human-review', 'merge-queue') AND s.hold_reason IS NULL
                  ELSE t.status = 'awaiting-integration' END) AS awaitingIntegration,
                count(*) FILTER (WHERE s.hold_reason IS NOT NULL
-                 AND s.stage NOT IN ('done', 'withdrawn') AND NOT ${v2AiHold("s")}) AS heldTasks,
+                 AND s.stage NOT IN (${terminalStageList}) AND NOT ${v2AiHold("s")}) AS heldTasks,
                min(t.rowid) FILTER (WHERE t.status = 'registered'
                  AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
@@ -17253,7 +17254,7 @@ ${result.tail}`,
                FROM task_stages s
                JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
                JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
-               WHERE s.stage NOT IN ('done', 'withdrawn')`,
+               WHERE s.stage NOT IN (${terminalStageList})`,
             )
             .all()
             .flatMap(
@@ -17419,7 +17420,7 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           JOIN goals g ON g.id = s.goal_id
           WHERE (?3 OR (?1 AND g.status <> 'active'))
-            AND s.stage NOT IN ('done', 'withdrawn')
+            AND s.stage NOT IN (${terminalStageList})
             AND (${v2StageRecordRejected("s.task_id", "s.revision")} OR (
               s.hold_reason IS NOT NULL
               AND NOT ${repairOwnsHold("s")}

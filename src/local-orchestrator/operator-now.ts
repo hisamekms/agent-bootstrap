@@ -41,7 +41,7 @@ function currentTask(
   row: TaskRow,
   human: InboxItem["kind"] | undefined,
   waiting: boolean,
-  stall: { lastProgressAt: string } | undefined,
+  stall: { lastProgressAt: string | null } | undefined,
   outage: boolean,
   repair: "repairing" | "investigating" | undefined,
   aiHold: boolean,
@@ -96,7 +96,7 @@ function currentTask(
     return {
       ...subject,
       state: "stalled" as const,
-      inactiveMs: elapsed(stall?.lastProgressAt ?? stageAt, now),
+      inactiveMs: elapsed(stall?.lastProgressAt ?? stageAt, now) || 0,
     };
   if (status === "failed" || (hold && taskStopHold(hold) && !outage))
     return {
