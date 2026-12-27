@@ -994,6 +994,44 @@ test("shared overload is recorded once and clears when a Task completes a run", 
   );
 });
 
+test("withdrawn Task faults do not contribute to a shared stall outage", () => {
+  using f = stallFixture();
+  const active = f.add("Active model call", "implement");
+  const withdrawn = f.add("Withdrawn model call", "withdrawn");
+  const finish = (taskId: string) => {
+    const id = randomUUID();
+    const finishedAt = new Date(f.begin + 1_002).toISOString();
+    f.db
+      .query(
+        `INSERT INTO executions
+        (id, actor, mode, requested_by_json, goal_id, task_id, status, result_json, started_at, finished_at)
+        VALUES (?, 'Executor', 'task', '{"kind":"host"}', ?, ?, 'failed', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        f.goalId,
+        taskId,
+        JSON.stringify({ failure: { class: "overloaded" } }),
+        f.at,
+        finishedAt,
+      );
+    f.event(
+      f.at,
+      "execution.started",
+      id,
+      { harness: "claude", model: "fixture" },
+      "execution",
+    );
+  };
+  finish(active);
+  finish(withdrawn);
+
+  f.observe(1_010);
+
+  assert.equal(f.read().outage, undefined);
+  assert.deepEqual(f.events("project"), []);
+});
+
 test("a recorded host outage suppresses individual stalls until recovery", () => {
   using f = stallFixture();
   const active = f.add("Admitted Task", "implement");

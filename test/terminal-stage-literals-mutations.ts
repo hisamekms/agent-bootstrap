@@ -120,7 +120,7 @@ const mutations: Mutation[] = [
     path: "src/local-orchestrator/stall-detection.ts",
     testFile: "test/local-orchestrator-operator-read.test.ts",
     testName:
-      "stall observation clears a withdrawn Task's earlier stall as inactive",
+      "withdrawn Task faults do not contribute to a shared stall outage",
     before:
       "AND (s.stage NOT IN (${terminalStageList}) OR t.status IN ('running', 'awaiting-host-check', 'failed'))",
   },
