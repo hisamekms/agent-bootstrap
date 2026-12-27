@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
@@ -371,9 +376,16 @@ function run(index?: number) {
         AB_INVESTIGATOR_ROUTING_MUTATION: index?.toString(),
       },
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
+  const label =
+    index === undefined
+      ? "investigator-routing baseline"
+      : `investigator-routing mutation ${mutations[index]!.label}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }

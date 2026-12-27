@@ -192,9 +192,19 @@ export function preloadTaskResumeMutation(selection: string) {
 }
 
 if (import.meta.main) {
-  const baseline = runTaskResumeTests(undefined, modelFile, "requires:");
+  const baseline = runTaskResumeTests(
+    undefined,
+    modelFile,
+    "requires:",
+    `task-resume baseline ${modelFile} (requires:)`,
+  );
   assert.equal(baseline.status, 0, baseline.output);
-  const storeBaseline = runTaskResumeTests(undefined, storeFile, ".");
+  const storeBaseline = runTaskResumeTests(
+    undefined,
+    storeFile,
+    ".",
+    `task-resume baseline ${storeFile} (.)`,
+  );
   assert.equal(storeBaseline.status, 0, storeBaseline.output);
   let detected = 0;
   for (const [file, mutations] of [
@@ -211,7 +221,12 @@ if (import.meta.main) {
     ],
   ] as const) {
     for (const [selection, pattern] of mutations) {
-      const { status, output } = runTaskResumeTests(selection, file, pattern);
+      const { status, output } = runTaskResumeTests(
+        selection,
+        file,
+        pattern,
+        `task-resume mutation ${selection} (${file}; ${pattern})`,
+      );
       if (
         status === 1 &&
         /^\(fail\) (?!<unknown>)/m.test(output) &&

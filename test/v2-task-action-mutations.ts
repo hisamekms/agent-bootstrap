@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
@@ -159,18 +164,21 @@ const tests = [
   "test/task-resume-model.test.ts",
 ];
 
-function runTests(args: string[]) {
+function runTests(args: string[], label: string) {
   const result = spawnSync(process.execPath, ["test", ...args, ...tests], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: mutationHarnessTimeoutMs,
+    killSignal: "SIGKILL",
   });
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return result;
 }
 
 if (import.meta.main) {
-  const baseline = runTests([]);
+  const baseline = runTests([], "v2-task-action baseline");
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
 
   let detected = 0;
@@ -179,9 +187,12 @@ if (import.meta.main) {
     { node, replacement, name, label: caseLabel },
   ] of mutations.entries()) {
     process.env[mutationIndex] = String(index);
-    const run = runTests(["--bail=1", "--preload", import.meta.filename]);
-    const output = run.stdout + run.stderr;
     const label = `${name}: ${caseLabel ?? `${node.getText(tree)} → ${replacement}`}`;
+    const run = runTests(
+      ["--bail=1", "--preload", import.meta.filename],
+      `v2-task-action mutation ${label}`,
+    );
+    const output = run.stdout + run.stderr;
     if (run.status === 1 && /\bAssertionError\b/.test(output)) {
       detected++;
       console.log(`FAILS AS EXPECTED ${label}`);

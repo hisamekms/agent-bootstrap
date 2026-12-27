@@ -1,4 +1,11 @@
 import { spawnSync } from "node:child_process";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
+
+const automaticResumeTimeoutMs = mutationHarnessTimeoutMs;
 
 export const automaticResumePrefix = "AUTOMATIC_RESUME ";
 export const automaticResumeReference =
@@ -31,6 +38,7 @@ export function runAutomaticResumeTests(
   mode: string,
   files = automaticResumeFiles,
   pattern = "automatic resume parity",
+  label = `automatic-resume ${mode} ${mode === "current" || mode === "reference" ? "baseline" : "mutation"} (${files.join(", ")}; ${pattern})`,
 ) {
   const result = spawnSync(
     process.execPath,
@@ -46,16 +54,19 @@ export function runAutomaticResumeTests(
       cwd: import.meta.dirname + "/..",
       env: { ...process.env, AB_AUTOMATIC_RESUME: mode },
       encoding: "utf8",
-      timeout: 75_000,
+      timeout: automaticResumeTimeoutMs,
+      killSignal: "SIGKILL",
       maxBuffer: 16 * 1024 * 1024,
     },
   );
+  throwIfMutationHarnessTimedOut(result, label, automaticResumeTimeoutMs);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return {
     status: result.status,
     snapshots: result.stdout
       .split("\n")
       .filter((line) => line.startsWith(automaticResumePrefix)),
-    output: result.stderr,
+    output: result.stdout + result.stderr,
   };
 }

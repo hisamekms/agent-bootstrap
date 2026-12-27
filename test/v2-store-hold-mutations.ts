@@ -179,7 +179,11 @@ if (import.meta.main) {
 
   let detected = 0;
   for (const [index, { label }] of mutations.entries()) {
-    const { status, output } = runStoreHoldTests(String(index));
+    const { status, output } = runStoreHoldTests(
+      String(index),
+      false,
+      `v2-store-hold mutation ${label}`,
+    );
     const failure = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(output);
     if (
       status === 1 &&

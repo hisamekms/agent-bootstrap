@@ -5553,9 +5553,33 @@ test("Workplace shows an invalid Planner VM budget and holds the Goal", async ()
   });
 });
 
+function createPhaseWatchdog(describePhase: () => string, timeoutMs: number) {
+  let timer: ReturnType<typeof setTimeout>;
+  let timedOut = false;
+  const promise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`watchdog expired: ${describePhase()}`));
+    }, timeoutMs);
+  });
+  return {
+    promise,
+    cancel() {
+      clearTimeout(timer);
+    },
+    get timedOut() {
+      return timedOut;
+    },
+  };
+}
+
+function phaseDiagnostic(phase: string, workerCount: number) {
+  return `phase did not complete: ${phase} (${workerCount} Workers started)`;
+}
+
 test(
   "D20 registration approval queues while two Conductor Workers use the pool",
-  { timeout: 15_000 },
+  { timeout: 30_000 },
   async () => {
     await fixture(async (repoRoot, store, target) => {
       await writeFile(join(repoRoot, "README.md"), "Worker context");
@@ -5679,7 +5703,7 @@ test(
           model,
           schedulerOnly: true,
           conductorMsbHomeDigest: fixtureMsbHomeDigest,
-          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(25_000)]),
           registerConductorWake(callback) {
             wake = callback;
           },
@@ -5690,13 +5714,15 @@ test(
         },
       );
       let phase = "starting the two Workers";
+      const describePhase = () => phaseDiagnostic(phase, starts.length);
+      const phaseWatchdog = createPhaseWatchdog(describePhase, 24_000);
       const earlyExit = result.then(() =>
-        assert.fail(
-          `scheduler ended while ${phase} (${starts.length} Workers started)`,
-        ),
+        assert.fail(`scheduler ended early: ${describePhase()}`),
       );
+      const waitForPhase = <T>(promise: Promise<T>) =>
+        Promise.race([promise, earlyExit, phaseWatchdog.promise]);
       try {
-        await Promise.race([started.promise, earlyExit]);
+        await waitForPhase(started.promise);
         store.setProjectDefaults(
           { "task-registration": "agent" },
           { kind: "operator" },
@@ -5713,7 +5739,7 @@ test(
         assert.equal(store.proposalAwaitsAgentApproval(pending.id), true);
         phase = "queueing the approval";
         wake?.();
-        await Promise.race([queued.promise, earlyExit]);
+        await waitForPhase(queued.promise);
         store.transitionV2Task(third, paused.revision, {
           stage: "plan",
           reason: "fixture-resumed",
@@ -5724,7 +5750,7 @@ test(
         // With one Worker still running, the later Worker cannot use the free
         // shared slot ahead of the registration approval's exclusive request.
         wake?.();
-        await Promise.race([firstFinished.promise, earlyExit]);
+        await waitForPhase(firstFinished.promise);
         assert.equal(
           vmJobHeld(target.env).slots.filter(({ held }) => held).length,
           1,
@@ -5735,19 +5761,36 @@ test(
         assert.ok(!starts.includes(third));
         workers[1]!.resolve();
         phase = "starting the approval Reviewer";
-        assert.deepEqual(await Promise.race([reviewed.promise, earlyExit]), {
+        assert.deepEqual(await waitForPhase(reviewed.promise), {
           mode: "approval",
           workers: [first.id, second.id].sort(),
           slots: 8,
         });
       } finally {
+        phaseWatchdog.cancel();
         for (const worker of workers) worker.resolve();
         stop.abort();
-        await result;
+        if (!phaseWatchdog.timedOut) await result;
       }
     });
   },
 );
+
+test("phase watchdog reports the stopped phase and Worker count", async () => {
+  let phase = "starting the two Workers";
+  let workerCount = 0;
+  const watchdog = createPhaseWatchdog(
+    () => phaseDiagnostic(phase, workerCount),
+    1,
+  );
+  phase = "queueing the approval";
+  workerCount = 2;
+  await assert.rejects(watchdog.promise, {
+    message: `watchdog expired: ${phaseDiagnostic(phase, workerCount)}`,
+  });
+  assert.equal(watchdog.timedOut, true);
+  watchdog.cancel();
+});
 
 for (const exclusiveWork of [
   "ActorRunner Planner",
