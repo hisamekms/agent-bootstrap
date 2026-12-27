@@ -51,6 +51,11 @@ import {
   type ReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
+import {
+  planStallEvents,
+  readHostNetworkRecovery,
+  readStalls,
+} from "../src/local-orchestrator/stall-detection.ts";
 import type { StallSettings } from "../src/local-orchestrator/stall-settings.ts";
 import {
   orchestratorFixture,
@@ -551,6 +556,163 @@ test("stall observation excludes dependency, VM slot, operator, retry and Invest
   );
 });
 
+test("planStallEvents uses admission when progress is invalid and stalls an invalid admission immediately", () => {
+  using f = stallFixture();
+  const badProgress = f.add("Invalid progress", "implement");
+  f.event("zzz", "task.candidate-created", badProgress, {});
+  f.event(
+    "zzz",
+    "project.stall-outage-cleared",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: "zzz",
+      reason: "probe-succeeded",
+    },
+    "project",
+  );
+  const badAdmission = f.add("Invalid admission", "implement", false);
+  f.event("zzz", "task.stage-started", badAdmission, {
+    stage: "implement",
+    revision: 0,
+  });
+  f.event(
+    new Date(f.begin + 900).toISOString(),
+    "task.candidate-created",
+    badAdmission,
+    {},
+  );
+  const healthy = f.add("Valid progress", "implement");
+  f.event(
+    new Date(f.begin + 900).toISOString(),
+    "task.candidate-created",
+    healthy,
+    {},
+  );
+  const settings = { implement: 1_000 };
+  const detection = (taskId: string, lastProgressAt: string) => [
+    "task.stall-detected",
+    "task",
+    taskId,
+    { stage: "implement", lastProgressAt, thresholdMs: 1_000 },
+  ];
+  const planned = (after: number) =>
+    f.store.workflowRead((db) =>
+      planStallEvents(db, settings, f.begin + after, () => false).filter(
+        ([kind]) => kind !== "stall.record-rejected",
+      ),
+    );
+  const invalidAdmission = detection(badAdmission, "invalid-admitted-at");
+  assert.deepEqual(planned(1_000), [invalidAdmission]);
+  assert.deepEqual(planned(1_001), [
+    detection(badProgress, f.at),
+    invalidAdmission,
+  ]);
+  f.observe(1_001, settings);
+  assert.equal(f.read().repairCount, 2);
+  assert.equal(f.read().outage, undefined);
+  assert.deepEqual(planned(1_002), []);
+  assert.deepEqual(planned(1_901), [
+    detection(healthy, new Date(f.begin + 900).toISOString()),
+  ]);
+  assert.equal(
+    f.store.workflowRead(
+      (db) =>
+        db
+          .query<{ count: number }>(
+            "SELECT count(*) AS count FROM events WHERE kind = 'stall.record-rejected' AND subject_id = 'project'",
+          )
+          .get()!.count,
+    ),
+    1,
+  );
+});
+
+test("planStallEvents compares valid progress and recovery times by instant", () => {
+  using f = stallFixture();
+  const id = f.add("Offset progress", "implement");
+  const progressAt = f.at.replace("T12:00:00.000Z", "T11:00:00.500-01:00");
+  f.event(progressAt, "task.candidate-created", id, {});
+  f.event("2026-10-20T13:00:00.250+01:00", "task.candidate-created", id, {});
+  f.event(
+    f.at,
+    "project.stall-outage-cleared",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: "2026-10-20T13:00:00.400+01:00",
+    },
+    "project",
+  );
+  const planned = (after: number) =>
+    f.store.workflowRead((db) =>
+      planStallEvents(db, { implement: 1_000 }, f.begin + after, () => false),
+    );
+  assert.deepEqual(planned(1_500), []);
+  assert.deepEqual(planned(1_501), [
+    [
+      "task.stall-detected",
+      "task",
+      id,
+      { stage: "implement", lastProgressAt: progressAt, thresholdMs: 1_000 },
+    ],
+  ]);
+});
+
+test("a malformed project outage cannot suppress individual stalls or revive an older outage", () => {
+  using f = stallFixture();
+  const active = f.add("Admitted Task", "implement");
+  f.event(
+    f.at,
+    "project.stall-outage-detected",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: f.at,
+    },
+    "project",
+  );
+  const eventId = randomUUID();
+  f.db.exec("PRAGMA ignore_check_constraints = ON");
+  try {
+    f.db
+      .query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      VALUES (?, ?, 'project.stall-outage-detected', 'project', 'project', '{')`,
+      )
+      .run(eventId, f.at);
+  } finally {
+    f.db.exec("PRAGMA ignore_check_constraints = OFF");
+  }
+  f.store.workflowRead((db) => {
+    assert.equal(readStalls(db).outage, null);
+    assert.deepEqual(readHostNetworkRecovery(db), {
+      recoveredOutageEventIds: [],
+    });
+    assert.deepEqual(
+      planStallEvents(db, { implement: 1_000 }, f.begin + 1_001, () => false),
+      [
+        [
+          "stall.record-rejected",
+          "project",
+          "project",
+          { eventId, kind: "project.stall-outage-detected" },
+        ],
+        [
+          "task.stall-detected",
+          "task",
+          active,
+          { stage: "implement", lastProgressAt: f.at, thresholdMs: 1_000 },
+        ],
+      ],
+    );
+  });
+  f.observe(1_001);
+  f.observe(1_002);
+  assert.equal(f.read().outage, undefined);
+  assert.equal(f.read().repairCount, 1);
+});
+
 test("a Check after rebase counts from its new stage start", () => {
   using f = stallFixture();
   const id = f.add("Rebased Task", "check", false, null, "clean-rebase");
@@ -794,6 +956,17 @@ test("a recorded host outage suppresses individual stalls until recovery", () =>
     f.events(active).map(({ kind }) => kind),
     ["task.stall-detected"],
   );
+});
+
+test("workplace.now displays a legacy stall with an unreadable start time", () => {
+  using f = stallFixture();
+  const id = f.task("Legacy Task with an invalid start");
+  f.db.query("UPDATE tasks SET status = 'running' WHERE id = ?").run(id);
+  f.event("zzz", "task.status", id, { status: "running" });
+  f.store.observeTaskStalls({}, () => f.begin);
+  const task = f.read().goals.entries[0]?.tasks.find((task) => task.id === id);
+  assert.equal(task?.state, "stalled");
+  assert.partialDeepStrictEqual(task, { inactiveMs: 0 });
 });
 
 test("legacy Task review and integration use their own thresholds", () => {

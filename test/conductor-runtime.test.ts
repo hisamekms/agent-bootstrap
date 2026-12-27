@@ -49,6 +49,11 @@ import {
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  planStallEvents,
+  readStalls,
+  taskStageStalled,
+} from "../src/local-orchestrator/stall-detection.ts";
 import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import {
   latestRepair,
@@ -14857,6 +14862,136 @@ test("Conductor repairs a recorded stall and counts its Task only once", async (
     operatorNow({ store: env.store, target: "fixture" }).repairs[0]?.status,
     "fixed",
   );
+});
+
+for (const [label, data] of [
+  ["broken JSON", "{"],
+  ["null", "null"],
+  ["missing fields", '{"stage":"plan"}'],
+  ["wrong types", '{"stage":17,"lastProgressAt":false,"thresholdMs":"1000"}'],
+  [
+    "invalid timestamp",
+    '{"stage":"plan","lastProgressAt":"broken","thresholdMs":1000}',
+  ],
+] as const) {
+  test(`a Task's stall record with ${label} does not block another Task`, async () => {
+    let now = Date.now();
+    let investigations = 0;
+    using f = fixture({
+      clock: () => now,
+      goalConcurrency: 2,
+      investigator: {
+        investigate: async (input) => {
+          assert.equal(input.repair, "stalled");
+          investigations++;
+          return diagnose("retry-stage", "infrastructure");
+        },
+      },
+    });
+    const corruptTask = registerFixtureTask(
+      f,
+      f.goalId,
+      "Damaged stall record",
+    );
+    assert.ok(f.store.beginV2Stage(f.taskId, f.stage().revision));
+    const startedAt = f.store.workflowRead(
+      (db) =>
+        db
+          .query<{ at: string }>(
+            "SELECT at FROM events WHERE kind = 'task.stage-started' AND subject_id = ?",
+          )
+          .get(f.taskId)!.at,
+    );
+    const corruptEvent = "corrupt-stall-event";
+    f.store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+          VALUES (?, ?, 'task.stall-detected', 'task', ?, ?)`,
+        ).run(corruptEvent, startedAt, corruptTask, data);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+    now = Date.parse(startedAt) + 30 * 60_000 + 1;
+    const detection = [
+      "task.stall-detected",
+      "task",
+      f.taskId,
+      { stage: "plan", lastProgressAt: startedAt, thresholdMs: 30 * 60_000 },
+    ];
+    const rejection = { eventId: corruptEvent, kind: "task.stall-detected" };
+    f.store.workflowRead((db) => {
+      assert.equal(readStalls(db).tasks.has(corruptTask), false);
+      assert.equal(taskStageStalled(db, corruptTask, "plan"), false);
+      assert.deepEqual(
+        planStallEvents(db, {}, now, () => false),
+        [["stall.record-rejected", "task", corruptTask, rejection], detection],
+      );
+    });
+    const source = { store: f.store, target: "fixture" };
+    assert.equal(operatorNow(source, undefined, now).repairCount, 0);
+    const rejections = () =>
+      f.store.workflowRead((db) =>
+        db
+          .query<{ data: string }>(
+            "SELECT data FROM events WHERE kind = 'stall.record-rejected' AND subject_id = ?",
+          )
+          .all(corruptTask)
+          .map(({ data }) => JSON.parse(data)),
+      );
+    const conductor = f.conductor();
+    f.store.observeTaskStalls({}, () => now);
+    assert.deepEqual(rejections(), [rejection]);
+    assert.equal(operatorNow(source, undefined, now).repairCount, 1);
+    assert.equal(await conductor.tick(), true);
+    assert.equal(f.stage().holdReason, "stalled");
+
+    f.store.observeTaskStalls({}, () => now + 1);
+    assert.equal(await conductor.tick(), true);
+    assert.equal(investigations, 1);
+    assert.equal(f.stage().holdReason, null);
+    assert.deepEqual(rejections(), [rejection]);
+    assert.deepEqual(
+      f.store
+        .listEvents({ subjectId: f.taskId, limit: 30 })
+        .filter(({ kind }) => kind === "task.stall-detected")
+        .map(({ data }) => data),
+      [detection[3]],
+    );
+  });
+}
+
+test("Conductor sends a stall with an invalid admission time to Investigator", async () => {
+  const now = Date.now();
+  let investigated = false;
+  using f = fixture({
+    clock: () => now,
+    investigator: {
+      investigate: async (input) => {
+        assert.equal(input.repair, "stalled");
+        investigated = true;
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  const { revision, stage } = f.stage();
+  f.store.workflowWrite((db) =>
+    db
+      .query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      VALUES ('invalid-admission', '', 'task.stage-started', 'task', ?, ?)`,
+      )
+      .run(f.taskId, JSON.stringify({ revision, stage })),
+  );
+  f.store.observeTaskStalls({}, () => now);
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "stalled");
+  assert.equal(await conductor.tick(), true);
+  assert.equal(investigated, true);
+  assert.equal(f.stage().holdReason, null);
 });
 
 test("A stall from an older stage revision cannot hold the next run", async () => {

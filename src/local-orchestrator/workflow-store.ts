@@ -410,6 +410,7 @@ type WorkflowEvent =
   | "task.stage-started"
   | "task.vm-phase-authorized"
   | "task.candidate-created"
+  | "stall.record-rejected"
   | "task.stall-detected"
   | "task.stall-cleared"
   | "inbox.human-wait-reminded"
