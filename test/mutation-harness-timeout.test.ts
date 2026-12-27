@@ -134,7 +134,44 @@ test("does not mistake assertion text or test names for a timeout", () => {
     throwIfMutationTestTimedOut(ordinaryFailure, "ordinary failure"),
   );
   const assertionPair = output(
-    '(fail) expires [1.00ms]\nAssertionError: expected something\n  source excerpt: "timed out after 5000ms"\n\nAssertionError: second assertion\n  expected: "timed out after"',
+    `sample.test.ts:
+1 | import assert from "node:assert/strict";
+2 | import { test } from "node:test";
+3 | test("first assertion", () => { assert.equal("ordinary value", "timed out after 5000ms"); });
+                                           ^
+AssertionError: Expected values to be strictly equal:
++ actual - expected
+
++ 'ordinary value'
+-- 'timed out after 5000ms'
+
+ generatedMessage: true,
+     actual: "ordinary value",
+   expected: "timed out after 5000ms",
+   operator: "strictEqual",
+       diff: "simple",
+       code: "ERR_ASSERTION"
+
+      at sample.test.ts:3:40
+(fail) first assertion [5.18ms]
+1 | import assert from "node:assert/strict";
+2 | import { test } from "node:test";
+3 | test("first assertion", () => { assert.equal("ordinary value", "timed out after 5000ms"); });
+4 | test("second assertion", () => { assert.equal(1, 2); });
+                                            ^
+AssertionError: Expected values to be strictly equal:
+
+1 !== 2
+
+ generatedMessage: true,
+     actual: 1,
+   expected: 2,
+   operator: "strictEqual",
+       diff: "simple",
+       code: "ERR_ASSERTION"
+
+      at sample.test.ts:4:41
+(fail) second assertion [0.26ms]`,
   );
   assert.equal(mutationTestTimeout(assertionPair), undefined);
 });
