@@ -38,7 +38,7 @@ export const stallAuditIndex = `
 
 type Observation = {
   taskId: string;
-  stage: StallStage | null;
+  stage: string | null;
   admittedAt: string | null;
   progressAt: string | null;
   verificationAt: string | null;
@@ -508,15 +508,17 @@ export function planStallEvents(
     progressAt,
     verificationAt,
   } of rows) {
-    if (cause || !stage || admittedAt === null) continue;
+    if (cause || !stallStage(stage) || admittedAt === null) continue;
     let lastProgressAt = invalidAdmissionTime;
     let lastProgressMs = timeMs(admittedAt);
-    if (lastProgressMs !== undefined) {
+    if (lastProgressMs === undefined || lastProgressMs > now) {
+      lastProgressMs = undefined;
+    } else {
       lastProgressAt = admittedAt;
       for (const at of [progressAt, verificationAt, resumedAt]) {
         if (at === null) continue;
         const ms = timeMs(at);
-        if (ms !== undefined && ms > lastProgressMs) {
+        if (ms !== undefined && ms <= now && ms > lastProgressMs) {
           lastProgressAt = at;
           lastProgressMs = ms;
         }

@@ -556,6 +556,26 @@ test("stall observation excludes dependency, VM slot, operator, retry and Invest
   );
 });
 
+test("observeTaskStalls skips a done Task with an invalid admission without blocking another Task", () => {
+  using f = stallFixture();
+  const done = f.add("Finished Task", "done", false);
+  f.db.query("UPDATE tasks SET status = 'failed' WHERE id = ?").run(done);
+  f.event("zzz", "task.stage-started", done, { stage: "done", revision: 0 });
+  const active = f.add("Admitted Task", "implement");
+
+  assert.doesNotThrow(() => f.observe(1_001));
+  assert.deepEqual(
+    f.events().map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
+    [
+      {
+        kind: "task.stall-detected",
+        subjectId: active,
+        data: { stage: "implement", lastProgressAt: f.at, thresholdMs: 1_000 },
+      },
+    ],
+  );
+});
+
 test("planStallEvents uses admission when progress is invalid and stalls an invalid admission immediately", () => {
   using f = stallFixture();
   const badProgress = f.add("Invalid progress", "implement");
@@ -627,6 +647,44 @@ test("planStallEvents uses admission when progress is invalid and stalls an inva
     1,
   );
 });
+
+for (const source of ["progress", "outage recovery", "admission"] as const) {
+  test(`observeTaskStalls ignores a future ${source} time`, () => {
+    using f = stallFixture();
+    const future = "9999-01-01T00:00:00.000Z";
+    const id = f.add("Admitted Task", "implement", source !== "admission");
+    if (source === "progress") f.event(future, "task.candidate-created", id);
+    if (source === "outage recovery")
+      f.event(
+        f.at,
+        "project.stall-outage-cleared",
+        "project",
+        { cause: "host-network", observedAt: future },
+        "project",
+      );
+    if (source === "admission")
+      f.event(future, "task.stage-started", id, {
+        stage: "implement",
+        revision: 0,
+      });
+
+    f.observe(source === "admission" ? 0 : 1_001);
+    assert.deepEqual(
+      f.events(id).map(({ kind, data }) => ({ kind, data })),
+      [
+        {
+          kind: "task.stall-detected",
+          data: {
+            stage: "implement",
+            lastProgressAt:
+              source === "admission" ? "invalid-admitted-at" : f.at,
+            thresholdMs: 1_000,
+          },
+        },
+      ],
+    );
+  });
+}
 
 test("planStallEvents compares valid progress and recovery times by instant", () => {
   using f = stallFixture();

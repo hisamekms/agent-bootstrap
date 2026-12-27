@@ -14864,7 +14864,7 @@ test("Conductor repairs a recorded stall and counts its Task only once", async (
   );
 });
 
-for (const [label, data] of [
+for (const [label, data, kind = "task.stall-detected"] of [
   ["broken JSON", "{"],
   ["null", "null"],
   ["missing fields", '{"stage":"plan"}'],
@@ -14873,6 +14873,7 @@ for (const [label, data] of [
     "invalid timestamp",
     '{"stage":"plan","lastProgressAt":"broken","thresholdMs":1000}',
   ],
+  ["broken JSON in a clear event", "{", "task.stall-cleared"],
 ] as const) {
   test(`a Task's stall record with ${label} does not block another Task`, async () => {
     let now = Date.now();
@@ -14908,8 +14909,8 @@ for (const [label, data] of [
       try {
         db.query(
           `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
-          VALUES (?, ?, 'task.stall-detected', 'task', ?, ?)`,
-        ).run(corruptEvent, startedAt, corruptTask, data);
+          VALUES (?, ?, ?, 'task', ?, ?)`,
+        ).run(corruptEvent, startedAt, kind, corruptTask, data);
       } finally {
         db.exec("PRAGMA ignore_check_constraints = OFF");
       }
@@ -14921,7 +14922,7 @@ for (const [label, data] of [
       f.taskId,
       { stage: "plan", lastProgressAt: startedAt, thresholdMs: 30 * 60_000 },
     ];
-    const rejection = { eventId: corruptEvent, kind: "task.stall-detected" };
+    const rejection = { eventId: corruptEvent, kind };
     f.store.workflowRead((db) => {
       assert.equal(readStalls(db).tasks.has(corruptTask), false);
       assert.equal(taskStageStalled(db, corruptTask, "plan"), false);
