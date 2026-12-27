@@ -734,6 +734,9 @@ context Workflow {
   }
 
   function terminalTaskStage(stage: String): Bool { stage == "done" || stage == "withdrawn" }
+  function runnableTaskStage(stage: String): Bool {
+    stage == "plan" || stage == "implement" || stage == "check" || stage == "ai-review"
+  }
 
   function validStageCount(count: Int): Bool { count >= 0 && count <= 9007199254740991 }
   function validStagePrNumber(prNumber: Int?): Bool {

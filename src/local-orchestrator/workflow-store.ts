@@ -56,6 +56,7 @@ import {
   maxJournalAttempt,
   maxStoredJournalAttempt,
   maxTaskCollisions,
+  runnableTaskStage,
   terminalTaskStage,
   validCheckApprovalAnchor,
   validMergeApprovalTuple,
@@ -119,7 +120,7 @@ export type { Stage } from "./conductor.ts";
 const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
 const terminalStages = stages.filter(terminalTaskStage);
 const terminalStageList = sqlList(terminalStages);
-const runnableStageList = sqlList(["plan", "implement", "check", "ai-review"]);
+const runnableStageList = sqlList(stages.filter(runnableTaskStage));
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
 const pacingRules = [

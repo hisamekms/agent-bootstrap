@@ -13,6 +13,11 @@ import {
   executorQuestion,
   saveExecutorQuestion,
 } from "../src/local-orchestrator/executor-question.ts";
+import {
+  deferredV2GoalWithdrawals,
+  recoverableV2GoalDiscards,
+  runningTerminalTaskChecks,
+} from "../src/local-orchestrator/goal-discard-store.ts";
 import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import {
   OrchestratorStoreError,
@@ -506,6 +511,49 @@ test("不正な Goal の拒否をその場で記録し、未選択行も監査�
     [launch.id, discard.id, passive.id].map(rejected),
     [1, 1, 1],
   );
+});
+
+test("Goal 破棄は取り下げ済み Task を飛ばし、残った Check は回収する", () => {
+  using fixture = orchestratorFixture("goal-discard-terminal-");
+  const { store } = fixture;
+  const goal = registerGoal(store, "v2");
+  const run = beginTerminalTaskCheck(store, goal.id);
+  const pending = registerTask(store, goal.id);
+  assert.equal(store.v2GoalDiscardTaskCount(goal.id), 1);
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.discard-authorized", "goal", goal.id, {
+      workflow: "v2",
+      origin: { kind: "operator", channel: "cli" },
+    }),
+  );
+  store.workflowRead((db) => {
+    assert.deepEqual(deferredV2GoalWithdrawals(db), [{ id: pending }]);
+    assert.deepEqual(runningTerminalTaskChecks(db, goal.id), [{ id: run }]);
+  });
+});
+
+test("Goal 破棄の再開は取り下げ済み Task だけの Goal を確定する", () => {
+  using fixture = orchestratorFixture("goal-discard-idle-");
+  const { store } = fixture;
+  const goal = registerGoal(store, "v2");
+  const task = registerTask(store, goal.id);
+  assert.ok(
+    store.transitionV2Task(task, store.v2Task(task)!.revision, {
+      stage: "withdrawn",
+      reason: "goal-discard",
+    }),
+  );
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.discard-authorized", "goal", goal.id, {
+      workflow: "v2",
+      origin: { kind: "operator", channel: "cli" },
+    }),
+  );
+  assert.deepEqual(store.workflowRead(recoverableV2GoalDiscards), [
+    { id: goal.id },
+  ]);
+  store.recoverV2GoalDiscards();
+  assert.equal(store.getGoal(goal.id)?.status, "cancelled");
 });
 
 test("Goal モデルの保存形式とコマンドの前提を検査する", () => {

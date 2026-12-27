@@ -1,4 +1,11 @@
+import { terminalTaskStage } from "../generated/domain/Workflow.ts";
+import { stages } from "./conductor.ts";
 import type { Connection } from "./store.ts";
+
+const terminalStageList = stages
+  .filter(terminalTaskStage)
+  .map((stage) => `'${stage}'`)
+  .join(", ");
 
 export const v2GoalDiscardAuthorized = (goalId: string) => `
   EXISTS (SELECT 1 FROM events discard
@@ -24,7 +31,7 @@ export function v2GoalDiscardTasks(db: Connection, goalId: string) {
   return db
     .query<{ id: string }>(
       `SELECT task_id AS id FROM task_stages WHERE goal_id = ?
-        AND stage NOT IN ('done', 'withdrawn')
+        AND stage NOT IN (${terminalStageList})
         ORDER BY rowid`,
     )
     .all(goalId);
@@ -44,7 +51,7 @@ export function interruptedV2GoalChecks(db: Connection) {
 
 const terminalTaskChecks = (goalId: string) => `
   SELECT c.id FROM check_runs c JOIN task_stages s ON s.task_id = c.task_id
-    WHERE s.goal_id = ${goalId} AND s.stage IN ('done', 'withdrawn') AND c.status = 'running'`;
+    WHERE s.goal_id = ${goalId} AND s.stage IN (${terminalStageList}) AND c.status = 'running'`;
 
 export function runningTerminalTaskChecks(db: Connection, goalId: string) {
   return db
@@ -53,7 +60,7 @@ export function runningTerminalTaskChecks(db: Connection, goalId: string) {
 }
 
 export const discardIdle = `
-  NOT EXISTS (SELECT 1 FROM task_stages WHERE goal_id = g.id AND stage NOT IN ('done', 'withdrawn'))
+  NOT EXISTS (SELECT 1 FROM task_stages WHERE goal_id = g.id AND stage NOT IN (${terminalStageList}))
   AND NOT EXISTS (SELECT 1 FROM executions WHERE ${goalExecution("g.id")}
     AND status IN ('queued', 'running'))
   AND NOT EXISTS (SELECT 1 FROM check_runs c JOIN tasks t ON t.id = c.task_id
@@ -78,7 +85,7 @@ export function deferredV2GoalWithdrawals(db: Connection) {
        JOIN events discard ON discard.subject_id = g.id AND discard.subject_kind = 'goal'
          AND discard.kind = 'goal.discard-authorized'
          AND json_extract(discard.data, '$.workflow') = 'v2'
-       WHERE g.status = 'active' AND s.stage NOT IN ('done', 'withdrawn')
+       WHERE g.status = 'active' AND s.stage NOT IN (${terminalStageList})
          AND s.hold_reason IS NOT 'merged-unbound' AND s.hold_reason IS NOT 'withdraw-pending'
          AND (s.hold_reason IS NULL OR NOT EXISTS (
            SELECT 1 FROM events e WHERE e.subject_id = s.task_id AND e.kind = 'task.stage-changed'

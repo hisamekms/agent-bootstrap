@@ -16429,8 +16429,16 @@ export function terminalTaskStage(stage: string): boolean {
 }
 
 /**
+ * @returns stage == "plan" || stage == "implement" || stage == "check" || stage == "ai-review"
+ * @see model/workflow/task-flow.dt:737
+ */
+export function runnableTaskStage(stage: string): boolean {
+    return ((((stage === 'plan') || (stage === 'implement')) || (stage === 'check')) || (stage === 'ai-review'));
+}
+
+/**
  * @returns count >= 0 && count <= 9007199254740991
- * @see model/workflow/task-flow.dt:738
+ * @see model/workflow/task-flow.dt:741
  */
 export function validStageCount(count: number): boolean {
     return ((count >= 0) && (count <= 9007199254740991));
@@ -16438,7 +16446,7 @@ export function validStageCount(count: number): boolean {
 
 /**
  * @returns prNumber == null || (prNumber > 0 && validStageCount(prNumber))
- * @see model/workflow/task-flow.dt:739
+ * @see model/workflow/task-flow.dt:742
  */
 export function validStagePrNumber(prNumber: number | undefined): boolean {
     return (!(prNumber !== undefined) || ((prNumber > 0) && validStageCount(prNumber)));
@@ -16446,7 +16454,7 @@ export function validStagePrNumber(prNumber: number | undefined): boolean {
 
 /**
  * @returns utf16Length in 1..200 && !hasNul
- * @see model/workflow/task-flow.dt:744
+ * @see model/workflow/task-flow.dt:747
  */
 export function validStageText(utf16Length: number, hasNul: boolean): boolean {
     return ((1 <= utf16Length && utf16Length <= 200) && !(hasNul));
@@ -16454,7 +16462,7 @@ export function validStageText(utf16Length: number, hasNul: boolean): boolean {
 
 /**
  * @returns utf16Length in 1..256 && !hasNul
- * @see model/workflow/task-flow.dt:747
+ * @see model/workflow/task-flow.dt:750
  */
 export function validStageChangeReason(utf16Length: number, hasNul: boolean): boolean {
     return ((1 <= utf16Length && utf16Length <= 256) && !(hasNul));
