@@ -29,6 +29,12 @@ test("detects Bun's standard test timeout output", () => {
   );
   assert.equal(
     mutationTestTimeout(
+      output("(fail)  [50.01ms]\n      ^ this test timed out after 50ms."),
+    ),
+    "(unnamed)",
+  );
+  assert.equal(
+    mutationTestTimeout(
       output(
         "(fail) expires [5000.01ms]\n     ^ this test timed out after 5000ms, before its done callback was called. If a done callback was not intended, remove the last parameter from the test callback function",
       ),
@@ -70,6 +76,14 @@ test("detects Bun's standard test timeout output", () => {
   assert.equal(
     mutationTestTimeout(
       output(
+        'error: test timed out after 50ms\n code: "ERR_TEST_FAILURE"\n\n(fail)  [50.01ms]',
+      ),
+    ),
+    "(unnamed)",
+  );
+  assert.equal(
+    mutationTestTimeout(
+      output(
         'error: test timed out after 5000ms\n code: "ERR_TEST_FAILURE"\n\n(fail) <unknown> [5000.01ms]',
       ),
     ),
@@ -83,7 +97,21 @@ test("detects Bun's standard test timeout output", () => {
     ),
     "expires",
   );
-  for (const boundary of ["(pass) another [1ms]", "error: another failure"]) {
+  assert.equal(
+    mutationTestTimeout(
+      output(
+        '::group::node-test-timeout.test.ts:\nerror: test timed out after 50ms\n code: "ERR_TEST_FAILURE"\n\n::error file=node%3Atest,line=895,col=20,title=error%3A%20test%20timed%20out::%0A      at makeTestFailure (node:test:895:20)%0A      at <anonymous> (node:test:1360:56)\n(fail) expires [51.22ms]\n::endgroup::',
+      ),
+    ),
+    "expires",
+  );
+  for (const boundary of [
+    "(pass) another [1ms]",
+    "error: another failure",
+    "----------",
+    "# Unhandled error between tests",
+    "AssertionError: ordinary assertion failure",
+  ]) {
     assert.equal(
       mutationTestTimeout(
         output(
@@ -118,6 +146,8 @@ bunTest(
         await writeFile(testFile, source);
         for (const githubActions of [false, true]) {
           const env = { ...process.env };
+          delete env.CLAUDECODE;
+          delete env.AI_AGENT;
           if (githubActions) env.GITHUB_ACTIONS = "true";
           else delete env.GITHUB_ACTIONS;
           const result = spawnSync(process.execPath, ["test", testFile], {
@@ -147,7 +177,7 @@ bunTest(
           const lines = `${result.stdout}\n${result.stderr}`
             .split("\n")
             .filter((line) =>
-              /timed out after|ERR_TEST_FAILURE|^\(fail\)/.test(line),
+              /timed out|ERR_TEST_FAILURE|^\(fail\)/.test(line),
             );
           console.log(
             `${name} (GITHUB_ACTIONS=${githubActions}) timeout output:\n${lines.join("\n")}`,
@@ -167,9 +197,21 @@ bunTest(
         false,
       );
       await runTimeout(
+        "node-hook-then-assertion",
+        'import assert from "node:assert/strict"; import { before, test } from "node:test"; before(() => new Promise(() => {}), { timeout: 50 }); test("innocent real failure", () => { assert.equal(1, 2); });\n',
+        "node:test timeout",
+        false,
+      );
+      await runTimeout(
         "bun-test-timeout",
         'import { test } from "bun:test"; test("expires", () => new Promise(() => {}), 50);\n',
         "expires",
+        true,
+      );
+      await runTimeout(
+        "bun-empty-name-timeout",
+        'import { test } from "bun:test"; test("", () => new Promise(() => {}), 50);\n',
+        "(unnamed)",
         true,
       );
       await runTimeout(
