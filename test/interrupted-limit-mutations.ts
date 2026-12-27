@@ -15,9 +15,11 @@ const limitTests =
   "consecutive interrupted attempts|consecutive Check interruptions|intervening retry record|reaches the interruption limit across";
 const malformedInterruptionTests = "an interrupted record with revision";
 const malformedResumeTests =
-  "revision leaves later integer interruptions countable";
-const boundaryTests = "保留・段階の変更・理由の欠落";
+  'revision "999" leaves later integer interruptions countable';
+const boundaryTests = "保留・段階の変更は中断上限の検索を止める";
 const isolationTests = "壊れた中断と再開の記録";
+const integerResumeRevision =
+  "AND typeof(json_extract(data, '$.revision')) = 'integer'\n                    AND json_extract(data, '$.revision') >= ?2";
 
 type Mutation = {
   label: string;
@@ -112,7 +114,6 @@ const wiring: Mutation[] = [
       "段階が変わった記録",
       "OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to')",
     ],
-    ["理由のない記録", " OR json_extract(data, '$.reason') IS NULL"],
   ].map(([label, before]) => ({
     label: `${label}を中断上限の検索で飛ばす`,
     path: store,
@@ -120,6 +121,15 @@ const wiring: Mutation[] = [
     after: "",
     testPattern: boundaryTests,
   })),
+  {
+    label: "理由のない同段階・保留なしの記録で中断上限の検索を止める",
+    path: store,
+    before: "NOT IN (${skippedReasons})",
+    after:
+      'NOT IN (${skippedReasons})${keepInterrupted ? " OR json_extract(data, \'$.reason\') IS NULL" : ""}',
+    testPattern:
+      "reaches the interruption limit across a record without a reason",
+  },
   {
     label: "整数でない中断の revision を従来の比較だけで数える",
     path: store,
@@ -130,9 +140,29 @@ const wiring: Mutation[] = [
   {
     label: "整数でない再開の revision を起点に使う",
     path: store,
-    before: "AND typeof(json_extract(data, '$.revision')) = 'integer'",
-    after: "",
+    before: integerResumeRevision,
+    after: "AND json_extract(data, '$.revision') >= ?2",
     testPattern: malformedResumeTests,
+  },
+  {
+    label: "小数の再開の revision を起点に使う",
+    path: store,
+    before: integerResumeRevision,
+    after: integerResumeRevision.replace(
+      "= 'integer'",
+      "IN ('integer','real')",
+    ),
+    testPattern:
+      "operator-resume revision 999\\.5 leaves later integer interruptions countable",
+  },
+  {
+    label: "ほかの Task の再開の revision を起点に使う",
+    path: store,
+    before:
+      "WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'\n                    AND json_extract(data, '$.reason') IN",
+    after:
+      "WHERE subject_kind = 'task' AND kind = 'task.stage-changed'\n                    AND json_extract(data, '$.reason') IN",
+    testPattern: isolationTests,
   },
   {
     label: "中断の件数にほかの Task の記録を含める",
@@ -160,8 +190,9 @@ const wiring: Mutation[] = [
   {
     label: "中断を数えるラウンドの始まりを常に 0 にする",
     path: store,
-    before: ".get(taskId, v2ImplementationRoundStart(db, state))!.count",
-    after: ".get(taskId, 0)!.count",
+    before:
+      "v2ImplementationRoundStart(db, state, { integerRevisionOnly: true })",
+    after: "0",
     testPattern: "an interruption before the implementation round start",
   },
   {

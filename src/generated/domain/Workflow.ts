@@ -16478,7 +16478,7 @@ export function stageRetryReason(reason: string): boolean {
 
 /**
  * @returns stageRetryReason(reason) && reason != "interrupted"
- * @see model/workflow/task-flow.dt:758
+ * @see model/workflow/task-flow.dt:759
  */
 export function interruptionRetryReason(reason: string): boolean {
     return (stageRetryReason(reason) && !(reason === 'interrupted'));
@@ -16486,7 +16486,7 @@ export function interruptionRetryReason(reason: string): boolean {
 
 /**
  * @returns 1
- * @see model/workflow/task-flow.dt:762
+ * @see model/workflow/task-flow.dt:763
  */
 export function maxAutomaticInterruptionRestarts(): number {
     return 1;
@@ -16494,7 +16494,7 @@ export function maxAutomaticInterruptionRestarts(): number {
 
 /**
  * @returns implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
- * @see model/workflow/task-flow.dt:765
+ * @see model/workflow/task-flow.dt:766
  */
 export function interruptionLimitReached(interruptedInRound: number, lastReasonInterrupted: boolean, implementing: boolean): boolean {
     return (implementing ? (interruptedInRound >= maxAutomaticInterruptionRestarts()) : lastReasonInterrupted);

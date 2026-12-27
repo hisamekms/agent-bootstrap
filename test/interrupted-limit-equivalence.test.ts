@@ -135,7 +135,7 @@ test("モデルの既知のやり直し理由を SQL の候補が網羅する", 
   }
 });
 
-test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限は意図した並びだけが変わる", () => {
+test("回復の理由は fdac4f78 と一致し、中断上限は意図した並びだけが変わる", () => {
   const db = stageEventDatabase();
   try {
     const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
@@ -177,13 +177,18 @@ test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限�
             previous.lastStageReason(task.id, { skipStageRetry: true }),
             context,
           );
-          if (history.some((record) => Object.hasOwn(record, "revision")))
+          // 壊れた revision の数え方が変わる implement は個別テストで確かめる。
+          if (
+            stage === "implement" &&
+            history.some((record) => Object.hasOwn(record, "revision"))
+          )
             continue;
           const lastRelevant = history.findLastIndex(
             ({ from, to, reason, hold }) =>
               from !== to ||
               hold != null ||
-              (reason !== "executor-vm-not-started" &&
+              (reason !== undefined &&
+                reason !== "executor-vm-not-started" &&
                 reason !== "executor-prompt-changed"),
           );
           const expectedChange =
@@ -203,14 +208,14 @@ test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限�
         }
       }
     }).immediate();
-    assert.equal(compared, 14_450);
-    assert.equal(changed, 630);
+    assert.equal(compared, 30_368);
+    assert.equal(changed, 2_100);
   } finally {
     db.close();
   }
 });
 
-test("保留・段階の変更・理由の欠落は中断上限の検索を止める", () => {
+test("保留・段階の変更は中断上限の検索を止める", () => {
   const db = stageEventDatabase();
   try {
     const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
@@ -222,7 +227,6 @@ test("保留・段階の変更・理由の欠落は中断上限の検索を止�
         hold: "host-error",
       },
       { from: "implement", to: "check", reason: "executor-prompt-changed" },
-      { from: "check", to: "check" },
     ]) {
       db.exec("DELETE FROM events");
       insert.run(
@@ -288,6 +292,16 @@ test("壊れた中断と再開の記録はその Task の中断上限だけに�
       }),
     );
     assert.deepEqual([reached("fresh"), reached("interrupted")], [false, true]);
+    record.run(
+      "fresh",
+      JSON.stringify({
+        from: "implement",
+        to: "implement",
+        reason: "operator-resume",
+        revision: 3,
+      }),
+    );
+    assert.equal(reached("interrupted"), true);
     record.run(
       "broken",
       JSON.stringify({

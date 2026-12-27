@@ -1654,9 +1654,7 @@ export function lastV2StageReason(
     .query<{ reason: string | null }>(
       `SELECT json_extract(data, '$.reason') AS reason FROM events
          WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN (${skippedReasons})${
-             keepInterrupted ? " OR json_extract(data, '$.reason') IS NULL" : ""
-           }
+           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN (${skippedReasons})
              OR json_extract(data, '$.hold') IS NOT NULL
              OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
          ORDER BY rowid DESC LIMIT 1`,
@@ -1694,7 +1692,10 @@ export function v2InterruptionLimitReached(
                 ), ?2))
           `,
         )
-        .get(taskId, v2ImplementationRoundStart(db, state))!.count
+        .get(
+          taskId,
+          v2ImplementationRoundStart(db, state, { integerRevisionOnly: true }),
+        )!.count
     : 0;
   const lastReasonInterrupted =
     !implementing &&
@@ -1710,20 +1711,22 @@ export function v2InterruptionLimitReached(
 export function v2ImplementationRoundStart(
   db: Connection,
   state: Pick<V2Task, "taskId">,
+  options?: { integerRevisionOnly: true },
 ) {
   return (
     db
       .query<{ revision: number }>(
         `
     SELECT json_extract(data, '$.revision') AS revision FROM events
-    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
+    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?1
       AND json_extract(data, '$.to') = 'implement'
+      AND (?2 = 0 OR typeof(json_extract(data, '$.revision')) = 'integer')
       AND (json_extract(data, '$.from') IS NOT 'implement'
         OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild', 'scope-requested'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )
-      .get(state.taskId)?.revision ?? 0
+      .get(state.taskId, options?.integerRevisionOnly ? 1 : 0)?.revision ?? 0
   );
 }
 

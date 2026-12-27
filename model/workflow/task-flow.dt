@@ -755,6 +755,7 @@ context Workflow {
     reason == "interrupted" || reason == "executor-prompt-changed" || reason == "executor-vm-not-started"
   }
 
+  // 中断の上限を調べるときに飛ばす、中断以外のやり直し理由。
   function interruptionRetryReason(reason: String): Bool {
     stageRetryReason(reason) && reason != "interrupted"
   }

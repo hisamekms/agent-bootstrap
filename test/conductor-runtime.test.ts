@@ -7,6 +7,7 @@ import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-bac
 import {
   stages,
   taskFlowFromAnyState,
+  type Stage,
 } from "../src/local-orchestrator/conductor.ts";
 import {
   recordConductorBoundary,
@@ -46,6 +47,7 @@ import {
   recordV2RecoveryDuration,
   restartV2CheckChange,
   saveV2CheckEvidence,
+  v2ExecutorCheckpoint,
   v2CheckFeedback,
   v2RecoverySnapshot,
   v2TaskPullRequestCheck,
@@ -2167,8 +2169,9 @@ for (const [stage, mode, ticks] of [
   for (const reason of [
     "executor-vm-not-started",
     "executor-prompt-changed",
+    undefined,
   ] as const) {
-    test(`${stage} reaches the interruption limit across ${reason}`, async () => {
+    test(`${stage} reaches the interruption limit across ${reason ?? "a record without a reason"}`, async () => {
       using f = fixture();
       const conductor = f.conductor();
       for (let i = 0; i < ticks; i++) await conductor.tick();
@@ -2181,9 +2184,13 @@ for (const [stage, mode, ticks] of [
         journalAttempt: 1,
       });
       assert.equal(f.stageEvents().at(-1)?.reason, "interrupted");
-      assert.ok(
-        f.store.transitionV2Task(f.taskId, first.revision, { stage, reason }),
-      );
+      if (reason === undefined) {
+        recordSameStageEvent(f, reason, first.revision, stage);
+      } else {
+        assert.ok(
+          f.store.transitionV2Task(f.taskId, first.revision, { stage, reason }),
+        );
+      }
       await interruptPinnedStage(f, conductor, mode);
       assert.partialDeepStrictEqual(f.stage(), {
         stage,
@@ -2240,10 +2247,11 @@ test("a Check interruption leaves a retry for the next candidate", async () => {
   });
 });
 
-function recordImplementationEvent(
+function recordSameStageEvent(
   f: ReturnType<typeof fixture>,
-  reason: string,
+  reason: string | undefined,
   revision: unknown,
+  stage: Stage = "implement",
 ) {
   f.store.workflowRead((db) =>
     db
@@ -2256,8 +2264,8 @@ function recordImplementationEvent(
         at,
         f.taskId,
         JSON.stringify({
-          from: "implement",
-          to: "implement",
+          from: stage,
+          to: stage,
           reason,
           revision,
         }),
@@ -2279,7 +2287,7 @@ for (const [offset, boundary] of [
       reason: "candidate-rejected",
     })!;
     assert.equal(round.revision, state.revision + 1);
-    recordImplementationEvent(f, "interrupted", state.revision + offset);
+    recordSameStageEvent(f, "interrupted", state.revision + offset);
     f.journal(round.journalAttempt).push({
       kind: "requested",
       base,
@@ -2295,13 +2303,87 @@ for (const [offset, boundary] of [
   });
 }
 
+test("a fractional implementation round start does not reset the interruption allowance", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  const interruption = { kind: "requested", base, target: digest, at } as const;
+  f.journal().push(interruption);
+  await conductor.tick();
+  const first = f.stage();
+  assert.equal(first.journalAttempt, 1);
+  recordSameStageEvent(f, "candidate-rejected", first.revision + 0.5);
+  f.journal(1).push(interruption);
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: "interrupted-limit",
+    journalAttempt: first.journalAttempt,
+  });
+});
+
+test("an invalid round start does not load checkpoints or Check feedback from an earlier round", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const earlier = f.stage();
+  f.store.workflowWrite((db, audit) => {
+    saveExecutorCheckpoint(db, audit, earlier, candidate, null);
+    saveV2CheckEvidence(db, f.taskId, earlier.revision, "feedback", {
+      notes: "Earlier Check feedback",
+    });
+  });
+  const current = f.store.transitionV2Task(f.taskId, earlier.revision, {
+    stage: "implement",
+    reason: "executor-prompt-changed",
+  })!;
+  const evidence = () =>
+    f.store.workflowRead((db) => ({
+      checkpoint: v2ExecutorCheckpoint(db, current)?.commit,
+      feedback: v2CheckFeedback(db, current)?.notes,
+    }));
+  assert.deepEqual(evidence(), {
+    checkpoint: candidate,
+    feedback: "Earlier Check feedback",
+  });
+  for (const revision of ["invalid", earlier.revision + 0.5]) {
+    recordSameStageEvent(f, "candidate-rejected", revision);
+    assert.deepEqual(
+      evidence(),
+      { checkpoint: undefined, feedback: undefined },
+      JSON.stringify(revision),
+    );
+  }
+});
+
+test("an invalid round start does not load reject-checks feedback from an earlier round", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const rejected = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "reject-checks",
+  })!;
+  const feedback = () =>
+    f.store.workflowRead((db) => v2CheckFeedback(db, rejected));
+  assert.equal(feedback()?.revision, rejected.revision);
+  recordSameStageEvent(f, "candidate-rejected", rejected.revision + 0.5);
+  assert.equal(feedback(), undefined);
+});
+
 for (const revision of [null, "invalid", 0.5]) {
-  test(`an interrupted record with revision ${JSON.stringify(revision)} uses the implementation allowance`, async () => {
+  test(`an interrupted record with revision ${JSON.stringify(revision)} uses the implementation allowance across a round start and operator resume`, async () => {
     using f = fixture();
     const conductor = f.conductor();
+    recordSameStageEvent(f, "interrupted", revision);
     await conductor.tick();
-    recordImplementationEvent(f, "interrupted", revision);
-    f.journal().push({ kind: "requested", base, target: digest, at });
+    const interruption = {
+      kind: "requested",
+      base,
+      target: digest,
+      at,
+    } as const;
+    f.journal().push(interruption);
     await conductor.tick();
     assert.partialDeepStrictEqual(f.stage(), {
       stage: "implement",
@@ -2309,15 +2391,36 @@ for (const revision of [null, "invalid", 0.5]) {
       journalAttempt: 0,
       roundTrips: 0,
     });
+    const resumed = f.store.resumeV2Task(
+      f.taskId,
+      f.stage().revision,
+      "operator-ui",
+    )!;
+    assert.partialDeepStrictEqual(f.stageEvents().at(-1), {
+      reason: "operator-resume",
+      revision: resumed.revision,
+    });
+    f.journal(resumed.journalAttempt).push(interruption);
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: "interrupted-limit",
+      journalAttempt: resumed.journalAttempt,
+      roundTrips: 0,
+    });
   });
 }
 
-for (const reason of ["operator-resume", "environment-resolution-resumed"]) {
-  test(`an invalid ${reason} revision leaves later integer interruptions countable`, async () => {
+for (const [reason, revision] of [
+  ["operator-resume", "999"],
+  ["environment-resolution-resumed", "999"],
+  ["operator-resume", 999.5],
+] as const) {
+  test(`an invalid ${reason} revision ${JSON.stringify(revision)} leaves later integer interruptions countable`, async () => {
     using f = fixture();
     const conductor = f.conductor();
     await conductor.tick();
-    recordImplementationEvent(f, reason, "999");
+    recordSameStageEvent(f, reason, revision);
     const interruption = {
       kind: "requested",
       base,
