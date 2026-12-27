@@ -1711,16 +1711,18 @@ export function v2InterruptionLimitReached(
 export function v2ImplementationRoundStart(
   db: Connection,
   state: Pick<V2Task, "taskId">,
+  // 中断上限は壊れた起点を 0 とし、チェックポイントとフィードバックは保存された起点を使う。
   options?: { integerRevisionOnly: true },
 ) {
   return (
     db
       .query<{ revision: number }>(
         `
-    SELECT json_extract(data, '$.revision') AS revision FROM events
+    SELECT CASE WHEN ?2 = 0 OR (json_type(data, '$.revision') = 'integer'
+      AND typeof(json_extract(data, '$.revision')) = 'integer')
+      THEN json_extract(data, '$.revision') ELSE 0 END AS revision FROM events
     WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?1
       AND json_extract(data, '$.to') = 'implement'
-      AND (?2 = 0 OR typeof(json_extract(data, '$.revision')) = 'integer')
       AND (json_extract(data, '$.from') IS NOT 'implement'
         OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild', 'scope-requested'))
     ORDER BY rowid DESC LIMIT 1

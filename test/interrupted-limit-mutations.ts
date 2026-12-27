@@ -196,6 +196,14 @@ const wiring: Mutation[] = [
     testPattern: "an interruption before the implementation round start",
   },
   {
+    label: "中断上限で整数でないラウンドの起点をそのまま使う",
+    path: store,
+    before:
+      "v2ImplementationRoundStart(db, state, { integerRevisionOnly: true })",
+    after: "v2ImplementationRoundStart(db, state)",
+    testPattern: "最新の実装ラウンドの revision が 2\\.5",
+  },
+  {
     label: "実装ラウンドの起点と同じ revision の中断を数える",
     path: store,
     before: "OR json_extract(data, '$.revision') > COALESCE(",

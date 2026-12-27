@@ -71,6 +71,8 @@ function records(stage: Stage): RecordData[] {
       ? ([
           { from: otherStage, to: stage, revision: "not-an-integer" },
           { from: otherStage, to: stage, revision: null },
+          { from: otherStage, to: stage, revision: undefined },
+          { from: otherStage, to: stage, revision: 0.5 },
         ] as const)
       : []),
   ];
@@ -140,8 +142,7 @@ test("回復の理由は fdac4f78 と一致し、中断上限は意図した並�
   try {
     const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
     const previous = new PreviousInterruptionRules(db);
-    let compared = 0;
-    let changed = 0;
+    const outcomes = { total: 0, same: 0, nowStops: 0, nowContinues: 0 };
 
     db.transaction(() => {
       for (const stage of stages) {
@@ -166,7 +167,9 @@ test("回復の理由は fdac4f78 と一致し、中断上限は意図した並�
           insert.run("task", "another-task", "task.stage-changed", unrelated);
           insert.run("task", task.id, "task.other", unrelated);
 
-          const context = JSON.stringify({ stage, history });
+          const context = JSON.stringify({ stage, history }, (_, value) =>
+            value === undefined ? "<missing>" : value,
+          );
           assert.deepEqual(
             v2StageRecoveryReasons(db, task.id),
             previous.recoveryReasons(task),
@@ -177,39 +180,41 @@ test("回復の理由は fdac4f78 と一致し、中断上限は意図した並�
             previous.lastStageReason(task.id, { skipStageRetry: true }),
             context,
           );
-          // 壊れた revision の数え方が変わる implement は個別テストで確かめる。
-          if (
-            stage === "implement" &&
-            history.some((record) => Object.hasOwn(record, "revision"))
-          )
-            continue;
-          const lastRelevant = history.findLastIndex(
-            ({ from, to, reason, hold }) =>
-              from !== to ||
-              hold != null ||
-              (reason !== undefined &&
-                reason !== "executor-vm-not-started" &&
-                reason !== "executor-prompt-changed"),
-          );
-          const expectedChange =
-            stage !== "implement" &&
-            history[lastRelevant]?.reason === "interrupted" &&
-            lastRelevant < history.length - 1;
           const before = previous.interruptionLimitReached(task, state);
           const after = v2InterruptionLimitReached(db, state);
-          if (expectedChange) {
-            assert.equal(before, false, context);
-            assert.equal(after, true, context);
-            changed++;
-          } else {
+          outcomes.total++;
+          if (before === after) outcomes.same++;
+          else if (after) outcomes.nowStops++;
+          else outcomes.nowContinues++;
+          assert.ok(!before || after, context);
+
+          if (stage !== "implement") {
+            const lastRelevant = history.findLastIndex(
+              ({ from, to, reason, hold }) =>
+                from !== to ||
+                hold != null ||
+                (reason !== undefined &&
+                  reason !== "executor-vm-not-started" &&
+                  reason !== "executor-prompt-changed"),
+            );
+            const expectedChange =
+              history[lastRelevant]?.reason === "interrupted" &&
+              lastRelevant < history.length - 1;
+            assert.equal(after && !before, expectedChange, context);
+          } else if (
+            history.every((record) => !Object.hasOwn(record, "revision"))
+          ) {
             assert.equal(after, before, context);
-            compared++;
           }
         }
       }
     }).immediate();
-    assert.equal(compared, 30_368);
-    assert.equal(changed, 2_100);
+    assert.deepEqual(outcomes, {
+      total: 39_004,
+      same: 35_540,
+      nowStops: 3_464,
+      nowContinues: 0,
+    });
   } finally {
     db.close();
   }
@@ -262,6 +267,48 @@ test("保留・段階の変更は中断上限の検索を止める", () => {
     db.close();
   }
 });
+
+for (const [label, revision] of [
+  ["null", null],
+  ["欠落", undefined],
+  ["0.5", 0.5],
+  ["2.5", 2.5],
+  ["true", true],
+] as const) {
+  test(`最新の実装ラウンドの revision が ${label} ならその Task の以前の中断を数える`, () => {
+    const db = stageEventDatabase();
+    try {
+      const insert = db.query(
+        "INSERT INTO events VALUES ('task', ?, 'task.stage-changed', ?)",
+      );
+      const reached = (taskId: string) =>
+        v2InterruptionLimitReached(db, { taskId, stage: "implement" });
+      const interrupted = {
+        from: "implement",
+        to: "implement",
+        reason: "interrupted",
+        revision: 1,
+      };
+      const roundStart = { from: "check", to: "implement", revision: 2 };
+      insert.run("broken", JSON.stringify(interrupted));
+      insert.run("broken", JSON.stringify(roundStart));
+      insert.run("another-task", JSON.stringify(interrupted));
+      insert.run("another-task", JSON.stringify(roundStart));
+      assert.deepEqual(
+        [reached("broken"), reached("another-task")],
+        [false, false],
+      );
+
+      insert.run("broken", JSON.stringify({ ...roundStart, revision }));
+      assert.deepEqual(
+        [reached("broken"), reached("another-task")],
+        [true, false],
+      );
+    } finally {
+      db.close();
+    }
+  });
+}
 
 test("壊れた中断と再開の記録はその Task の中断上限だけに影響する", () => {
   const db = stageEventDatabase();
