@@ -409,18 +409,12 @@ function run(index?: number) {
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    execution,
+  const label =
     index === undefined
       ? "task-stage-record baseline"
-      : `task-stage-record mutation ${mutations[index]!.label}`,
-  );
-  throwIfMutationTestTimedOut(
-    execution,
-    index === undefined
-      ? "task-stage-record baseline"
-      : `task-stage-record mutation ${mutations[index]!.label}`,
-  );
+      : `task-stage-record mutation ${mutations[index]!.label}`;
+  throwIfMutationHarnessTimedOut(execution, label);
+  throwIfMutationTestTimedOut(execution, label);
   assert.ifError(execution.error);
   return execution;
 }

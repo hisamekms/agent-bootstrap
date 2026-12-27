@@ -242,14 +242,9 @@ function run(index?: number, target?: TestTarget) {
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    result,
-    `${index === undefined ? "goal-status baseline" : `goal-status mutation ${mutations[index]!.label}`}${target ? ` (${target.name})` : ""}`,
-  );
-  throwIfMutationTestTimedOut(
-    result,
-    `${index === undefined ? "goal-status baseline" : `goal-status mutation ${mutations[index]!.label}`}${target ? ` (${target.name})` : ""}`,
-  );
+  const label = `${index === undefined ? "goal-status baseline" : `goal-status mutation ${mutations[index]!.label}`}${target ? ` (${target.name})` : ""}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }

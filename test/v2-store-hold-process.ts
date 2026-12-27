@@ -4,6 +4,8 @@ import {
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
+const v2StoreHoldTimeoutMs = 30_000;
+
 declare const Bun: {
   plugin(options: {
     name: string;
@@ -63,11 +65,11 @@ export function runStoreHoldTests(
         AB_STORE_HOLDS_COMPARE: compare ? "1" : undefined,
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: v2StoreHoldTimeoutMs,
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(result, label, 30_000);
+  throwIfMutationHarnessTimedOut(result, label, v2StoreHoldTimeoutMs);
   throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return {

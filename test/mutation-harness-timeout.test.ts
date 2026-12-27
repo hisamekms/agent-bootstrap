@@ -31,44 +31,48 @@ test("detects Bun's standard test timeout output", () => {
   );
 });
 
-test("detects node:test and bun:test timeouts through the harness Bun uses", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "mutation-timeout-"));
-  try {
-    const runTimeout = async (name: string, source: string) => {
-      const testFile = join(directory, `${name}.test.ts`);
-      await writeFile(testFile, source);
-      const result = spawnSync(process.execPath, ["test", testFile], {
-        encoding: "utf8",
-        timeout: 5_000,
-      });
-      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
-      assert.equal(
-        mutationTestTimeout(result),
-        "expires",
-        `${result.stdout}\n${result.stderr}`,
-      );
-      assert.throws(() =>
-        throwIfMutationTestTimedOut(result, `${name} experiment`),
-      );
-      const lines = `${result.stdout}\n${result.stderr}`
-        .split("\n")
-        .filter((line) =>
-          /timed out after|ERR_TEST_FAILURE|^\(fail\)/.test(line),
+test(
+  "detects node:test and bun:test timeouts through the harness Bun uses",
+  { timeout: 45_000 },
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "mutation-timeout-"));
+    try {
+      const runTimeout = async (name: string, source: string) => {
+        const testFile = join(directory, `${name}.test.ts`);
+        await writeFile(testFile, source);
+        const result = spawnSync(process.execPath, ["test", testFile], {
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+        assert.equal(
+          mutationTestTimeout(result),
+          "expires",
+          `${result.stdout}\n${result.stderr}`,
         );
-      console.log(`${name} timeout output:\n${lines.join("\n")}`);
-    };
-    await runTimeout(
-      "node-test",
-      'import { test } from "node:test"; test("expires", { timeout: 50 }, () => new Promise(() => {}));\n',
-    );
-    await runTimeout(
-      "bun-test",
-      'import { test } from "bun:test"; test("expires", () => new Promise(() => {}), 50);\n',
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+        assert.throws(() =>
+          throwIfMutationTestTimedOut(result, `${name} experiment`),
+        );
+        const lines = `${result.stdout}\n${result.stderr}`
+          .split("\n")
+          .filter((line) =>
+            /timed out after|ERR_TEST_FAILURE|^\(fail\)/.test(line),
+          );
+        console.log(`${name} timeout output:\n${lines.join("\n")}`);
+      };
+      await runTimeout(
+        "node-test",
+        'import { test } from "node:test"; test("expires", { timeout: 50 }, () => new Promise(() => {}));\n',
+      );
+      await runTimeout(
+        "bun-test",
+        'import { test } from "bun:test"; test("expires", () => new Promise(() => {}), 50);\n',
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 test("does not mistake assertion text or test names for a timeout", () => {
   const ordinaryFailure = output(

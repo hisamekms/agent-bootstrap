@@ -4,6 +4,8 @@ import {
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
+const taskResumeTimeoutMs = 60_000;
+
 export const resumeSnapshotPrefix = "TASK_RESUME_SNAPSHOT ";
 
 export function runTaskResumeTests(
@@ -35,12 +37,12 @@ export function runTaskResumeTests(
             : undefined,
       },
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: taskResumeTimeoutMs,
       killSignal: "SIGKILL",
       maxBuffer: 8 * 1024 * 1024,
     },
   );
-  throwIfMutationHarnessTimedOut(result, label, 60_000);
+  throwIfMutationHarnessTimedOut(result, label, taskResumeTimeoutMs);
   throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   const lines = result.stdout.split("\n");

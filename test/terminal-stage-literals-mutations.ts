@@ -3,7 +3,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
+
+const terminalStageLiteralsTimeoutMs = 60_000;
 
 type Mutation = {
   label: string;
@@ -127,7 +133,8 @@ const mutations: Mutation[] = [
 ];
 
 function run(mutation: Mutation, index?: number) {
-  return spawnSync(
+  const label = `terminal-stage-literals ${index === undefined ? "baseline" : "mutation"} ${mutation.label}`;
+  const result = spawnSync(
     process.execPath,
     [
       "test",
@@ -141,9 +148,14 @@ function run(mutation: Mutation, index?: number) {
     {
       env: { ...process.env, AB_TERMINAL_STAGE_MUTATION: index?.toString() },
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: terminalStageLiteralsTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
+  throwIfMutationHarnessTimedOut(result, label, terminalStageLiteralsTimeoutMs);
+  throwIfMutationTestTimedOut(result, label);
+  if (result.error) throw result.error;
+  return result;
 }
 
 function inject(path: string, mutation: Mutation) {

@@ -348,18 +348,11 @@ function run(mutation?: Mutation, selection?: Mutation["test"]) {
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    result,
-    mutation
-      ? `investigator-hold mutation ${mutation.label}`
-      : `investigator-hold baseline ${selection ?? "default"}`,
-  );
-  throwIfMutationTestTimedOut(
-    result,
-    mutation
-      ? `investigator-hold mutation ${mutation.label}`
-      : `investigator-hold baseline ${selection ?? "default"}`,
-  );
+  const label = mutation
+    ? `investigator-hold mutation ${mutation.label}`
+    : `investigator-hold baseline ${selection ?? "default"}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return { status: result.status, output: result.stdout + result.stderr };
 }

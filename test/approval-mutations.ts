@@ -282,18 +282,12 @@ function run(index?: number) {
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    result,
+  const label =
     index === undefined
       ? "approval baseline"
-      : `approval mutation ${mutations[index]!.label}`,
-  );
-  throwIfMutationTestTimedOut(
-    result,
-    index === undefined
-      ? "approval baseline"
-      : `approval mutation ${mutations[index]!.label}`,
-  );
+      : `approval mutation ${mutations[index]!.label}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }

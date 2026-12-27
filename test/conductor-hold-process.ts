@@ -5,6 +5,8 @@ import {
   throwIfMutationTestTimedOut,
 } from "./mutation-harness-timeout.ts";
 
+const conductorHoldTimeoutMs = 30_000;
+
 export const snapshotPrefix = "CONDUCTOR_HOLD ";
 export const recoveryHoldCases = "./test/conductor-hold-rejection-cases.ts";
 
@@ -61,11 +63,11 @@ export function runConductorHoldTests({
         AB_CONDUCTOR_HOLD_MUTATION: mutation?.toString(),
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: conductorHoldTimeoutMs,
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(result, label, 30_000);
+  throwIfMutationHarnessTimedOut(result, label, conductorHoldTimeoutMs);
   throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   const lines = result.stdout.split("\n");

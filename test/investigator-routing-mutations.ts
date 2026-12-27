@@ -380,18 +380,12 @@ function run(index?: number) {
       killSignal: "SIGKILL",
     },
   );
-  throwIfMutationHarnessTimedOut(
-    result,
+  const label =
     index === undefined
       ? "investigator-routing baseline"
-      : `investigator-routing mutation ${mutations[index]!.label}`,
-  );
-  throwIfMutationTestTimedOut(
-    result,
-    index === undefined
-      ? "investigator-routing baseline"
-      : `investigator-routing mutation ${mutations[index]!.label}`,
-  );
+      : `investigator-routing mutation ${mutations[index]!.label}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }
