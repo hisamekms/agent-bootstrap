@@ -2124,6 +2124,168 @@ test("two consecutive Check interruptions reach the interruption limit on the pi
   assert.ok(!f.calls.includes("verify"));
 });
 
+async function interruptPinnedStage(
+  f: ReturnType<typeof fixture>,
+  conductor: ReturnType<ReturnType<typeof fixture>["conductor"]>,
+  mode: "verification" | "review",
+) {
+  const run = interruptedActor(f, mode);
+  f.store.finishExecution(run, "failed", {
+    code: "interrupted",
+    stoppedByConductor: true,
+  });
+  await conductor.tick();
+}
+
+for (const [stage, mode, ticks] of [
+  ["check", "verification", 2],
+  ["ai-review", "review", 3],
+] as const) {
+  for (const reason of [
+    "executor-vm-not-started",
+    "executor-prompt-changed",
+  ] as const) {
+    test(`${stage} reaches the interruption limit across ${reason}`, async () => {
+      using f = fixture();
+      const conductor = f.conductor();
+      for (let i = 0; i < ticks; i++) await conductor.tick();
+      await interruptPinnedStage(f, conductor, mode);
+      const first = f.stage();
+      assert.partialDeepStrictEqual(first, {
+        stage,
+        candidateCommit: candidate,
+        holdReason: null,
+        journalAttempt: 1,
+      });
+      assert.equal(f.stageEvents().at(-1)?.reason, "interrupted");
+      assert.ok(
+        f.store.transitionV2Task(f.taskId, first.revision, { stage, reason }),
+      );
+      await interruptPinnedStage(f, conductor, mode);
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage,
+        candidateCommit: candidate,
+        holdReason: "interrupted-limit",
+        journalAttempt: 1,
+        roundTrips: first.roundTrips,
+      });
+    });
+  }
+}
+
+test("a Check interruption leaves a retry for the next candidate", async () => {
+  const next = { ...pin, candidate: "e".repeat(40) };
+  using f = fixture({ check: "revise", revisionPin: () => next });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  await interruptPinnedStage(f, conductor, "verification");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: candidate,
+    holdReason: null,
+  });
+
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: null,
+    roundTrips: 1,
+  });
+  assert.partialDeepStrictEqual(f.stageEvents().at(-1), {
+    from: "check",
+    to: "implement",
+  });
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: next.candidate,
+    holdReason: null,
+  });
+  assert.partialDeepStrictEqual(f.stageEvents().at(-1), {
+    from: "implement",
+    to: "check",
+  });
+  const before = f.stage();
+  await interruptPinnedStage(f, conductor, "verification");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: next.candidate,
+    holdReason: null,
+    journalAttempt: before.journalAttempt + 1,
+    roundTrips: before.roundTrips,
+  });
+});
+
+function recordImplementationEvent(
+  f: ReturnType<typeof fixture>,
+  reason: string,
+  revision: unknown,
+) {
+  f.store.workflowRead((db) =>
+    db
+      .query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+         VALUES (?, ?, 'task.stage-changed', 'task', ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        at,
+        f.taskId,
+        JSON.stringify({
+          from: "implement",
+          to: "implement",
+          reason,
+          revision,
+        }),
+      ),
+  );
+}
+
+for (const revision of [null, "invalid", 0.5]) {
+  test(`an interrupted record with revision ${JSON.stringify(revision)} uses the implementation allowance`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    await conductor.tick();
+    recordImplementationEvent(f, "interrupted", revision);
+    f.journal().push({ kind: "requested", base, target: digest, at });
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      holdReason: "interrupted-limit",
+      journalAttempt: 0,
+      roundTrips: 0,
+    });
+  });
+}
+
+for (const reason of ["operator-resume", "environment-resolution-resumed"]) {
+  test(`an invalid ${reason} revision leaves later integer interruptions countable`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    await conductor.tick();
+    recordImplementationEvent(f, reason, "999");
+    const interruption = {
+      kind: "requested",
+      base,
+      target: digest,
+      at,
+    } as const;
+    f.journal().push(interruption);
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      holdReason: null,
+      journalAttempt: 1,
+    });
+    f.journal(1).push(interruption);
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      holdReason: "interrupted-limit",
+      journalAttempt: 1,
+    });
+  });
+}
+
 for (const latest of [
   "interrupted",
   "executor-prompt-changed",

@@ -50,6 +50,7 @@ import {
   humanApprovalRecorded,
   humanReviewApprovalRecorded,
   interruptionLimitReached,
+  interruptionRetryReason,
   journalAttemptLimitExceeded,
   journalAttemptLimitHold,
   makeMergeApprovalId,
@@ -130,13 +131,17 @@ const interruptionResetReasons = [
   "operator-resume",
   "environment-resolution-resumed",
 ] as const;
+const possibleStageRetryReasons = [
+  interruptedStageReason,
+  executorPromptChanged,
+  executorVmNotStarted,
+  ...interruptionResetReasons,
+];
 const stageRetryReasonList = sqlList(
-  [
-    interruptedStageReason,
-    executorPromptChanged,
-    executorVmNotStarted,
-    ...interruptionResetReasons,
-  ].filter(stageRetryReason),
+  possibleStageRetryReasons.filter(stageRetryReason),
+);
+const interruptionRetryReasonList = sqlList(
+  possibleStageRetryReasons.filter(interruptionRetryReason),
 );
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
@@ -1638,13 +1643,19 @@ export const MAX_V2_JOURNAL_ATTEMPT = maxJournalAttempt();
 export function lastV2StageReason(
   db: Connection,
   taskId: string,
-  options?: { skipStageRetry: true },
+  options?: { skipStageRetry: true | "except-interrupted" },
 ) {
+  const keepInterrupted = options?.skipStageRetry === "except-interrupted";
+  const skippedReasons = keepInterrupted
+    ? interruptionRetryReasonList
+    : stageRetryReasonList;
   return db
     .query<{ reason: string | null }>(
       `SELECT json_extract(data, '$.reason') AS reason FROM events
          WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN (${stageRetryReasonList})
+           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN (${skippedReasons})${
+             keepInterrupted ? " OR json_extract(data, '$.reason') IS NULL" : ""
+           }
              OR json_extract(data, '$.hold') IS NOT NULL
              OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
          ORDER BY rowid DESC LIMIT 1`,
@@ -1672,18 +1683,22 @@ export function v2InterruptionLimitReached(
           `
             SELECT count(*) AS count FROM events WHERE subject_kind = 'task' AND subject_id = ?1
               AND kind = 'task.stage-changed' AND json_extract(data, '$.reason') = '${interruptedStageReason}'
-              AND json_extract(data, '$.revision') > COALESCE((
-                SELECT max(json_extract(data, '$.revision')) FROM events
-                WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-                  AND json_extract(data, '$.reason') IN (${sqlList(interruptionResetReasons)})
-                  AND json_extract(data, '$.revision') >= ?2
-              ), ?2)
+              AND (typeof(json_extract(data, '$.revision')) <> 'integer'
+                OR json_extract(data, '$.revision') > COALESCE((
+                  SELECT max(json_extract(data, '$.revision')) FROM events
+                  WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
+                    AND json_extract(data, '$.reason') IN (${sqlList(interruptionResetReasons)})
+                    AND typeof(json_extract(data, '$.revision')) = 'integer'
+                    AND json_extract(data, '$.revision') >= ?2
+                ), ?2))
           `,
         )
         .get(taskId, v2ImplementationRoundStart(db, state))!.count
     : 0;
   const lastReasonInterrupted =
-    !implementing && lastV2StageReason(db, taskId) === interruptedStageReason;
+    !implementing &&
+    lastV2StageReason(db, taskId, { skipStageRetry: "except-interrupted" }) ===
+      interruptedStageReason;
   return interruptionLimitReached(
     interruptedInRound,
     lastReasonInterrupted,

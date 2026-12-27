@@ -76,17 +76,24 @@ function* histories(
     yield* histories(variants, remaining - 1, [...history, record]);
 }
 
-test("全段階で回復の理由と中断上限が fdac4f78 と一致する", () => {
+function stageEventDatabase() {
   const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     Database: new (path: string) => Connection;
   };
   const db = new Database(":memory:");
-  try {
-    db.exec(`CREATE TABLE events (
+  db.exec(`CREATE TABLE events (
       subject_kind TEXT, subject_id TEXT, kind TEXT, data TEXT
     ) STRICT`);
+  return db;
+}
+
+test("回復の理由は fdac4f78 と一致し、正常な履歴の中断上限は意図した並びだけが変わる", () => {
+  const db = stageEventDatabase();
+  try {
     const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
     const previous = new PreviousInterruptionRules(db);
+    let compared = 0;
+    let changed = 0;
 
     db.transaction(() => {
       for (const stage of stages) {
@@ -122,14 +129,137 @@ test("全段階で回復の理由と中断上限が fdac4f78 と一致する", (
             previous.lastStageReason(task.id, { skipStageRetry: true }),
             context,
           );
-          assert.equal(
-            v2InterruptionLimitReached(db, task.id, state),
-            previous.interruptionLimitReached(task, state),
-            context,
+          if (history.some((record) => Object.hasOwn(record, "revision")))
+            continue;
+          const lastRelevant = history.findLastIndex(
+            ({ from, to, reason, hold }) =>
+              from !== to ||
+              hold != null ||
+              (reason !== "executor-vm-not-started" &&
+                reason !== "executor-prompt-changed"),
           );
+          const expectedChange =
+            stage !== "implement" &&
+            history[lastRelevant]?.reason === "interrupted" &&
+            lastRelevant < history.length - 1;
+          const before = previous.interruptionLimitReached(task, state);
+          const after = v2InterruptionLimitReached(db, task.id, state);
+          if (expectedChange) {
+            assert.equal(before, false, context);
+            assert.equal(after, true, context);
+            changed++;
+          } else {
+            assert.equal(after, before, context);
+            compared++;
+          }
         }
       }
     }).immediate();
+    assert.equal(compared, 14_450);
+    assert.equal(changed, 630);
+  } finally {
+    db.close();
+  }
+});
+
+test("保留・段階の変更・理由の欠落は中断上限の検索を止める", () => {
+  const db = stageEventDatabase();
+  try {
+    const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
+    for (const record of [
+      {
+        from: "check",
+        to: "check",
+        reason: "executor-vm-not-started",
+        hold: "host-error",
+      },
+      { from: "implement", to: "check", reason: "executor-prompt-changed" },
+      { from: "check", to: "check" },
+    ]) {
+      db.exec("DELETE FROM events");
+      insert.run(
+        "task",
+        task.id,
+        "task.stage-changed",
+        JSON.stringify({
+          from: "check",
+          to: "check",
+          reason: "interrupted",
+          revision: 1,
+        }),
+      );
+      insert.run(
+        "task",
+        task.id,
+        "task.stage-changed",
+        JSON.stringify({
+          ...record,
+          revision: 2,
+        }),
+      );
+      assert.equal(
+        v2InterruptionLimitReached(db, task.id, {
+          taskId: task.id,
+          stage: "check",
+        }),
+        false,
+        JSON.stringify(record),
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("壊れた中断と再開の記録はその Task の中断上限だけに影響する", () => {
+  const db = stageEventDatabase();
+  try {
+    const record = db.query(
+      "INSERT INTO events VALUES ('task', ?, 'task.stage-changed', ?)",
+    );
+    const reached = (taskId: string) =>
+      v2InterruptionLimitReached(db, taskId, { taskId, stage: "implement" });
+    for (const taskId of ["broken", "fresh", "interrupted"]) {
+      record.run(
+        taskId,
+        JSON.stringify({
+          from: "plan",
+          to: "implement",
+          reason: "planned",
+          revision: 1,
+        }),
+      );
+    }
+    record.run(
+      "interrupted",
+      JSON.stringify({
+        from: "implement",
+        to: "implement",
+        reason: "interrupted",
+        revision: 2,
+      }),
+    );
+    assert.deepEqual([reached("fresh"), reached("interrupted")], [false, true]);
+    record.run(
+      "broken",
+      JSON.stringify({
+        from: "implement",
+        to: "implement",
+        reason: "operator-resume",
+        revision: "999",
+      }),
+    );
+    record.run(
+      "broken",
+      JSON.stringify({
+        from: "implement",
+        to: "implement",
+        reason: "interrupted",
+        revision: null,
+      }),
+    );
+    assert.deepEqual([reached("fresh"), reached("interrupted")], [false, true]);
+    assert.equal(reached("broken"), true);
   } finally {
     db.close();
   }

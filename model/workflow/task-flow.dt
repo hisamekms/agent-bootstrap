@@ -755,6 +755,10 @@ context Workflow {
     reason == "interrupted" || reason == "executor-prompt-changed" || reason == "executor-vm-not-started"
   }
 
+  function interruptionRetryReason(reason: String): Bool {
+    stageRetryReason(reason) && reason != "interrupted"
+  }
+
   function interruptionLimitReached(interruptedInRound: Int, lastReasonInterrupted: Bool, implementing: Bool): Bool {
     (implementing ? interruptedInRound : lastReasonInterrupted ? 1 : 0) >= 1
   }

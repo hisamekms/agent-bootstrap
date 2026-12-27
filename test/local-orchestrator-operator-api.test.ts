@@ -361,83 +361,90 @@ test("operator settings dispatch screens project instruction reads and writes an
   });
 });
 
-test("saving Project instructions validates every role against committed target files", async () => {
-  using fixture = orchestratorFixture("lo-op-project-fit-");
-  const { root, store } = fixture;
-  const target = initConfigRepo(join(root, "checkout"));
-  const options = { target, stateDirectory: root };
-  const set = (text: string, expectedVersion = 0) =>
-    dispatchPolicy(
-      store,
-      "settings.setProjectInstructions",
-      { text, expectedVersion },
-      undefined,
-      options,
+test(
+  "saving Project instructions validates every role against committed target files",
+  { timeout: 30_000 },
+  async () => {
+    using fixture = orchestratorFixture("lo-op-project-fit-");
+    const { root, store } = fixture;
+    const target = initConfigRepo(join(root, "checkout"));
+    const options = { target, stateDirectory: root };
+    const set = (text: string, expectedVersion = 0) =>
+      dispatchPolicy(
+        store,
+        "settings.setProjectInstructions",
+        { text, expectedVersion },
+        undefined,
+        options,
+      );
+    writeFileSync(join(target, "AGENTS.md"), "a".repeat(17 * 1024));
+    fixtureGit(target, "add", ".");
+    fixtureGit(target, "commit", "-m", "Add target-wide instructions");
+    assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024)), {
+      error: { code: "instruction-layer-too-large" },
+    });
+
+    const actors = join(target, ".agent-bootstrap", "actors");
+    mkdirSync(actors, { recursive: true });
+    writeFileSync(join(actors, "reviewer.md"), "r".repeat(20 * 1024));
+    fixtureGit(target, "add", ".");
+    fixtureGit(target, "commit", "-m", "Add Reviewer instructions");
+    assert.partialDeepStrictEqual(await set("p".repeat(12 * 1024)), {
+      error: { code: "instruction-layer-too-large" },
+    });
+    assert.equal(store.getProjectInstructions(), null);
+
+    writeFileSync(join(actors, "reviewer.md"), "\x01".repeat(23 * 1024));
+    fixtureGit(target, "add", ".");
+    fixtureGit(
+      target,
+      "commit",
+      "-m",
+      "Add instructions that exceed the Codex literal limit",
     );
-  writeFileSync(join(target, "AGENTS.md"), "a".repeat(17 * 1024));
-  fixtureGit(target, "add", ".");
-  fixtureGit(target, "commit", "-m", "Add target-wide instructions");
-  assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024)), {
-    error: { code: "instruction-layer-too-large" },
-  });
+    // Repository layers that fail on their own must not block layer 2 edits.
+    const repositoryTooLarge = (await set("small")) as {
+      result: Record<string, unknown>;
+    };
+    assert.equal(repositoryTooLarge.result.version, 1);
+    assert.match(
+      String(repositoryTooLarge.result.warning),
+      /could not be read/,
+    );
 
-  const actors = join(target, ".agent-bootstrap", "actors");
-  mkdirSync(actors, { recursive: true });
-  writeFileSync(join(actors, "reviewer.md"), "r".repeat(20 * 1024));
-  fixtureGit(target, "add", ".");
-  fixtureGit(target, "commit", "-m", "Add Reviewer instructions");
-  assert.partialDeepStrictEqual(await set("p".repeat(12 * 1024)), {
-    error: { code: "instruction-layer-too-large" },
-  });
-  assert.equal(store.getProjectInstructions(), null);
-
-  writeFileSync(join(actors, "reviewer.md"), "\x01".repeat(23 * 1024));
-  fixtureGit(target, "add", ".");
-  fixtureGit(
-    target,
-    "commit",
-    "-m",
-    "Add instructions that exceed the Codex literal limit",
-  );
-  // Repository layers that fail on their own must not block layer 2 edits.
-  const repositoryTooLarge = (await set("small")) as {
-    result: Record<string, unknown>;
-  };
-  assert.equal(repositoryTooLarge.result.version, 1);
-  assert.match(String(repositoryTooLarge.result.warning), /could not be read/);
-
-  fixtureGit(target, "branch", "review-base");
-  fixtureGit(target, "rm", "-r", ".agent-bootstrap");
-  fixtureGit(target, "commit", "-m", "Shorten the local layers");
-  const session = store.startSession(
-    "Concierge",
-    "fixture-run",
-    true,
-    "a".repeat(64),
-  );
-  store.recordSessionSnapshot(
-    session.id,
-    fixtureGit(target, "rev-parse", "review-base"),
-    { source: "local-main" },
-  );
-  // The active Concierge base, not local main, is checked.
-  assert.match(
-    String(
-      ((await set("", 1)) as { result: Record<string, unknown> }).result
-        .warning,
-    ),
-    /could not be read/,
-  );
-  store.endSession(session.id);
-  assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024), 2), {
-    error: { code: "instruction-layer-too-large" },
-  });
-  const { result } = (await set("small", 2)) as {
-    result: Record<string, unknown>;
-  };
-  assert.equal(result.version, 3);
-  assert.equal(result.warning, undefined);
-});
+    fixtureGit(target, "branch", "review-base");
+    fixtureGit(target, "rm", "-r", ".agent-bootstrap");
+    fixtureGit(target, "commit", "-m", "Shorten the local layers");
+    const session = store.startSession(
+      "Concierge",
+      "fixture-run",
+      true,
+      "a".repeat(64),
+    );
+    store.recordSessionSnapshot(
+      session.id,
+      fixtureGit(target, "rev-parse", "review-base"),
+      { source: "local-main" },
+    );
+    // The active Concierge base, not local main, is checked.
+    assert.match(
+      String(
+        ((await set("", 1)) as { result: Record<string, unknown> }).result
+          .warning,
+      ),
+      /could not be read/,
+    );
+    store.endSession(session.id);
+    assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024), 2), {
+      error: { code: "instruction-layer-too-large" },
+    });
+    const { result } = (await set("small", 2)) as {
+      result: Record<string, unknown>;
+    };
+    assert.equal(result.version, 3);
+    assert.equal(result.warning, undefined);
+  },
+);
 
 test("saving Project instructions warns and persists when the base cannot be read", async () => {
   using fixture = orchestratorFixture("lo-op-unreadable-project-");

@@ -8,10 +8,16 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 const model = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/workflow-store.ts";
 const runtime = "src/local-orchestrator/conductor-runtime.ts";
-const testFile = "test/conductor-runtime.test.ts";
+const runtimeTests = "test/conductor-runtime.test.ts";
+const storeTests = "test/interrupted-limit-equivalence.test.ts";
 const reasonTests = "resolution recovery uses the pinned candidate";
 const limitTests =
-  "consecutive interrupted attempts|consecutive Check interruptions|intervening retry record";
+  "consecutive interrupted attempts|consecutive Check interruptions|intervening retry record|reaches the interruption limit across";
+const malformedInterruptionTests = "an interrupted record with revision";
+const malformedResumeTests =
+  "revision leaves later integer interruptions countable";
+const boundaryTests = "保留・段階の変更・理由の欠落";
+const isolationTests = "壊れた中断と再開の記録";
 
 type Mutation = {
   label: string;
@@ -41,6 +47,14 @@ const rules: Mutation[] = [
     after:
       "((reason === 'executor-vm-not-started') || (reason === 'environment-resolution-resumed'))",
     testPattern: reasonTests,
+  },
+  {
+    label: "中断そのものを中断上限の検索で飛ばす",
+    path: model,
+    functionName: "interruptionRetryReason",
+    before: "stageRetryReason(reason) && !(reason === 'interrupted')",
+    after: "stageRetryReason(reason)",
+    testPattern: limitTests,
   },
   {
     label: "上限を 1 から 2 にする",
@@ -76,6 +90,50 @@ const wiring: Mutation[] = [
     testPattern: reasonTests,
   },
   {
+    label: "implement 以外で最後の理由をそのまま使う",
+    path: store,
+    before:
+      'lastV2StageReason(db, taskId, { skipStageRetry: "except-interrupted" })',
+    after: "lastV2StageReason(db, taskId)",
+    testPattern: "reaches the interruption limit across",
+  },
+  ...[
+    ["保留の記録", "OR json_extract(data, '$.hold') IS NOT NULL"],
+    [
+      "段階が変わった記録",
+      "OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to')",
+    ],
+    ["理由のない記録", " OR json_extract(data, '$.reason') IS NULL"],
+  ].map(([label, before]) => ({
+    label: `${label}を中断上限の検索で飛ばす`,
+    path: store,
+    before: before!,
+    after: "",
+    testPattern: boundaryTests,
+  })),
+  {
+    label: "整数でない中断の revision を従来の比較だけで数える",
+    path: store,
+    before: "typeof(json_extract(data, '$.revision')) <> 'integer'",
+    after: "0",
+    testPattern: malformedInterruptionTests,
+  },
+  {
+    label: "整数でない再開の revision を起点に使う",
+    path: store,
+    before: "AND typeof(json_extract(data, '$.revision')) = 'integer'",
+    after: "",
+    testPattern: malformedResumeTests,
+  },
+  {
+    label: "中断の件数にほかの Task の記録を含める",
+    path: store,
+    before:
+      "SELECT count(*) AS count FROM events WHERE subject_kind = 'task' AND subject_id = ?1",
+    after: "SELECT count(*) AS count FROM events WHERE subject_kind = 'task'",
+    testPattern: isolationTests,
+  },
+  {
     label: "implement の中断件数をモデルへ渡さない",
     path: store,
     before: "interruptionLimitReached(\n    interruptedInRound,",
@@ -102,7 +160,8 @@ function run(testPattern: string, index?: number) {
         : ["--preload", "./test/interrupted-limit-mutations.ts"]),
       "--test-name-pattern",
       testPattern,
-      testFile,
+      runtimeTests,
+      storeTests,
     ],
     {
       env: {
@@ -125,7 +184,9 @@ function replaceOnce(source: string, { before, after, label }: Mutation) {
 }
 
 if (import.meta.main) {
-  const baseline = run(`${reasonTests}|${limitTests}`);
+  const baseline = run(
+    mutations.map(({ testPattern }) => testPattern).join("|"),
+  );
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
   for (const [index, mutation] of mutations.entries()) {
