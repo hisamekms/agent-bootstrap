@@ -750,4 +750,12 @@ context Workflow {
   function validStageChangeReason(utf16Length: Int, hasNul: Bool): Bool {
     utf16Length in 1..256 && !hasNul
   }
+
+  function stageRetryReason(reason: String): Bool {
+    reason == "interrupted" || reason == "executor-prompt-changed" || reason == "executor-vm-not-started"
+  }
+
+  function interruptionLimitReached(interruptedInRound: Int, lastReasonInterrupted: Bool, implementing: Bool): Bool {
+    (implementing ? interruptedInRound : lastReasonInterrupted ? 1 : 0) >= 1
+  }
 }

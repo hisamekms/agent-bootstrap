@@ -2086,6 +2086,82 @@ test("two consecutive interrupted attempts hold the Task without consuming round
   assert.ok(!f.calls.includes("worker"));
 });
 
+test("an intervening retry record keeps the implementation interruption limit", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const interruption = { kind: "requested", base, target: digest, at } as const;
+  f.journal().push(interruption);
+  await f.conductor().tick();
+  const state = f.stage();
+  assert.equal(state.journalAttempt, 1);
+  assert.ok(
+    f.store.transitionV2Task(f.taskId, state.revision, {
+      stage: state.stage,
+      reason: "executor-vm-not-started",
+    }),
+  );
+  f.journal(1).push(interruption);
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "interrupted-limit");
+  assert.equal(f.stage().journalAttempt, 1);
+});
+
+test("two consecutive Check interruptions reach the interruption limit on the pinned candidate", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  for (const holdReason of [null, "interrupted-limit"]) {
+    interruptedActor(f, "verification");
+    assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    await f.conductor().tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      candidateCommit: candidate,
+      holdReason,
+    });
+  }
+  assert.ok(!f.calls.includes("verify"));
+});
+
+for (const latest of [
+  "interrupted",
+  "executor-prompt-changed",
+  "executor-vm-not-started",
+  "environment-resolution-resumed",
+] as const) {
+  test(`resolution recovery uses the pinned candidate after ${latest}`, async () => {
+    using f = fixture({ resolve: true });
+    await f.conductor().tick();
+    const state = f.stage();
+    assert.ok(
+      f.store.transitionV2Task(f.taskId, state.revision, {
+        stage: "implement",
+        reason: "environment-resolution-resumed",
+        journalAttempt: state.journalAttempt + 1,
+        candidateCommit: candidate,
+        candidateDigest: digest,
+      }),
+    );
+    if (latest !== "environment-resolution-resumed") {
+      assert.ok(
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "implement",
+          reason: latest,
+        }),
+      );
+    }
+    await f.conductor().tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      candidateCommit: candidate,
+      holdReason: null,
+    });
+    assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+    assert.ok(!f.calls.includes("worker"));
+  });
+}
+
 test("recovery pins a completed resolve without running it again", async () => {
   using f = fixture({ resolve: true, stopAfterResolve: true });
   await f.conductor().tick();

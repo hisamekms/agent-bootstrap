@@ -15,6 +15,10 @@ export const stages = [
 
 export type Stage = (typeof stages)[number];
 
+export const interruptedStageReason = "interrupted";
+export const executorPromptChanged = "executor-prompt-changed";
+export const executorVmNotStarted = "executor-vm-not-started";
+
 export function classifyConductorHold(
   hold: string | null,
   stage: Stage,
