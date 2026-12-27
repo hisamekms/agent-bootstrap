@@ -1,3 +1,5 @@
+export const MISSING_GOAL_DEPENDENCY = "依存先が見つかりません";
+
 /** A fresh global pattern per call, so callers never share `lastIndex`. */
 export function terminalControlPattern(): RegExp {
   return /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;

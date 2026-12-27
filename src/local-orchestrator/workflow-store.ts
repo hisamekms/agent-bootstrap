@@ -114,6 +114,7 @@ import {
   type TaskRecoverySnapshot,
 } from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
+import { terminalStageList, terminalStages } from "./terminal-stages.ts";
 
 export const WORKFLOWS = ["v1", "v2"] as const;
 export type Workflow = (typeof WORKFLOWS)[number];
@@ -124,8 +125,6 @@ const candidateStages: readonly Stage[] = [
 ];
 export type { Stage } from "./conductor.ts";
 const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
-const terminalStages = stages.filter(terminalTaskStage);
-const terminalStageList = sqlList(terminalStages);
 const runnableStageList = sqlList(stages.filter(runnableTaskStage));
 const interruptionResetReasons = [
   "operator-resume",
@@ -433,6 +432,7 @@ type WorkflowEvent =
   | "task.stage-started"
   | "task.vm-phase-authorized"
   | "task.candidate-created"
+  | "stall.record-rejected"
   | "task.stall-detected"
   | "task.stall-cleared"
   | "inbox.human-wait-reminded"
@@ -2624,7 +2624,7 @@ export function v2BaseFenced(
        AND ${unresolvedMergeResult}
        AND EXISTS (
          SELECT 1 FROM task_stages s WHERE s.task_id = e.subject_id
-           AND s.stage NOT IN ('done', 'withdrawn')
+           AND s.stage NOT IN (${terminalStageList})
        )
      LIMIT 1`,
     )

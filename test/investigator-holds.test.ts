@@ -496,6 +496,44 @@ function addInvestigatorTask(f: Fixture, name: string) {
   return receipt;
 }
 
+test("Investigator skips withdrawn held Tasks when routing candidates", async () => {
+  using f = fixture(regularOptions);
+  const held = task(f, "implement", "actor-failed");
+  const withdrawn = f.store.transitionV2Task(held.taskId, held.revision, {
+    stage: "withdrawn",
+    reason: "operator-withdraw",
+  })!;
+  const doneTask = addInvestigatorTask(f, "terminal-done");
+  const started = f.store.transitionV2Task(doneTask.taskId, 0, {
+    stage: "implement",
+    reason: "fixture",
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    holdReason: "actor-failed",
+  })!;
+  f.store.transitionV2Task(doneTask.taskId, started.revision, {
+    stage: "done",
+    reason: "pr-merged",
+    holdReason: "actor-failed",
+  });
+  f.store.workflowWrite((db) => {
+    for (const taskId of [held.taskId, doneTask.taskId])
+      db.query("UPDATE tasks SET status = 'registered' WHERE id = ?").run(
+        taskId,
+      );
+  });
+  let calls = 0;
+  const result = await investigatorTick(f, {
+    async investigate() {
+      calls++;
+      return humanDiagnosis;
+    },
+  });
+  assert.equal(result, false);
+  assert.equal(calls, 0);
+  assert.equal(f.store.v2Task(held.taskId)?.revision, withdrawn.revision);
+});
+
 test("investigator routing wiring: legacy records use the held code and existing attempt count", async () => {
   using f = fixture(regularOptions);
   const state = task(f, "plan", "actor-failed");

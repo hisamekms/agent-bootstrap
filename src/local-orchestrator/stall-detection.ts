@@ -1,6 +1,7 @@
 import type { Connection } from "./store.ts";
 import { automaticRetryAttempt } from "../generated/domain/Workflow.ts";
 import { safeTime } from "./stop-reasons.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "./goal-planning-store.ts";
 import {
@@ -25,7 +26,9 @@ const faultWindowMs = 30 * 60_000;
 
 type OutageCause = "host-network" | "model-overloaded";
 type Outage = { cause: OutageCause; since: string };
-type TaskStall = { stage: StallStage; lastProgressAt: string };
+type TaskStall = { stage: StallStage; lastProgressAt: string | null };
+const invalidAdmissionTime = "invalid-admitted-at";
+const rejectedStallEvent = "stall.record-rejected";
 const stallEventKinds = `'task.stall-detected', 'task.stall-cleared',
   'project.stall-outage-detected', 'project.stall-outage-cleared'`;
 
@@ -36,9 +39,10 @@ export const stallAuditIndex = `
 
 type Observation = {
   taskId: string;
-  stage: StallStage | null;
+  stage: string | null;
   admittedAt: string | null;
   progressAt: string | null;
+  verificationAt: string | null;
   outageId: string | null;
   fault: OutageCause | null;
   faultSource: string | null;
@@ -86,13 +90,15 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
           ORDER BY a.rowid DESC LIMIT 1) AS publishStart,
         legacy.at AS legacyStart, json_extract(legacy.data, '$.code') AS legacyCode,
         running.started_at AS executionStart, running.mode AS executionMode,
-        (SELECT max(e.at) FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
+        (SELECT e.at FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
           AND (e.kind IN ('task.candidate-created', 'task.checkpoint-saved', 'task.base-updated', 'host-check.finished', 'host-check.v2-finished')
             OR (e.kind = 'check.run-finished' AND json_extract(e.data, '$.mode') IS NOT 'advisory')
             OR (e.kind = 'task.stage-changed'
-              AND json_extract(e.data, '$.from') IS NOT json_extract(e.data, '$.to')))) AS progressAt,
-        (SELECT max(x.finished_at) FROM executions x WHERE x.task_id = t.id
-          AND x.mode = 'verification' AND x.status IN ('succeeded', 'failed', 'timed-out')) AS verificationAt,
+              AND json_extract(e.data, '$.from') IS NOT json_extract(e.data, '$.to')))
+          ORDER BY unixepoch(e.at, 'subsec') DESC, e.rowid DESC LIMIT 1) AS progressAt,
+        (SELECT x.finished_at FROM executions x WHERE x.task_id = t.id
+          AND x.mode = 'verification' AND x.status IN ('succeeded', 'failed', 'timed-out')
+          ORDER BY unixepoch(x.finished_at, 'subsec') DESC, x.rowid DESC LIMIT 1) AS verificationAt,
         fault.finished_at AS faultAt,
         CASE WHEN fault.status = 'failed' AND (
             json_extract(fault.result_json, '$.networkTransient.evidence.servfail') > 0
@@ -113,7 +119,9 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
         AND detected.id = json_extract(change.data, '$.recoveryWait.stop.condition.outageEventId')
         AND detected.subject_kind = 'project' AND detected.subject_id = 'project'
         AND detected.kind = 'project.stall-outage-detected'
-        AND json_extract(detected.data, '$.cause') = 'host-network'
+        AND CASE WHEN json_valid(detected.data)
+          THEN json_extract(detected.data, '$.cause') IS NOT 'model-overloaded'
+          ELSE 1 END
       LEFT JOIN events legacy ON s.task_id IS NULL AND legacy.rowid = (
         SELECT rowid FROM events e WHERE e.subject_id = t.id AND e.subject_kind = 'task'
           AND e.kind = 'task.status' AND json_extract(e.data, '$.status') = t.status
@@ -127,7 +135,7 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       WHERE g.status = 'active' AND (NOT ?3 OR EXISTS (
         SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
       )) AND NOT ${v2GoalDiscardAuthorized("g.id")}
-        AND (s.stage NOT IN ('done', 'withdrawn') OR t.status IN ('running', 'awaiting-host-check', 'failed'))
+        AND (s.stage NOT IN (${terminalStageList}) OR t.status IN ('running', 'awaiting-host-check', 'failed'))
         AND NOT EXISTS (SELECT 1 FROM events start
           WHERE start.subject_id = t.id AND start.subject_kind = 'task'
             AND start.kind = 'task.investigator-started' AND json_extract(start.data, '$.revision') = s.revision
@@ -150,13 +158,22 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
           WHERE r.task_id = taskId AND r.status = 'running' AND e.subject_kind = 'task'
             AND e.kind = 'host-check.started' AND json_extract(e.data, '$.proposalId') = r.proposal_id
           ORDER BY e.rowid DESC LIMIT 1)
-      END AS admittedAt, CASE WHEN faultAt BETWEEN ?1 AND ?2 AND faultAt >= coalesce(progressAt, '')
-        AND (fault IS NOT 'host-network' OR faultAt > coalesce((
-          SELECT at FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
+      END AS admittedAt, CASE WHEN unixepoch(faultAt, 'subsec') BETWEEN ?1 AND ?2
+        AND unixepoch(faultAt, 'subsec') >= coalesce(unixepoch(progressAt, 'subsec'), ?1)
+        AND (fault IS NOT 'host-network' OR unixepoch(faultAt, 'subsec') > coalesce((
+          SELECT unixepoch(at, 'subsec') FROM events
+          WHERE subject_kind = 'project' AND subject_id = 'project'
             AND kind = 'project.stall-outage-cleared'
-            AND json_extract(data, '$.reason') IN ('probe-succeeded', 'probe-stage-failed')
+            AND CASE WHEN json_valid(data) THEN
+              json_extract(data, '$.cause') = 'host-network'
+              AND json_extract(data, '$.reason') IN ('probe-succeeded', 'probe-stage-failed')
+              AND (json_type(data, '$.observedAt') IS NULL OR (
+                json_type(data, '$.observedAt') = 'text'
+                AND unixepoch(json_extract(data, '$.observedAt'), 'subsec') IS NOT NULL))
+              AND unixepoch(at, 'subsec') IS NOT NULL
+            END
           ORDER BY rowid DESC LIMIT 1
-        ), ''))
+        ), ?1 - 1))
         AND (waitingForDetectedOutage OR hold IS NULL OR
           hold IN ('transient-stage-retry', 'host-error', 'actor-failed', 'conductor-error'))
         THEN fault END AS currentFault
@@ -167,48 +184,96 @@ function observations(db: Connection, now: number, currentOnly: boolean) {
       WHEN executionMode = 'review' THEN 'review'
       WHEN legacyCode = 'integration-in-progress' THEN 'integration'
       ELSE 'implement' END) AS stage,
-      admittedAt, max(coalesce(progressAt, ''), coalesce(verificationAt, '')) AS progressAt,
+      admittedAt, progressAt, verificationAt,
       outageId, currentFault AS fault,
       CASE currentFault WHEN 'host-network' THEN currentFault ELSE modelSource END AS faultSource
     FROM admitted
     WHERE admittedAt IS NOT NULL OR outageId IS NOT NULL OR currentFault IS NOT NULL
   `,
     )
-    .all(
-      new Date(now - faultWindowMs).toISOString(),
-      new Date(now).toISOString(),
-      Number(currentOnly),
-    );
+    .all((now - faultWindowMs) / 1_000, now / 1_000, Number(currentOnly));
 }
 
 type StallEvent = { id: string; kind: string; at: string; data: string };
 
+function parseStallData(data: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(data);
+    if (value && typeof value === "object" && !Array.isArray(value))
+      return value as Record<string, unknown>;
+  } catch {
+    // Invalid journal data is treated as an absent observation.
+  }
+  return undefined;
+}
+
+function timeMs(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function stallStage(value: unknown): value is StallStage {
+  return typeof value === "string" && Object.hasOwn(stallThresholdsMs, value);
+}
+
+function taskStall(
+  data: Record<string, unknown> | undefined,
+): TaskStall | undefined {
+  if (
+    !data ||
+    !stallStage(data.stage) ||
+    typeof data.thresholdMs !== "number" ||
+    !Number.isFinite(data.thresholdMs)
+  )
+    return undefined;
+  const at = data.lastProgressAt;
+  if (at === invalidAdmissionTime)
+    return { stage: data.stage, lastProgressAt: null };
+  if (typeof at === "string" && timeMs(at) !== undefined)
+    return { stage: data.stage, lastProgressAt: at };
+  return undefined;
+}
+
+function outageRecord(
+  data: Record<string, unknown> | undefined,
+  at: string,
+): Outage | undefined {
+  if (
+    !data ||
+    (data.cause !== "host-network" && data.cause !== "model-overloaded") ||
+    (data.reason !== undefined && typeof data.reason !== "string")
+  )
+    return undefined;
+  const since = data.observedAt === undefined ? at : data.observedAt;
+  if (typeof since === "string" && timeMs(since) !== undefined)
+    return { cause: data.cause, since };
+  return undefined;
+}
+
 export function readHostNetworkRecovery(db: Connection) {
   const events = db
-    .query<{
-      id: string;
-      kind: string;
-      observedAt: string;
-      reason: string | null;
-    }>(
-      `SELECT id, kind, coalesce(json_extract(data, '$.observedAt'), at) AS observedAt,
-        json_extract(data, '$.reason') AS reason
-      FROM events WHERE subject_kind = 'project' AND subject_id = 'project'
+    .query<StallEvent>(
+      `SELECT id, kind, at, data FROM events
+      WHERE subject_kind = 'project' AND subject_id = 'project'
         AND kind IN ('project.stall-outage-detected', 'project.stall-outage-cleared')
-        AND json_extract(data, '$.cause') = 'host-network'
       ORDER BY rowid`,
     )
     .all();
   let outage: { id: string; observedAtMs: number } | undefined;
   const recoveredOutageEventIds: string[] = [];
-  for (const { id, kind, observedAt, reason } of events) {
+  for (const { id, kind, at, data } of events) {
+    const payload = parseStallData(data);
+    const record = outageRecord(payload, at);
+    if (!record) {
+      outage = undefined;
+      continue;
+    }
+    if (record.cause !== "host-network") continue;
     if (kind === "project.stall-outage-detected") {
-      const observedAtMs = Date.parse(observedAt);
-      outage = Number.isSafeInteger(observedAtMs)
-        ? { id, observedAtMs }
-        : undefined;
+      outage = { id, observedAtMs: Date.parse(record.since) };
     } else if (outage) {
-      if (reason !== "probe-deadline-passed")
+      if (payload?.reason !== "probe-deadline-passed")
         recoveredOutageEventIds.push(outage.id);
       outage = undefined;
     }
@@ -239,34 +304,56 @@ export function endHostNetworkOutageFromProbe(
 
 export function readStalls(db: Connection, currentOnly = false) {
   const events = db
-    .query<StallEvent>(
+    .query<StallEvent & { subject: "task" | "project"; subjectId: string }>(
       `
-    SELECT e.subject_id AS id, e.kind, e.at, e.data FROM events e JOIN (
+    SELECT e.id, e.subject_kind AS subject, e.subject_id AS subjectId, e.kind, e.at, e.data
+    FROM events e JOIN (
       SELECT max(rowid) AS latest FROM events
       WHERE kind IN (${stallEventKinds})
+        AND ((subject_kind = 'task' AND kind IN ('task.stall-detected', 'task.stall-cleared'))
+          OR (subject_kind = 'project' AND subject_id = 'project'
+            AND kind IN ('project.stall-outage-detected', 'project.stall-outage-cleared')))
       GROUP BY subject_kind, subject_id
     ) state ON state.latest = e.rowid
-    WHERE e.kind <> 'task.stall-cleared'
-      AND (NOT ? OR e.subject_kind <> 'task' OR EXISTS (
-        SELECT 1 FROM tasks t JOIN goal_workflows w ON w.goal_id = t.goal_id
-        WHERE t.id = e.subject_id AND w.workflow = 'v2'
-      ))
+    WHERE NOT ? OR e.subject_kind <> 'task' OR EXISTS (
+      SELECT 1 FROM tasks t JOIN goal_workflows w ON w.goal_id = t.goal_id
+      WHERE t.id = e.subject_id AND w.workflow = 'v2'
+    )
   `,
     )
     .all(Number(currentOnly));
   const tasks = new Map<string, TaskStall>();
+  const rejected: {
+    id: string;
+    subject: "task" | "project";
+    subjectId: string;
+    kind: string;
+  }[] = [];
   let outage: Outage | null = null;
   let outageClearedAt: string | null = null;
-  for (const { id, kind, at, data } of events) {
-    if (kind === "task.stall-detected") tasks.set(id, JSON.parse(data));
-    if (kind === "project.stall-outage-detected") {
-      const { cause, observedAt } = JSON.parse(data);
-      outage = { cause, since: observedAt ?? at };
+  for (const event of events) {
+    const { subjectId, kind, at, data } = event;
+    const payload = parseStallData(data);
+    if (kind === "task.stall-detected") {
+      const stall = taskStall(payload);
+      if (stall) {
+        tasks.set(subjectId, stall);
+        continue;
+      }
+    } else if (kind === "task.stall-cleared") {
+      if (stallStage(payload?.stage) && typeof payload?.reason === "string")
+        continue;
+    } else {
+      const record = outageRecord(payload, at);
+      if (record) {
+        if (kind === "project.stall-outage-detected") outage = record;
+        else outageClearedAt = record.since;
+        continue;
+      }
     }
-    if (kind === "project.stall-outage-cleared")
-      outageClearedAt = JSON.parse(data).observedAt ?? at;
+    rejected.push({ id: event.id, subject: event.subject, subjectId, kind });
   }
-  return { tasks, outage, outageClearedAt };
+  return { tasks, outage, outageClearedAt, rejected };
 }
 
 /** A repair may only act on a stall that still belongs to this stage run. */
@@ -275,13 +362,12 @@ export function taskStageStalled(
   taskId: string,
   stage: string,
 ) {
-  return !!db
-    .query(
-      `SELECT 1 FROM events e WHERE e.rowid = (
+  const event = db
+    .query<{ data: string }>(
+      `SELECT e.data FROM events e WHERE e.rowid = (
         SELECT max(rowid) FROM events WHERE subject_kind = 'task' AND subject_id = ?1
           AND kind IN ('task.stall-detected', 'task.stall-cleared')
       ) AND e.kind = 'task.stall-detected'
-      AND json_extract(e.data, '$.stage') = ?2
       AND NOT EXISTS (SELECT 1 FROM events later WHERE later.subject_kind = 'task'
         AND later.subject_id = ?1 AND later.rowid > e.rowid
         AND (later.kind IN ('task.stage-changed', 'task.stage-started', 'task.candidate-created',
@@ -290,7 +376,10 @@ export function taskStageStalled(
           AND json_extract(later.data, '$.mode') IS NOT 'advisory')))
       AND NOT EXISTS (SELECT 1 FROM check_runs WHERE task_id = ?1 AND status = 'running' AND mode = 'gate')`,
     )
-    .get(taskId, stage);
+    .get(taskId);
+  return (
+    event !== null && taskStall(parseStallData(event.data))?.stage === stage
+  );
 }
 
 function sharedOutage(rows: readonly Observation[]): OutageCause | null {
@@ -340,8 +429,24 @@ export function planStallEvents(
   isWaitingForDependency: (taskId: string) => boolean,
   currentOnly = false,
 ) {
-  const events: Parameters<WorkflowAudit["append"]>[] = [];
   const current = readStalls(db, currentOnly);
+  const events: Parameters<WorkflowAudit["append"]>[] = [];
+  // The observer commits diagnostics with the stall events under the same snapshot fence.
+  if (current.rejected.length) {
+    const recorded = db.query(
+      `SELECT 1 FROM events WHERE subject_id = ? AND kind = '${rejectedStallEvent}'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.eventId') = ? END
+        LIMIT 1`,
+    );
+    for (const { id, subject, subjectId, kind } of current.rejected)
+      if (!recorded.get(subjectId, id))
+        events.push([
+          rejectedStallEvent,
+          subject,
+          subjectId,
+          { eventId: id, kind },
+        ]);
+  }
   const rows = observations(db, now, currentOnly).filter(
     ({ taskId, fault }) => {
       if (isWaitingForDependency(taskId)) return false;
@@ -397,17 +502,37 @@ export function planStallEvents(
     ]);
   const resumedAt =
     !cause && current.outage ? observedAt : current.outageClearedAt;
-  for (const { taskId, stage, admittedAt, progressAt } of rows) {
-    if (cause || !stage || !admittedAt) continue;
-    let lastProgressAt = admittedAt;
-    if (progressAt && progressAt > lastProgressAt) lastProgressAt = progressAt;
-    if (resumedAt && resumedAt > lastProgressAt) lastProgressAt = resumedAt;
+  for (const {
+    taskId,
+    stage,
+    admittedAt,
+    progressAt,
+    verificationAt,
+  } of rows) {
+    if (cause || !stallStage(stage) || admittedAt === null) continue;
+    let lastProgressAt = invalidAdmissionTime;
+    let lastProgressMs = timeMs(admittedAt);
+    if (lastProgressMs === undefined || lastProgressMs > now) {
+      lastProgressMs = undefined;
+    } else {
+      lastProgressAt = admittedAt;
+      for (const at of [progressAt, verificationAt, resumedAt]) {
+        if (at === null) continue;
+        const ms = timeMs(at);
+        if (ms !== undefined && ms <= now && ms > lastProgressMs) {
+          lastProgressAt = at;
+          lastProgressMs = ms;
+        }
+      }
+    }
     const thresholdMs = settings[stage] ?? stallThresholdsMs[stage];
     const previous = current.tasks.get(taskId);
     current.tasks.delete(taskId);
-    const stalled = now - Date.parse(lastProgressAt) > thresholdMs;
+    const stalled =
+      lastProgressMs === undefined || now - lastProgressMs > thresholdMs;
     const unchanged =
-      previous?.stage === stage && previous.lastProgressAt === lastProgressAt;
+      previous?.stage === stage &&
+      timeMs(previous.lastProgressAt) === lastProgressMs;
     if (previous && (!unchanged || !stalled))
       events.push([
         "task.stall-cleared",

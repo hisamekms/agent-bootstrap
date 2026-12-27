@@ -51,6 +51,11 @@ import {
   type ReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
+import {
+  planStallEvents,
+  readHostNetworkRecovery,
+  readStalls,
+} from "../src/local-orchestrator/stall-detection.ts";
 import type { StallSettings } from "../src/local-orchestrator/stall-settings.ts";
 import {
   orchestratorFixture,
@@ -394,6 +399,30 @@ function stallFixture() {
   };
 }
 
+test("stall observation ignores done and withdrawn Task stages", () => {
+  for (const stage of ["done", "withdrawn"] as const) {
+    using f = stallFixture();
+    const id = f.add(`${stage} Task`, stage);
+    f.observe(10_000, { implement: 1 });
+    assert.deepEqual(f.events(id), []);
+  }
+});
+
+test("stall observation clears a withdrawn Task's earlier stall as inactive", () => {
+  using f = stallFixture();
+  const id = f.add("Withdrawn Task", "withdrawn");
+  f.event(f.at, "task.stall-detected", id, {
+    stage: "implement",
+    lastProgressAt: f.at,
+    thresholdMs: 1_000,
+  });
+  f.observe(10_000);
+  assert.partialDeepStrictEqual(f.events(id)[0], {
+    kind: "task.stall-cleared",
+    data: { reason: "inactive" },
+  });
+});
+
 for (const stage of [
   "plan",
   "implement",
@@ -549,6 +578,221 @@ test("stall observation excludes dependency, VM slot, operator, retry and Invest
       },
     ],
   );
+});
+
+test("observeTaskStalls skips a done Task with an invalid admission without blocking another Task", () => {
+  using f = stallFixture();
+  const done = f.add("Finished Task", "done", false);
+  f.db.query("UPDATE tasks SET status = 'failed' WHERE id = ?").run(done);
+  f.event("zzz", "task.stage-started", done, { stage: "done", revision: 0 });
+  const active = f.add("Admitted Task", "implement");
+
+  assert.doesNotThrow(() => f.observe(1_001));
+  assert.deepEqual(
+    f.events().map(({ kind, subjectId, data }) => ({ kind, subjectId, data })),
+    [
+      {
+        kind: "task.stall-detected",
+        subjectId: active,
+        data: { stage: "implement", lastProgressAt: f.at, thresholdMs: 1_000 },
+      },
+    ],
+  );
+});
+
+test("planStallEvents uses admission when progress is invalid and stalls an invalid admission immediately", () => {
+  using f = stallFixture();
+  const badProgress = f.add("Invalid progress", "implement");
+  f.event("zzz", "task.candidate-created", badProgress, {});
+  f.event(
+    "zzz",
+    "project.stall-outage-cleared",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: "zzz",
+      reason: "probe-succeeded",
+    },
+    "project",
+  );
+  const badAdmission = f.add("Invalid admission", "implement", false);
+  f.event("zzz", "task.stage-started", badAdmission, {
+    stage: "implement",
+    revision: 0,
+  });
+  f.event(
+    new Date(f.begin + 900).toISOString(),
+    "task.candidate-created",
+    badAdmission,
+    {},
+  );
+  const healthy = f.add("Valid progress", "implement");
+  f.event(
+    new Date(f.begin + 900).toISOString(),
+    "task.candidate-created",
+    healthy,
+    {},
+  );
+  const settings = { implement: 1_000 };
+  const detection = (taskId: string, lastProgressAt: string) => [
+    "task.stall-detected",
+    "task",
+    taskId,
+    { stage: "implement", lastProgressAt, thresholdMs: 1_000 },
+  ];
+  const planned = (after: number) =>
+    f.store.workflowRead((db) =>
+      planStallEvents(db, settings, f.begin + after, () => false).filter(
+        ([kind]) => kind !== "stall.record-rejected",
+      ),
+    );
+  const invalidAdmission = detection(badAdmission, "invalid-admitted-at");
+  assert.deepEqual(planned(1_000), [invalidAdmission]);
+  assert.deepEqual(planned(1_001), [
+    detection(badProgress, f.at),
+    invalidAdmission,
+  ]);
+  f.observe(1_001, settings);
+  assert.equal(f.read().repairCount, 2);
+  assert.equal(f.read().outage, undefined);
+  assert.deepEqual(planned(1_002), []);
+  assert.deepEqual(planned(1_901), [
+    detection(healthy, new Date(f.begin + 900).toISOString()),
+  ]);
+  assert.equal(
+    f.store.workflowRead(
+      (db) =>
+        db
+          .query<{ count: number }>(
+            "SELECT count(*) AS count FROM events WHERE kind = 'stall.record-rejected' AND subject_id = 'project'",
+          )
+          .get()!.count,
+    ),
+    1,
+  );
+});
+
+for (const source of ["progress", "outage recovery", "admission"] as const) {
+  test(`observeTaskStalls ignores a future ${source} time`, () => {
+    using f = stallFixture();
+    const future = "9999-01-01T00:00:00.000Z";
+    const id = f.add("Admitted Task", "implement", source !== "admission");
+    if (source === "progress") f.event(future, "task.candidate-created", id);
+    if (source === "outage recovery")
+      f.event(
+        f.at,
+        "project.stall-outage-cleared",
+        "project",
+        { cause: "host-network", observedAt: future },
+        "project",
+      );
+    if (source === "admission")
+      f.event(future, "task.stage-started", id, {
+        stage: "implement",
+        revision: 0,
+      });
+
+    f.observe(source === "admission" ? 0 : 1_001);
+    assert.deepEqual(
+      f.events(id).map(({ kind, data }) => ({ kind, data })),
+      [
+        {
+          kind: "task.stall-detected",
+          data: {
+            stage: "implement",
+            lastProgressAt:
+              source === "admission" ? "invalid-admitted-at" : f.at,
+            thresholdMs: 1_000,
+          },
+        },
+      ],
+    );
+  });
+}
+
+test("planStallEvents compares valid progress and recovery times by instant", () => {
+  using f = stallFixture();
+  const id = f.add("Offset progress", "implement");
+  const progressAt = f.at.replace("T12:00:00.000Z", "T11:00:00.500-01:00");
+  f.event(progressAt, "task.candidate-created", id, {});
+  f.event("2026-10-20T13:00:00.250+01:00", "task.candidate-created", id, {});
+  f.event(
+    f.at,
+    "project.stall-outage-cleared",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: "2026-10-20T13:00:00.400+01:00",
+    },
+    "project",
+  );
+  const planned = (after: number) =>
+    f.store.workflowRead((db) =>
+      planStallEvents(db, { implement: 1_000 }, f.begin + after, () => false),
+    );
+  assert.deepEqual(planned(1_500), []);
+  assert.deepEqual(planned(1_501), [
+    [
+      "task.stall-detected",
+      "task",
+      id,
+      { stage: "implement", lastProgressAt: progressAt, thresholdMs: 1_000 },
+    ],
+  ]);
+});
+
+test("a malformed project outage cannot suppress individual stalls or revive an older outage", () => {
+  using f = stallFixture();
+  const active = f.add("Admitted Task", "implement");
+  f.event(
+    f.at,
+    "project.stall-outage-detected",
+    "project",
+    {
+      cause: "host-network",
+      observedAt: f.at,
+    },
+    "project",
+  );
+  const eventId = randomUUID();
+  f.db.exec("PRAGMA ignore_check_constraints = ON");
+  try {
+    f.db
+      .query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      VALUES (?, ?, 'project.stall-outage-detected', 'project', 'project', '{')`,
+      )
+      .run(eventId, f.at);
+  } finally {
+    f.db.exec("PRAGMA ignore_check_constraints = OFF");
+  }
+  f.store.workflowRead((db) => {
+    assert.equal(readStalls(db).outage, null);
+    assert.deepEqual(readHostNetworkRecovery(db), {
+      recoveredOutageEventIds: [],
+    });
+    assert.deepEqual(
+      planStallEvents(db, { implement: 1_000 }, f.begin + 1_001, () => false),
+      [
+        [
+          "stall.record-rejected",
+          "project",
+          "project",
+          { eventId, kind: "project.stall-outage-detected" },
+        ],
+        [
+          "task.stall-detected",
+          "task",
+          active,
+          { stage: "implement", lastProgressAt: f.at, thresholdMs: 1_000 },
+        ],
+      ],
+    );
+  });
+  f.observe(1_001);
+  f.observe(1_002);
+  assert.equal(f.read().outage, undefined);
+  assert.equal(f.read().repairCount, 1);
 });
 
 test("a Check after rebase counts from its new stage start", () => {
@@ -794,6 +1038,17 @@ test("a recorded host outage suppresses individual stalls until recovery", () =>
     f.events(active).map(({ kind }) => kind),
     ["task.stall-detected"],
   );
+});
+
+test("workplace.now displays a legacy stall with an unreadable start time", () => {
+  using f = stallFixture();
+  const id = f.task("Legacy Task with an invalid start");
+  f.db.query("UPDATE tasks SET status = 'running' WHERE id = ?").run(id);
+  f.event("zzz", "task.status", id, { status: "running" });
+  f.store.observeTaskStalls({}, () => f.begin);
+  const task = f.read().goals.entries[0]?.tasks.find((task) => task.id === id);
+  assert.equal(task?.state, "stalled");
+  assert.partialDeepStrictEqual(task, { inactiveMs: 0 });
 });
 
 test("legacy Task review and integration use their own thresholds", () => {
@@ -1047,6 +1302,153 @@ test("Goal waiting stays idle with a legacy pending Task and a cancelled depende
     { id: item.id, state: "resolved" },
   );
 });
+
+test("v2 missing Goal dependencies put the Goal in your turn and mark its Tasks", () => {
+  using fixture = orchestratorFixture("lo-v2-missing-dependency-read-");
+  const { store, root } = fixture;
+  store.enableV2Runtime();
+  const origin = { kind: "operator" } as const;
+  const proposal = store.proposeGoal(goal, origin);
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const task = store.proposeTask(
+    {
+      title: "依存 Task",
+      goalId,
+      description: "",
+      acceptance: ["Pass"],
+      actor: "Executor",
+      profile: "base",
+      paths: ["src/a.ts"],
+      budgets: goal.scope.budgets,
+      dependsOn: [],
+    },
+    { kind: "actor", actor: "Planner" },
+  );
+  assert.equal(task.status, "registered");
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), goalId);
+  });
+
+  const summary = operatorGoalList(store).find(({ id }) => id === goalId)!;
+  assert.deepEqual(summary.turn, {
+    owner: "human",
+    reason: { kind: "dependency-missing" },
+  });
+  const current = operatorNow({ store, target: root });
+  assert.equal(current.yourTurn.count, 1);
+  assert.equal(
+    current.goals.entries.find(({ id }) => id === goalId)?.state,
+    "dependency-missing",
+  );
+  assert.equal(operatorTask(store, task.taskId)?.goalDependencyMissing, true);
+  assert.equal(
+    operatorTaskList(store, goalId)?.[0]?.goalDependencyMissing,
+    true,
+  );
+
+  const emptyProposal = store.proposeGoal(goal, origin);
+  const { goalId: emptyGoalId } = store.decide(emptyProposal.id, {
+    digest: emptyProposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(emptyGoalId);
+  store.workflowWrite((db) => {
+    db.query(
+      "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?)) WHERE id = ?",
+    ).run(randomUUID(), emptyGoalId);
+  });
+  assert.equal(
+    operatorGoalList(store).find(({ id }) => id === emptyGoalId)?.turn.reason
+      .kind,
+    "dependency-missing",
+  );
+  assert.equal(operatorNow({ store, target: root }).yourTurn.count, 2);
+
+  store.workflowWrite((db) => {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+  });
+  assert.equal(
+    operatorTask(store, task.taskId)?.goalDependencyMissing,
+    undefined,
+  );
+});
+
+for (const released of [false, true]) {
+  test(`v2 ${released ? "released" : "cancelled"} plus missing Goal dependencies stay in your turn`, () => {
+    using fixture = orchestratorFixture("lo-v2-mixed-missing-dependency-");
+    const { store, root } = fixture;
+    store.enableV2Runtime();
+    const origin = { kind: "operator" } as const;
+    const prerequisiteProposal = store.proposeGoal(goal, origin);
+    const { goalId: prerequisiteId } = store.decide(prerequisiteProposal.id, {
+      digest: prerequisiteProposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(prerequisiteId);
+    const blockedProposal = store.proposeGoal(goal, origin);
+    const { goalId: blockedId } = store.decide(blockedProposal.id, {
+      digest: blockedProposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(blockedId);
+    const task = store.proposeTask(
+      {
+        title: "混在依存 Task",
+        goalId: blockedId,
+        description: "",
+        acceptance: ["Pass"],
+        actor: "Executor",
+        profile: "base",
+        paths: ["src/a.ts"],
+        budgets: goal.scope.budgets,
+        dependsOn: [],
+      },
+      { kind: "actor", actor: "Planner" },
+    );
+    assert.equal(task.status, "registered");
+    store.workflowWrite((db) => {
+      db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(
+        prerequisiteId,
+      );
+      db.query(
+        "UPDATE goals SET content_json = json_set(content_json, '$.dependsOn', json_array(?, ?)) WHERE id = ?",
+      ).run(prerequisiteId, randomUUID(), blockedId);
+    });
+    if (released) store.releaseGoalDependency(blockedId, prerequisiteId);
+
+    const summary = operatorGoalList(store).find(({ id }) => id === blockedId)!;
+    assert.deepEqual(summary.turn, {
+      owner: "human",
+      reason: { kind: "dependency-missing" },
+    });
+    const current = operatorNow({ store, target: root });
+    const entry = current.goals.entries.find(({ id }) => id === blockedId)!;
+    assert.equal(entry.state, "dependency-missing");
+    assert.deepEqual(
+      entry.tasks.map(({ state }) => state),
+      ["human"],
+    );
+    assert.equal("waitingFor" in entry, false);
+    for (const taskSummary of [
+      operatorTask(store, task.taskId),
+      operatorTaskList(store, blockedId)?.[0],
+    ]) {
+      assert.ok(taskSummary);
+      assert.equal(taskSummary.goalDependencyMissing, true);
+      assert.equal("waitingForGoals" in taskSummary, false);
+    }
+  });
+}
 
 test("Goal registration details resolve, escape, and strictly screen dependencies", async () => {
   using fixture = orchestratorFixture("lo-goal-dependency-read-");

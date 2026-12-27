@@ -1,3 +1,4 @@
+import { MISSING_GOAL_DEPENDENCY } from "../../local-orchestrator/display-text.ts";
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
 import type { Icon } from "./icons.ts";
 import type { GoalSummary, SlowExecution, TaskSummary } from "./protocol.ts";
@@ -82,6 +83,7 @@ export function goalWorkState({
       if (owner === "ai" || publish.closeDiscard) return "waiting";
       break;
     case "decomposition-input-too-large":
+    case "dependency-missing":
       return "failed";
     case "waiting-for-goals":
     case "dependency-cancelled":
@@ -141,6 +143,7 @@ export function taskWorkState(
     workflowStage,
     waitingFor,
     waitingForGoals,
+    goalDependencyMissing,
   }: Pick<
     TaskSummary,
     | "status"
@@ -150,6 +153,7 @@ export function taskWorkState(
     | "workflowStage"
     | "waitingFor"
     | "waitingForGoals"
+    | "goalDependencyMissing"
   >,
   { needsDecision, blocked, running }: TaskStateFacts,
 ): WorkState {
@@ -167,6 +171,7 @@ export function taskWorkState(
   if (workflowHoldReason === "host-check-required")
     return running ? "ai" : needsDecision ? "yours" : "waiting";
   if (workflowHoldReason != null) return "yours";
+  if (goalDependencyMissing) return "yours";
   if (waitingFor?.length || waitingForGoals?.length) return "waiting";
   if (workflowStage === "plan" && !running) return "waiting";
   switch (stage) {
@@ -254,6 +259,7 @@ type RemainingFacts = {
   remainingMs?: number | null;
   externalWait?: boolean;
   dependencyRef?: string | null;
+  goalDependencyMissing?: boolean;
   slow?: SlowExecution | null;
 };
 
@@ -262,6 +268,7 @@ export function remainingWording({
   remainingMs,
   externalWait,
   dependencyRef,
+  goalDependencyMissing,
   slow,
 }: RemainingFacts): {
   text: string;
@@ -273,6 +280,8 @@ export function remainingWording({
     return { text: workStateLabel(state), tone: "muted" };
   if (state === "failed")
     return { text: workStateLabel(state), tone: "danger" };
+  if (goalDependencyMissing)
+    return { text: MISSING_GOAL_DEPENDENCY, tone: "text" };
   if (state === "yours") return { text: workStateLabel(state), tone: "text" };
   if (slow) return { text: "長引いている", tone: "slow" };
   if (dependencyRef) return { text: `${dependencyRef} のあと`, tone: "muted" };

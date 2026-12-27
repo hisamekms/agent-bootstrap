@@ -369,6 +369,7 @@ import {
   type PlannerOverturnSource,
 } from "../generated/domain/Workflow.ts";
 import { strictSources } from "./proposal-screening.ts";
+import { terminalStageList } from "./terminal-stages.ts";
 
 import type { CheckRunStart } from "./check-runner.ts";
 import { matchesHostCheckCarryOver } from "./host-check-carry-over.ts";
@@ -461,6 +462,7 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
+import { goalDependencySummary } from "./goal-dependency-summary.ts";
 import type { InboxRow, InboxTaskMerge } from "./inbox.ts";
 import {
   operatorInstructionDigest,
@@ -1413,12 +1415,12 @@ const goalDependencyReleaseSchema = `
 `;
 const goalDependencyJoins = `
   JOIN json_each(g.content_json, '$.dependsOn') AS declared
-  JOIN goals AS dependency ON dependency.id = declared.value
+  LEFT JOIN goals AS dependency ON dependency.id = declared.value
   LEFT JOIN goal_dependency_releases AS release
     ON release.goal_id = g.id AND release.dependency_goal_id = dependency.id
 `;
 const unsatisfiedGoalDependency = `
-  dependency.status <> 'done' AND release.goal_id IS NULL
+  (dependency.id IS NULL OR dependency.status <> 'done') AND release.goal_id IS NULL
 `;
 const proposalGoalId = "json_extract(proposals.content_json, '$.goalId')";
 const waitingGoal = (id: "?" | "d.goal_id" | typeof proposalGoalId) => `EXISTS (
@@ -1568,13 +1570,15 @@ type GoalRow = RegisteredRow & {
   planningCommit: string | null;
   baseCommit: string | null;
 };
-export type GoalDependency = Readonly<{
+type RegisteredGoalDependency = Readonly<{
   id: string;
   ref: string;
   title: string;
   status: GoalRow["status"];
   released: boolean;
 }>;
+export type GoalDependency =
+  RegisteredGoalDependency | Readonly<{ status: "missing"; released: false }>;
 export type ScopeOverlap = Readonly<{
   goalId: string;
   goalRef: string;
@@ -3980,7 +3984,7 @@ export class OrchestratorStore {
         .query<{ taskId: string }>(
           `SELECT s.task_id AS taskId FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
-          AND s.stage NOT IN ('done', 'withdrawn')`,
+          AND s.stage NOT IN (${terminalStageList})`,
         )
         .all()) {
         const state = v2Task(db, taskId)!;
@@ -6148,7 +6152,7 @@ ${text}`,
     if (v2GoalDiscardOrigin(db, goalId)) return false;
     const tasks = db
       .query<{ id: string }>(
-        "SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN ('done', 'withdrawn') ORDER BY updated_at, task_id",
+        `SELECT task_id AS id FROM task_stages WHERE goal_id = ? AND stage IN (${terminalStageList}) ORDER BY updated_at, task_id`,
       )
       .all(goalId);
     for (const { id } of tasks)
@@ -8361,7 +8365,7 @@ ${text}`,
       .query<{ goalId: string; dependencyId: string }>(
         `SELECT g.id AS goalId, dependency.id AS dependencyId
            FROM goals AS g ${goalDependencyJoins}
-           WHERE NOT ? OR release.goal_id IS NULL`,
+           WHERE dependency.id IS NOT NULL AND (NOT ? OR release.goal_id IS NULL)`,
       )
       .all(Number(unreleasedOnly))) {
       const edges = graph.get(goalId) ?? [];
@@ -8392,7 +8396,10 @@ ${text}`,
       const ids = goalIds?.map((id) => this.#goalId(identifier(id)));
       for (const { goalId, released, ...dependency } of this.#db
         .query<
-          Omit<GoalDependency, "released"> & { goalId: string; released: 0 | 1 }
+          { goalId: string; released: 0 | 1 } & (
+            | Omit<RegisteredGoalDependency, "released">
+            | { id: null; ref: null; title: null; status: null }
+          )
         >(
           `SELECT g.id AS goalId, dependency.id, dependency.ref, dependency.status,
              json_extract(dependency.content_json, '$.title') AS title,
@@ -8403,7 +8410,11 @@ ${text}`,
         )
         .all(ids === undefined ? null : JSON.stringify(ids))) {
         const entries = result.get(goalId) ?? [];
-        entries.push({ ...dependency, released: released === 1 });
+        entries.push(
+          dependency.id === null
+            ? { status: "missing", released: false }
+            : { ...dependency, released: released === 1 },
+        );
         result.set(goalId, entries);
       }
       return result;
@@ -8419,11 +8430,11 @@ ${text}`,
 
   goalProposalDependencies(
     content: GoalContent,
-  ): readonly Omit<GoalDependency, "released">[] {
+  ): readonly Omit<RegisteredGoalDependency, "released">[] {
     if (!content.dependsOn) return [];
     return this.#read(() =>
       this.#db
-        .query<Omit<GoalDependency, "released">>(
+        .query<Omit<RegisteredGoalDependency, "released">>(
           `SELECT g.id, g.ref, json_extract(g.content_json, '$.title') AS title, g.status
            FROM json_each(?) AS declared JOIN goals AS g ON g.id = declared.value
            ORDER BY declared.key`,
@@ -8442,7 +8453,10 @@ ${text}`,
       const dependencyId = this.#goalId(dependency);
       const entry =
         goal?.status === "active" &&
-        this.goalDependencies(goal.id).find(({ id }) => id === dependencyId);
+        this.goalDependencies(goal.id).find(
+          (entry): entry is RegisteredGoalDependency =>
+            entry.status !== "missing" && entry.id === dependencyId,
+        );
       if (!goal || !entry || entry.released || entry.status === "done")
         throw new OrchestratorStoreError("invalid-transition");
       this.#run(
@@ -16903,14 +16917,10 @@ ${result.tail}`,
       const dependencies = this.goalDependenciesByGoal([...goalIds]);
       return rows.map(
         ({ preparingEnvironment, queuedAt, dependsOn, ...row }) => {
-          const waitingForGoals =
+          const goalWait =
             row.status === "registered" && row.goalId
-              ? (dependencies.get(row.goalId) ?? [])
-                  .filter(
-                    ({ status, released }) => status !== "done" && !released,
-                  )
-                  .map(({ ref }) => ref)
-              : [];
+              ? goalDependencySummary(dependencies.get(row.goalId) ?? [])
+              : {};
           const waitingFor =
             row.goalId && dependsOn
               ? (JSON.parse(dependsOn) as string[]).flatMap((id) => {
@@ -16924,7 +16934,7 @@ ${result.tail}`,
             ...row,
             ...(queuedAt && { queuedAt }),
             ...(waitingFor.length > 0 && { waitingFor }),
-            ...(waitingForGoals.length > 0 && { waitingForGoals }),
+            ...goalWait,
             ...(preparingEnvironment && {
               preparingEnvironment: true as const,
             }),
@@ -17106,7 +17116,7 @@ ${result.tail}`,
                  THEN s.stage IN ('human-review', 'merge-queue') AND s.hold_reason IS NULL
                  ELSE t.status = 'awaiting-integration' END) AS awaitingIntegration,
                count(*) FILTER (WHERE s.hold_reason IS NOT NULL
-                 AND s.stage NOT IN ('done', 'withdrawn') AND NOT ${v2AiHold("s")}) AS heldTasks,
+                 AND s.stage NOT IN (${terminalStageList}) AND NOT ${v2AiHold("s")}) AS heldTasks,
                min(t.rowid) FILTER (WHERE t.status = 'registered'
                  AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
@@ -17244,7 +17254,7 @@ ${result.tail}`,
                FROM task_stages s
                JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
                JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
-               WHERE s.stage NOT IN ('done', 'withdrawn')`,
+               WHERE s.stage NOT IN (${terminalStageList})`,
             )
             .all()
             .flatMap(
@@ -17410,7 +17420,7 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           JOIN goals g ON g.id = s.goal_id
           WHERE (?3 OR (?1 AND g.status <> 'active'))
-            AND s.stage NOT IN ('done', 'withdrawn')
+            AND s.stage NOT IN (${terminalStageList})
             AND (${v2StageRecordRejected("s.task_id", "s.revision")} OR (
               s.hold_reason IS NOT NULL
               AND NOT ${repairOwnsHold("s")}
@@ -17508,6 +17518,12 @@ ${result.tail}`,
                  g.status <> 'active' OR release.goal_id IS NOT NULL, NULL, NULL, 0, NULL, NULL
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
+          UNION ALL
+          SELECT DISTINCT 'goal-dependency-missing', g.id, g.created_at,
+                 g.id, NULL, NULL, NULL, NULL,
+                 g.status <> 'active', NULL, NULL, 0, NULL, NULL
+          FROM goals AS g ${goalDependencyJoins}
+          WHERE NOT ?3 AND dependency.id IS NULL
         ), items AS (
           SELECT history.*, w.workflow, CASE WHEN kind IN ('task-v2-already-applied', 'task-v2-merge-queue-notice', 'task-v2-advisory-notice') THEN 0
             WHEN kind = 'goal-v2-held' AND code = 'invalid-goal-status' THEN ${knownGoalStatusSql("g.status")}

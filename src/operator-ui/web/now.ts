@@ -1,3 +1,4 @@
+import { MISSING_GOAL_DEPENDENCY } from "../../local-orchestrator/display-text.ts";
 import { action, group, sectionTitle, textElement } from "./dom.ts";
 import { workStateMark } from "./icons.ts";
 import { formatDuration, type Methods } from "./protocol.ts";
@@ -117,6 +118,7 @@ function ref(label: string) {
 }
 
 function goalWorkState(goal: NowGoal): WorkState {
+  if (goal.state === "dependency-missing") return "yours";
   if (goal.state === "dependency-wait") return "waiting";
   if (goal.state === "planning") return "ai";
   return (
@@ -143,13 +145,15 @@ export function homeGoalRow(
   const stage =
     goal.state === "planning"
       ? "計画中"
-      : goal.state === "dependency-wait"
-        ? `${goal.waitingFor.map(({ ref }) => ref).join("、")} 待ち`
-        : current?.state === "running"
-          ? (nowTaskNote(current) ?? stages[current.stage] ?? "実行中")
-          : current?.state === "stalled"
-            ? "動きなし"
-            : current && (nowTaskNote(current) ?? workStateLabel(state));
+      : goal.state === "dependency-missing"
+        ? MISSING_GOAL_DEPENDENCY
+        : goal.state === "dependency-wait"
+          ? `${goal.waitingFor.map(({ ref }) => ref).join("、")} 待ち`
+          : current?.state === "running"
+            ? (nowTaskNote(current) ?? stages[current.stage] ?? "実行中")
+            : current?.state === "stalled"
+              ? "動きなし"
+              : current && (nowTaskNote(current) ?? workStateLabel(state));
   const fill = textElement("span", "", "home-goal-fill");
   fill.style.inlineSize = `${total ? (done / total) * 100 : 0}%`;
   const bar = group("span", "home-goal-bar", fill);
@@ -210,6 +214,8 @@ function goalRow(goal: NowGoal, open: () => void) {
         "meta",
       ),
     );
+  } else if (state === "dependency-missing") {
+    progress.append(textElement("span", MISSING_GOAL_DEPENDENCY, "meta"));
   } else if (state === "dependency-wait") {
     for (const dependency of goal.waitingFor)
       progress.append(
