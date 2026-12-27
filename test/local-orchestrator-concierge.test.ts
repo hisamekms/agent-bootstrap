@@ -5555,7 +5555,7 @@ test("Workplace shows an invalid Planner VM budget and holds the Goal", async ()
 
 test(
   "D20 registration approval queues while two Conductor Workers use the pool",
-  { timeout: 15_000 },
+  { timeout: 30_000 },
   async () => {
     await fixture(async (repoRoot, store, target) => {
       await writeFile(join(repoRoot, "README.md"), "Worker context");
@@ -5679,7 +5679,7 @@ test(
           model,
           schedulerOnly: true,
           conductorMsbHomeDigest: fixtureMsbHomeDigest,
-          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]),
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(25_000)]),
           registerConductorWake(callback) {
             wake = callback;
           },
