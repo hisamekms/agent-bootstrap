@@ -15499,6 +15499,9 @@ export function checkTaskStageRecord(taskStageRecord: TaskStageRecord): readonly
     return violated;
 }
 
+/** @see model/workflow/task-flow.dt:772 */
+export type CollisionRebuildEvidence = 'None' | 'Requested' | 'Carried' | 'BasePinned';
+
 
 /**
  * @returns commit.matches("^([a-f0-9]{40}|[a-f0-9]{64})$")
@@ -16498,6 +16501,14 @@ export function maxAutomaticInterruptionRestarts(): number {
  */
 export function interruptionLimitReached(interruptedInRound: number, lastReasonInterrupted: boolean, implementing: boolean): boolean {
     return (implementing ? (interruptedInRound >= maxAutomaticInterruptionRestarts()) : lastReasonInterrupted);
+}
+
+/**
+ * @returns implementing && match (latest) { None => false, Requested => true, Carried => true, BasePinned => false }
+ * @see model/workflow/task-flow.dt:776
+ */
+export function collisionRebuildPending(implementing: boolean, latest: CollisionRebuildEvidence): boolean {
+    return (implementing && (() => { switch (latest as CollisionRebuildEvidence) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; } })());
 }
 /** Aggregates of Workflow. */
 export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;

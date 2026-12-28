@@ -47,6 +47,7 @@ import {
   checkHoldCode,
   checkTaskId,
   checkTaskStageRecord,
+  collisionRebuildPending,
   humanApprovalRecorded,
   humanReviewApprovalRecorded,
   interruptionLimitReached,
@@ -66,6 +67,7 @@ import {
   validStageChangeReason,
   validStageCount,
   validStageText,
+  type CollisionRebuildEvidence,
   type MergeApprovalTuple,
 } from "../generated/domain/Workflow.ts";
 import {
@@ -2633,9 +2635,17 @@ export function v2BaseFenced(
 
 export const cleanRebasePriorityThreshold = 3;
 
+const collisionRebuildEvidence = new Map<string, CollisionRebuildEvidence>([
+  ["task.operator-action", "Requested"],
+  ["task.collision-rebuild-carried", "Carried"],
+  ["task.base-updated", "BasePinned"],
+]);
+
 // Bind the request to its current attempt until the Conductor pins a fresh base.
-export function v2CollisionRebuildPending(db: Connection, state: V2Task) {
-  if (state.stage !== "implement") return false;
+export function v2CollisionRebuildPending(
+  db: Connection,
+  state: Pick<V2Task, "stage" | "taskId" | "journalAttempt">,
+) {
   const event = db
     .query<{ kind: string }>(
       `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?1
@@ -2647,7 +2657,8 @@ export function v2CollisionRebuildPending(db: Connection, state: V2Task) {
         ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.journalAttempt);
-  return event !== null && event.kind !== "task.base-updated";
+  const latest = (event && collisionRebuildEvidence.get(event.kind)) ?? "None";
+  return collisionRebuildPending(state.stage === "implement", latest);
 }
 
 // Before base-updated included the source stage, the next stage transition
