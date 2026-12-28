@@ -23,6 +23,11 @@ type Mutation = {
 };
 
 const generated = readFileSync(model, "utf8");
+const emptyClassification = generated.match(
+  /\(\((\$\d+)\.classification != null\) && \(\1\.classification === ''\)\)/,
+)?.[0];
+assert.ok(emptyClassification);
+
 function omitGuard(rule: string, failure: "push" | "return"): Mutation {
   const marker =
     failure === "push" ? `violated.push('${rule}');` : `return '${rule}';`;
@@ -80,8 +85,7 @@ const modelPredicates: Mutation[] = [
   {
     label: "空文字の診断分類を許す",
     path: model,
-    before:
-      "((answer.classification !== undefined) && (answer.classification === ''))",
+    before: emptyClassification,
     after: "false",
   },
 ];

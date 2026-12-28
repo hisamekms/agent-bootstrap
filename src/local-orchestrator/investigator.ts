@@ -297,10 +297,12 @@ export function routeDiagnosis(
     holds.policy === "pr6" ? holds.replacedTaskDiagnosis : undefined;
   const diagnosis =
     result !== "failed" && result.ok ? result.diagnosis : undefined;
+  // pr5 の古い分類では null と未設定を別の値として照合する。
   const repeatedReplacement =
     !!diagnosis &&
     (holds.policy === "pr5"
-      ? investigatorClassMatches(holds.replacedTaskClass, diagnosis.class)
+      ? (holds.replacedTaskClass === null) === (diagnosis.class === null) &&
+        investigatorClassMatches(holds.replacedTaskClass, diagnosis.class)
       : !!replaced &&
         diagnosis.class != null &&
         investigatorReplacementMatches(

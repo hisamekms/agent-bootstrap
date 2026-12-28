@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { automaticRetryAttempt } from "../src/generated/domain/Workflow.ts";
 import { MAX_REVISIONS } from "../src/integration-journal.ts";
-import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
+import {
+  decideTaskFlowChange,
+  stages,
+  type Stage,
+} from "../src/local-orchestrator/conductor.ts";
 import {
   executorQuestion,
   saveExecutorQuestion,
@@ -1105,6 +1109,21 @@ test(
     assert.equal(store.beginV2Stage(siblingId, 0), true);
   },
 );
+
+test("an unknown stored stage does not enter TaskFlow or take its sibling's slot", () => {
+  using fixture = orchestratorFixture("unknown-stage-");
+  const { store } = fixture;
+  const [taskId, siblingId] = registerTasks(store);
+  const before = corrupt(store, taskId, "stage = 'future-stage'");
+
+  assert.equal(
+    decideTaskFlowChange(before, () => assert.fail("entered TaskFlow")),
+    null,
+  );
+  store.holdSuspendedV2Tasks("publish-disabled");
+  assert.deepEqual(store.v2Task(taskId), before);
+  assert.equal(store.v2Task(siblingId)?.holdReason, "publish-disabled");
+});
 
 test(
   "a valid change cannot repair and release an unreadable stored hold",

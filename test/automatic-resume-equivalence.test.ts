@@ -14,6 +14,7 @@ const auditOnly = [
     "retry-time",
     "deadline",
     "evidence",
+    "condition-kind",
     "attempt",
     "resume-flag",
   ].map((field) => "automatic resume parity: corrupt wait " + field),
