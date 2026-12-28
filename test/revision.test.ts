@@ -33,6 +33,7 @@ const profiles = new ProfileCatalog({
 });
 
 const notes = "Use a formal greeting. fixture-private-note";
+const gitTestTimeout = { timeout: 60_000 };
 const sha256 = (data: string | Uint8Array) =>
   createHash("sha256").update(data).digest("hex");
 
@@ -143,76 +144,82 @@ async function fixture(
   return { flow, git, host, journal, journalDir, workers, specs, audit };
 }
 
-test("a revision is a new candidate that needs its own review and approval", async (t) => {
-  const { flow, git, journal, journalDir, workers } = await fixture(t, [
-    JSON.stringify({ review: "revise", notes }),
-    '{"review":"pass"}',
-  ]);
-  const first = await flow.prepareCandidate();
-  assert.equal((await flow.reviewCandidate()).review, "revise");
-  assert.equal(await flow.reviewedPin(), null);
-  await assert.rejects(flow.decide(first, "approve"), /eligible review/);
+test(
+  "a revision is a new candidate that needs its own review and approval",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, git, journal, journalDir, workers } = await fixture(t, [
+      JSON.stringify({ review: "revise", notes }),
+      '{"review":"pass"}',
+    ]);
+    const first = await flow.prepareCandidate();
+    assert.equal((await flow.reviewCandidate()).review, "revise");
+    assert.equal(await flow.reviewedPin(), null);
+    await assert.rejects(flow.decide(first, "approve"), /eligible review/);
 
-  const second = await flow.revise();
-  assert.equal(second.base, first.base);
-  assert.notEqual(second.candidate, first.candidate);
-  assert.notEqual(second.digest, first.digest);
-  // The revising Worker starts from the reviewed candidate, with the notes
-  // read-only and no other host input.
-  const revising = workers[1];
-  assert.deepEqual(
-    revising?.files?.map((file) => [
-      file.path,
-      Buffer.from(file.bytes).toString(),
-    ]),
-    [["hello.txt", "round 1 from Worker\n"]],
-  );
-  assert.deepEqual(
-    revising?.readOnlyFiles?.map((file) => [
-      file.path,
-      Buffer.from(file.bytes).toString(),
-    ]),
-    [["review-notes.txt", notes]],
-  );
-  // Nothing about the first candidate can be reviewed, decided or integrated.
-  await assert.rejects(
-    flow.decide(first, "approve"),
-    /eligible review|incomplete/,
-  );
-  await assert.rejects(flow.revise(), /incomplete/);
-  assert.equal((await flow.reviewCandidate()).review, "pass");
-  assert.deepEqual(await flow.reviewedPin(), second);
-  await assert.rejects(flow.decide(first, "approve"), /eligible review/);
-  await assert.rejects(flow.revise(), /reviewed as needing changes/);
-  await flow.decide(second, "approve");
-  assert.equal(await flow.integrate(), "completed");
-  assert.equal(await git.head(), second.candidate);
+    const second = await flow.revise();
+    assert.equal(second.base, first.base);
+    assert.notEqual(second.candidate, first.candidate);
+    assert.notEqual(second.digest, first.digest);
+    // The revising Worker starts from the reviewed candidate, with the notes
+    // read-only and no other host input.
+    const revising = workers[1];
+    assert.deepEqual(
+      revising?.files?.map((file) => [
+        file.path,
+        Buffer.from(file.bytes).toString(),
+      ]),
+      [["hello.txt", "round 1 from Worker\n"]],
+    );
+    assert.deepEqual(
+      revising?.readOnlyFiles?.map((file) => [
+        file.path,
+        Buffer.from(file.bytes).toString(),
+      ]),
+      [["review-notes.txt", notes]],
+    );
+    // Nothing about the first candidate can be reviewed, decided or integrated.
+    await assert.rejects(
+      flow.decide(first, "approve"),
+      /eligible review|incomplete/,
+    );
+    await assert.rejects(flow.revise(), /incomplete/);
+    assert.equal((await flow.reviewCandidate()).review, "pass");
+    assert.deepEqual(await flow.reviewedPin(), second);
+    await assert.rejects(flow.decide(first, "approve"), /eligible review/);
+    await assert.rejects(flow.revise(), /reviewed as needing changes/);
+    await flow.decide(second, "approve");
+    assert.equal(await flow.integrate(), "completed");
+    assert.equal(await git.head(), second.candidate);
 
-  const events = await journal.read();
-  const requested = events.find((event) => event.kind === "revision.requested");
-  assert.deepEqual(requested && { ...requested, at: undefined }, {
-    kind: "revision.requested",
-    round: "1",
-    from: first.digest,
-    notes: sha256(notes),
-    at: undefined,
-  });
-  assert.equal(
-    Buffer.from(await journal.readNote(sha256(notes))).toString(),
-    notes,
-  );
-  // The notes are stored as a private file; the journal keeps only digests.
-  for (const name of await readdir(journalDir))
-    if (!name.startsWith("note-"))
-      assert.doesNotMatch(
-        await readFile(join(journalDir, name), "utf8"),
-        /fixture-private-note/,
-      );
-});
+    const events = await journal.read();
+    const requested = events.find(
+      (event) => event.kind === "revision.requested",
+    );
+    assert.deepEqual(requested && { ...requested, at: undefined }, {
+      kind: "revision.requested",
+      round: "1",
+      from: first.digest,
+      notes: sha256(notes),
+      at: undefined,
+    });
+    assert.equal(
+      Buffer.from(await journal.readNote(sha256(notes))).toString(),
+      notes,
+    );
+    // The notes are stored as a private file; the journal keeps only digests.
+    for (const name of await readdir(journalDir))
+      if (!name.startsWith("note-"))
+        assert.doesNotMatch(
+          await readFile(join(journalDir, name), "utf8"),
+          /fixture-private-note/,
+        );
+  },
+);
 
 test(
   "a concern can be revised without forwarding its diagnostic note, and revisions are capped",
-  { timeout: 30_000 },
+  gitTestTimeout,
   async (t) => {
     const reviews = Array.from({ length: MAX_REVISIONS + 1 }, (_, index) =>
       index === 0 ? "not json" : '{"review":"revise"}',
@@ -236,137 +243,157 @@ test(
   },
 );
 
-test("malformed or oversized review notes are a concern with a host diagnostic note", async (t) => {
-  for (const response of [
-    JSON.stringify({ review: "revise", notes: "x".repeat(3000) }),
-    JSON.stringify({ review: "revise", notes: 7 }),
-    JSON.stringify({ review: "pass", notes, extra: true }),
-  ]) {
-    const { flow, journal } = await fixture(t, [response]);
-    await flow.prepareCandidate();
-    assert.equal((await flow.reviewCandidate()).review, "concern");
-    const noted = (await journal.read()).filter(
-      (event) => event.kind === "review.noted",
-    );
-    assert.equal(noted.length, 1);
-    assert.equal(
-      Buffer.from(await journal.readNote(noted[0]!.notes)).toString(),
-      "Reviewer answer was not valid review JSON.",
-    );
-  }
-});
+test(
+  "malformed or oversized review notes are a concern with a host diagnostic note",
+  gitTestTimeout,
+  async (t) => {
+    for (const response of [
+      JSON.stringify({ review: "revise", notes: "x".repeat(3000) }),
+      JSON.stringify({ review: "revise", notes: 7 }),
+      JSON.stringify({ review: "pass", notes, extra: true }),
+    ]) {
+      const { flow, journal } = await fixture(t, [response]);
+      await flow.prepareCandidate();
+      assert.equal((await flow.reviewCandidate()).review, "concern");
+      const noted = (await journal.read()).filter(
+        (event) => event.kind === "review.noted",
+      );
+      assert.equal(noted.length, 1);
+      assert.equal(
+        Buffer.from(await journal.readNote(noted[0]!.notes)).toString(),
+        "Reviewer answer was not valid review JSON.",
+      );
+    }
+  },
+);
 
-test("concurrent revisions start one Worker, and a missing note stops before any Worker", async (t) => {
-  const { flow, workers } = await fixture(t, [
-    JSON.stringify({ review: "revise", notes }),
-  ]);
-  await flow.prepareCandidate();
-  await flow.reviewCandidate();
-  const raced = await Promise.allSettled([flow.revise(), flow.revise()]);
-  assert.equal(
-    raced.filter((result) => result.status === "fulfilled").length,
-    1,
-  );
-  assert.equal(workers.length, 2);
-
-  const missing = await fixture(t, [
-    JSON.stringify({ review: "revise", notes }),
-  ]);
-  await missing.flow.prepareCandidate();
-  await missing.flow.reviewCandidate();
-  await rm(join(missing.journalDir, `note-${sha256(notes)}`));
-  await assert.rejects(missing.flow.revise());
-  assert.equal(missing.workers.length, 1);
-  // The revision request stays as the last event: uncertain, never retried.
-  assert.equal(
-    (await missing.journal.read()).at(-1)?.kind,
-    "revision.requested",
-  );
-  await assert.rejects(missing.flow.revise());
-  await assert.rejects(missing.flow.reviewCandidate());
-});
-
-test("verification keeps its strict response format", async (t) => {
-  const { flow, git, journal } = await fixture(
-    t,
-    [],
-    JSON.stringify({ review: "pass", notes }),
-  );
-  const pin = await flow.prepareCandidate();
-  await flow.reviewCandidate();
-  await flow.decide(pin, "approve");
-  assert.equal(await flow.integrate(), "denied");
-  assert.equal(await git.head(), pin.base);
-  const events = await journal.read();
-  assert.equal(
-    events.findLast((event) => event.kind === "verification.finished")?.kind ===
-      "verification.finished" &&
-      events.findLast((event) => event.kind === "verification.finished")
-        ?.review,
-    "concern",
-  );
-  assert.ok(!events.some((event) => event.kind === "review.noted"));
-});
-
-test("blank review notes mean a review without notes", async (t) => {
-  const { flow, journal } = await fixture(t, [
-    JSON.stringify({ review: "revise", notes: "  " }),
-  ]);
-  await flow.prepareCandidate();
-  assert.equal((await flow.reviewCandidate()).review, "revise");
-  assert.ok(
-    !(await journal.read()).some((event) => event.kind === "review.noted"),
-  );
-});
-
-test("provider egress reaches Worker and Reviewer VMs, never verification, and is audited", async (t) => {
-  const provider = {
-    host: "api.openai.com",
-    secretEnv: "AGENT_BOOTSTRAP_TOKEN",
-  };
-  const { flow, specs, journal, audit } = await fixture(
-    t,
-    [],
-    '{"review":"pass"}',
-    { workerSandbox: { provider }, reviewerSandbox: { provider } },
-  );
-  const pin = await flow.prepareCandidate();
-  await flow.reviewCandidate();
-  await flow.decide(pin, "approve");
-  assert.equal(await flow.integrate(), "completed");
-  const created = [...specs.values()];
-  assert.equal(created.length, 3);
-  // Worker, Reviewer, then verification.
-  assert.deepEqual(
-    created.map((spec) => spec.provider?.host ?? null),
-    ["api.openai.com", "api.openai.com", null],
-  );
-  assert.deepEqual(
-    created.map((spec) => Boolean(spec.egressGateway)),
-    [true, true, false],
-  );
-  const runs = (await journal.read()).flatMap((event) =>
-    "run" in event ? [event.run] : [],
-  );
-  const egress = (id: string) =>
-    audit
-      .read(id)
-      .filter((event) => event.operation === "provider.egress")
-      .map((event) => `${event.kind} ${event.outcome ?? ""}`.trim());
-  for (const run of runs.slice(0, 2))
-    assert.deepEqual(egress(run), [
-      "operation.requested",
-      "operation.allowed",
-      "operation.finished ok",
+test(
+  "concurrent revisions start one Worker, and a missing note stops before any Worker",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, workers } = await fixture(t, [
+      JSON.stringify({ review: "revise", notes }),
     ]);
-  assert.deepEqual(egress(runs.at(-1)!), []);
-  for (const [sandboxId, spec] of specs) {
-    const [binding] = audit.readExecution(spec.invocationId!).sandboxBindings;
-    assert.equal(binding?.sandboxId, sandboxId);
-    assert.equal(binding?.netRuleDigest, spec.expectedNetRuleDigest);
-    assert.equal(binding?.egressMode, spec.provider ? "gateway" : "none");
-  }
-});
+    await flow.prepareCandidate();
+    await flow.reviewCandidate();
+    const raced = await Promise.allSettled([flow.revise(), flow.revise()]);
+    assert.equal(
+      raced.filter((result) => result.status === "fulfilled").length,
+      1,
+    );
+    assert.equal(workers.length, 2);
+
+    const missing = await fixture(t, [
+      JSON.stringify({ review: "revise", notes }),
+    ]);
+    await missing.flow.prepareCandidate();
+    await missing.flow.reviewCandidate();
+    await rm(join(missing.journalDir, `note-${sha256(notes)}`));
+    await assert.rejects(missing.flow.revise());
+    assert.equal(missing.workers.length, 1);
+    // The revision request stays as the last event: uncertain, never retried.
+    assert.equal(
+      (await missing.journal.read()).at(-1)?.kind,
+      "revision.requested",
+    );
+    await assert.rejects(missing.flow.revise());
+    await assert.rejects(missing.flow.reviewCandidate());
+  },
+);
+
+test(
+  "verification keeps its strict response format",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, git, journal } = await fixture(
+      t,
+      [],
+      JSON.stringify({ review: "pass", notes }),
+    );
+    const pin = await flow.prepareCandidate();
+    await flow.reviewCandidate();
+    await flow.decide(pin, "approve");
+    assert.equal(await flow.integrate(), "denied");
+    assert.equal(await git.head(), pin.base);
+    const events = await journal.read();
+    assert.equal(
+      events.findLast((event) => event.kind === "verification.finished")
+        ?.kind === "verification.finished" &&
+        events.findLast((event) => event.kind === "verification.finished")
+          ?.review,
+      "concern",
+    );
+    assert.ok(!events.some((event) => event.kind === "review.noted"));
+  },
+);
+
+test(
+  "blank review notes mean a review without notes",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, journal } = await fixture(t, [
+      JSON.stringify({ review: "revise", notes: "  " }),
+    ]);
+    await flow.prepareCandidate();
+    assert.equal((await flow.reviewCandidate()).review, "revise");
+    assert.ok(
+      !(await journal.read()).some((event) => event.kind === "review.noted"),
+    );
+  },
+);
+
+test(
+  "provider egress reaches Worker and Reviewer VMs, never verification, and is audited",
+  gitTestTimeout,
+  async (t) => {
+    const provider = {
+      host: "api.openai.com",
+      secretEnv: "AGENT_BOOTSTRAP_TOKEN",
+    };
+    const { flow, specs, journal, audit } = await fixture(
+      t,
+      [],
+      '{"review":"pass"}',
+      { workerSandbox: { provider }, reviewerSandbox: { provider } },
+    );
+    const pin = await flow.prepareCandidate();
+    await flow.reviewCandidate();
+    await flow.decide(pin, "approve");
+    assert.equal(await flow.integrate(), "completed");
+    const created = [...specs.values()];
+    assert.equal(created.length, 3);
+    // Worker, Reviewer, then verification.
+    assert.deepEqual(
+      created.map((spec) => spec.provider?.host ?? null),
+      ["api.openai.com", "api.openai.com", null],
+    );
+    assert.deepEqual(
+      created.map((spec) => Boolean(spec.egressGateway)),
+      [true, true, false],
+    );
+    const runs = (await journal.read()).flatMap((event) =>
+      "run" in event ? [event.run] : [],
+    );
+    const egress = (id: string) =>
+      audit
+        .read(id)
+        .filter((event) => event.operation === "provider.egress")
+        .map((event) => `${event.kind} ${event.outcome ?? ""}`.trim());
+    for (const run of runs.slice(0, 2))
+      assert.deepEqual(egress(run), [
+        "operation.requested",
+        "operation.allowed",
+        "operation.finished ok",
+      ]);
+    assert.deepEqual(egress(runs.at(-1)!), []);
+    for (const [sandboxId, spec] of specs) {
+      const [binding] = audit.readExecution(spec.invocationId!).sandboxBindings;
+      assert.equal(binding?.sandboxId, sandboxId);
+      assert.equal(binding?.netRuleDigest, spec.expectedNetRuleDigest);
+      assert.equal(binding?.egressMode, spec.provider ? "gateway" : "none");
+    }
+  },
+);
 
 const suite = [
   { path: "suite/test.sh", bytes: Buffer.from("echo one\n") },
@@ -376,59 +403,67 @@ const verifier = { argv: ["verify"], timeoutMs: 123 };
 const paths = (spec?: SandboxSpec) =>
   spec?.readOnlyFiles?.map((file) => file.path);
 
-test("suite and profile reach Worker (both rounds) and verification, never the Reviewer", async (t) => {
-  const { flow, specs, git } = await fixture(
-    t,
-    [JSON.stringify({ review: "revise", notes }), '{"review":"pass"}'],
-    '{"review":"pass"}',
-    { verification: { command: verifier, profile: "db", suite } },
-  );
-  await flow.prepareCandidate();
-  await flow.reviewCandidate();
-  const second = await flow.revise();
-  await flow.reviewCandidate();
-  await flow.decide(second, "approve");
-  assert.equal(await flow.integrate(), "completed");
-  assert.equal(await git.head(), second.candidate);
-  // Worker, Reviewer, Worker, Reviewer, verification.
-  const all = [...specs.values()];
-  assert.equal(all.length, 5);
-  const [w1, r1, w2, r2, v] = all;
-  assert.deepEqual(paths(w1), ["suite/suite/test.sh", "suite/data.txt"]);
-  assert.deepEqual(paths(w2), [
-    "review-notes.txt",
-    "suite/suite/test.sh",
-    "suite/data.txt",
-  ]);
-  assert.deepEqual(paths(v), [
-    "candidate.diff",
-    "candidate.source",
-    "suite/suite/test.sh",
-    "suite/data.txt",
-  ]);
-  assert.equal(
-    Buffer.from(v!.readOnlyFiles![2]!.bytes).toString(),
-    "echo one\n",
-  );
-  assert.equal(w1?.profile, "db");
-  assert.equal(w2?.profile, "db");
-  assert.equal(v?.profile, "db");
-  for (const r of [r1, r2]) {
-    assert.deepEqual(paths(r), ["candidate.diff", "candidate.source"]);
-    assert.ok(r?.profile === undefined || r.profile === "base");
-  }
-});
+test(
+  "suite and profile reach Worker (both rounds) and verification, never the Reviewer",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, specs, git } = await fixture(
+      t,
+      [JSON.stringify({ review: "revise", notes }), '{"review":"pass"}'],
+      '{"review":"pass"}',
+      { verification: { command: verifier, profile: "db", suite } },
+    );
+    await flow.prepareCandidate();
+    await flow.reviewCandidate();
+    const second = await flow.revise();
+    await flow.reviewCandidate();
+    await flow.decide(second, "approve");
+    assert.equal(await flow.integrate(), "completed");
+    assert.equal(await git.head(), second.candidate);
+    // Worker, Reviewer, Worker, Reviewer, verification.
+    const all = [...specs.values()];
+    assert.equal(all.length, 5);
+    const [w1, r1, w2, r2, v] = all;
+    assert.deepEqual(paths(w1), ["suite/suite/test.sh", "suite/data.txt"]);
+    assert.deepEqual(paths(w2), [
+      "review-notes.txt",
+      "suite/suite/test.sh",
+      "suite/data.txt",
+    ]);
+    assert.deepEqual(paths(v), [
+      "candidate.diff",
+      "candidate.source",
+      "suite/suite/test.sh",
+      "suite/data.txt",
+    ]);
+    assert.equal(
+      Buffer.from(v!.readOnlyFiles![2]!.bytes).toString(),
+      "echo one\n",
+    );
+    assert.equal(w1?.profile, "db");
+    assert.equal(w2?.profile, "db");
+    assert.equal(v?.profile, "db");
+    for (const r of [r1, r2]) {
+      assert.deepEqual(paths(r), ["candidate.diff", "candidate.source"]);
+      assert.ok(r?.profile === undefined || r.profile === "base");
+    }
+  },
+);
 
-test("workerSandbox.profile overrides the verification profile for the Worker", async (t) => {
-  const { flow, specs } = await fixture(t, [], '{"review":"pass"}', {
-    workerSandbox: { profile: "base" },
-    verification: { command: verifier, profile: "db" },
-  });
-  await flow.prepareCandidate();
-  assert.equal([...specs.values()][0]?.profile, "base");
-});
+test(
+  "workerSandbox.profile overrides the verification profile for the Worker",
+  gitTestTimeout,
+  async (t) => {
+    const { flow, specs } = await fixture(t, [], '{"review":"pass"}', {
+      workerSandbox: { profile: "base" },
+      verification: { command: verifier, profile: "db" },
+    });
+    await flow.prepareCandidate();
+    assert.equal([...specs.values()][0]?.profile, "base");
+  },
+);
 
-test("no suite and no profile send no extras", async (t) => {
+test("no suite and no profile send no extras", gitTestTimeout, async (t) => {
   const { flow, specs } = await fixture(t, []);
   const pin = await flow.prepareCandidate();
   await flow.reviewCandidate();
@@ -442,61 +477,71 @@ test("no suite and no profile send no extras", async (t) => {
   assert.deepEqual(paths(v), ["candidate.diff", "candidate.source"]);
 });
 
-test("an invalid suite is rejected by the constructor", async (t) => {
-  const bytes = new Uint8Array(1);
-  const bad = [
-    [{ path: "../x", bytes }],
-    [{ path: "/x", bytes }],
-    [{ path: "a//b", bytes }],
-    [
-      { path: "a", bytes },
-      { path: "a", bytes },
-    ],
-    Array.from({ length: 33 }, (_, i) => ({ path: `f${i}`, bytes })),
-    [{ path: "big", bytes: new Uint8Array(256 * 1024 + 1) }],
-    Array.from({ length: 3 }, (_, i) => ({
-      path: `part${i}`,
-      bytes: new Uint8Array(200 * 1024),
-    })),
-  ];
-  for (const files of bad)
-    await assert.rejects(
-      fixture(t, [], "", { verification: { command: verifier, suite: files } }),
-      /Invalid verification suite/,
-    );
-});
+test(
+  "an invalid suite is rejected by the constructor",
+  gitTestTimeout,
+  async (t) => {
+    const bytes = new Uint8Array(1);
+    const bad = [
+      [{ path: "../x", bytes }],
+      [{ path: "/x", bytes }],
+      [{ path: "a//b", bytes }],
+      [
+        { path: "a", bytes },
+        { path: "a", bytes },
+      ],
+      Array.from({ length: 33 }, (_, i) => ({ path: `f${i}`, bytes })),
+      [{ path: "big", bytes: new Uint8Array(256 * 1024 + 1) }],
+      Array.from({ length: 3 }, (_, i) => ({
+        path: `part${i}`,
+        bytes: new Uint8Array(200 * 1024),
+      })),
+    ];
+    for (const files of bad)
+      await assert.rejects(
+        fixture(t, [], "", {
+          verification: { command: verifier, suite: files },
+        }),
+        /Invalid verification suite/,
+      );
+  },
+);
 
-test("changing the suite or profile invalidates earlier approvals", async (t) => {
-  const first = await fixture(t, [], '{"review":"pass"}', {
-    verification: { command: verifier, suite },
-  });
-  const pin = await first.flow.prepare();
-  const make = (
-    verification: (typeof suite)[number][] | undefined,
-    profile?: ProfileName,
-  ) =>
-    new ReviewedIntegration(first.git, first.host, first.journal, {
-      path: "hello.txt",
-      worker: { argv: ["worker"], timeoutMs: 123 },
-      reviewer: { argv: ["reviewer"], timeoutMs: 123 },
-      verification: {
-        command: verifier,
-        ...(profile ? { profile } : {}),
-        ...(verification ? { suite: verification } : {}),
-      },
+test(
+  "changing the suite or profile invalidates earlier approvals",
+  gitTestTimeout,
+  async (t) => {
+    const first = await fixture(t, [], '{"review":"pass"}', {
+      verification: { command: verifier, suite },
     });
-  const edited = [
-    { ...suite[0]!, bytes: Buffer.from("echo two\n") },
-    suite[1]!,
-  ];
-  for (const other of [make(edited), make(suite, "db"), make(undefined)]) {
-    await assert.rejects(other.decide(pin, "approve"), /incomplete/);
-    assert.equal(await other.reviewedPin(), null);
-  }
-  // An unchanged verifier, and an explicit "base", still match.
-  assert.equal((await make(suite).reviewedPin())?.digest, pin.digest);
-  await make(suite).decide(pin, "approve");
-});
+    const pin = await first.flow.prepare();
+    const make = (
+      verification: (typeof suite)[number][] | undefined,
+      profile?: ProfileName,
+    ) =>
+      new ReviewedIntegration(first.git, first.host, first.journal, {
+        path: "hello.txt",
+        worker: { argv: ["worker"], timeoutMs: 123 },
+        reviewer: { argv: ["reviewer"], timeoutMs: 123 },
+        verification: {
+          command: verifier,
+          ...(profile ? { profile } : {}),
+          ...(verification ? { suite: verification } : {}),
+        },
+      });
+    const edited = [
+      { ...suite[0]!, bytes: Buffer.from("echo two\n") },
+      suite[1]!,
+    ];
+    for (const other of [make(edited), make(suite, "db"), make(undefined)]) {
+      await assert.rejects(other.decide(pin, "approve"), /incomplete/);
+      assert.equal(await other.reviewedPin(), null);
+    }
+    // An unchanged verifier, and an explicit "base", still match.
+    assert.equal((await make(suite).reviewedPin())?.digest, pin.digest);
+    await make(suite).decide(pin, "approve");
+  },
+);
 
 async function verificationOutcome(
   t: Parameters<typeof fixture>[0],
@@ -514,20 +559,24 @@ async function verificationOutcome(
   return { result, finished: finished as Record<string, unknown> };
 }
 
-test("verification test counts reach the journal, never failure names", async (t) => {
-  // One end-to-end run; output shapes are covered by the unit test below.
-  const revise = await verificationOutcome(
-    t,
-    JSON.stringify({
-      review: "revise",
-      tests: { passed: 1, failed: 2, failures: ["a b", "c"] },
-    }),
-  );
-  assert.equal(revise.result, "denied");
-  assert.equal(revise.finished.review, "revise");
-  assert.deepEqual(revise.finished.tests, { passed: 1, failed: 2 });
-  assert.ok(!JSON.stringify(revise.finished).includes("a b"));
-});
+test(
+  "verification test counts reach the journal, never failure names",
+  gitTestTimeout,
+  async (t) => {
+    // One end-to-end run; output shapes are covered by the unit test below.
+    const revise = await verificationOutcome(
+      t,
+      JSON.stringify({
+        review: "revise",
+        tests: { passed: 1, failed: 2, failures: ["a b", "c"] },
+      }),
+    );
+    assert.equal(revise.result, "denied");
+    assert.equal(revise.finished.review, "revise");
+    assert.deepEqual(revise.finished.tests, { passed: 1, failed: 2 });
+    assert.ok(!JSON.stringify(revise.finished).includes("a b"));
+  },
+);
 
 test("verification output shapes are strict", () => {
   const judge = (text: string) =>
