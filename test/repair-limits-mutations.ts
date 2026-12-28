@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 import {
   mutationHarnessTimeoutMs,
   throwIfMutationHarnessTimedOut,
@@ -30,6 +32,35 @@ type RuleMutation = readonly [
   pattern: string,
 ];
 
+const source = ts.createSourceFile(
+  model,
+  readFileSync(model, "utf8"),
+  ts.ScriptTarget.Latest,
+  true,
+);
+const actionLimit = source.statements
+  .filter(ts.isFunctionDeclaration)
+  .find(({ name }) => name?.text === "repairActionLimit");
+const limitReturn = actionLimit?.body?.statements[0];
+assert.ok(limitReturn && ts.isReturnStatement(limitReturn));
+assert.ok(limitReturn.expression);
+const actionCases = enumMatchCaseMutations(limitReturn.expression);
+
+function actionLimitMutation(
+  kind: string,
+  limit: number,
+  pattern: string,
+): RuleMutation {
+  const arm = actionCases.find(({ label }) => label === `case '${kind}'`);
+  assert.ok(arm, kind);
+  return [
+    "repairActionLimit",
+    arm.node.getText(),
+    arm.replaceResult(String(limit)),
+    pattern,
+  ];
+}
+
 const rules: RuleMutation[] = [
   ...[3, 5].map((limit): RuleMutation => [
     "maxTaskRepairs",
@@ -37,24 +68,22 @@ const rules: RuleMutation[] = [
     `return ${limit};`,
     taskLimitTest,
   ]),
-  [
-    "repairActionLimit",
-    "case 'RetryStage': return maxTaskRepairs();",
-    "case 'RetryStage': return 2;",
-    retryLimitTest,
-  ],
-  ...[
-    ["ResumeTask", "resume-task"],
-    ["RestartTaskVm", "restart-task-vm"],
-    ["ReleaseSlot", "release-slot"],
-    ["RestartWorkplaceComponent", "restart-workplace-component"],
-  ].flatMap(([kind, action]) =>
-    [1, 3].map((limit): RuleMutation => [
-      "repairActionLimit",
-      `case '${kind}': return 2;`,
-      `case '${kind}': return ${limit};`,
-      `Repair stops repeated failures of ${action}`,
-    ]),
+  actionLimitMutation("RetryStage", 2, retryLimitTest),
+  ...(
+    [
+      ["ResumeTask", "resume-task"],
+      ["RestartTaskVm", "restart-task-vm"],
+      ["ReleaseSlot", "release-slot"],
+      ["RestartWorkplaceComponent", "restart-workplace-component"],
+    ] as const
+  ).flatMap(([kind, action]) =>
+    [1, 3].map((limit) =>
+      actionLimitMutation(
+        kind,
+        limit,
+        `Repair stops repeated failures of ${action}`,
+      ),
+    ),
   ),
   [
     "repairableTaskStage",

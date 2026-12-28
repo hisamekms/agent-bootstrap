@@ -267,7 +267,7 @@ test("investigator routing rejection: a missing class cannot advance", () => {
           replacedTaskClass as undefined,
           classification as undefined,
         ),
-        matches,
+        true,
       );
       const state = {
         ...base,

@@ -6,7 +6,7 @@ import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 test("each grouped enum case can change without changing the other cases", () => {
   const tree = ts.createSourceFile(
     "match.ts",
-    "(() => { switch (value as E) { case 'A': case 'B': case 'C': return true; case 'D': return false; } })()",
+    "(() => { const $1 = value as E; switch ($1) { case 'A': case 'B': case 'C': return true; case 'D': return false; default: return $unexpectedMatch('E', $1); } })()",
     ts.ScriptTarget.Latest,
     true,
   );
@@ -14,7 +14,11 @@ test("each grouped enum case can change without changing the other cases", () =>
   assert.ok(statement && ts.isExpressionStatement(statement));
   const mutations = enumMatchCaseMutations(statement.expression);
   assert.deepEqual(
-    mutations.map(({ label, replacement }) => [label, replacement]),
+    mutations.map(({ label, replacement }) => {
+      const fallback = " default: return $unexpectedMatch('E', $1); }";
+      assert.ok(replacement.endsWith(fallback));
+      return [label, replacement.slice(0, -fallback.length) + " }"];
+    }),
     [
       [
         "case 'A'",

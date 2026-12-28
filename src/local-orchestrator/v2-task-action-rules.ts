@@ -2,6 +2,7 @@
 import {
   checkHoldCode,
   checkRequestCommitMatches,
+  isTaskAction,
   plannerOverturnDecision,
   resumableTaskActionHold,
   runningTaskActionHostCheck,
@@ -35,6 +36,11 @@ const modelActions = {
 } as const satisfies Record<string, TaskAction>;
 
 export type V2TaskAction = keyof typeof modelActions;
+
+function modelTaskAction(action: V2TaskAction) {
+  const value = typeof action === "string" ? modelActions[action] : undefined;
+  return isTaskAction(value) ? value : undefined;
+}
 
 const modelStages = {
   plan: "Plan",
@@ -100,7 +106,10 @@ export function runningV2HostCheckError(job: TaskActionHostCheck) {
 type ActionState = Pick<V2Task, "stage" | "holdReason" | "revision">;
 
 export function v2TaskActionBlockedByGoalDiscard(action: V2TaskAction) {
-  return taskActionBlockedByGoalDiscard(modelActions[action]);
+  const modelAction = modelTaskAction(action);
+  return (
+    modelAction !== undefined && taskActionBlockedByGoalDiscard(modelAction)
+  );
 }
 
 export function v2TaskActionStateError(
@@ -112,6 +121,8 @@ export function v2TaskActionStateError(
     hostCheckPresent: boolean;
   },
 ) {
+  const modelAction = modelTaskAction(action);
+  if (modelAction === undefined) return actionErrors.InvalidTransition;
   const { state, revision, goalDiscarding, hostCheckPresent } = facts;
   const revisionMatches =
     state != null &&
@@ -120,7 +131,7 @@ export function v2TaskActionStateError(
     state.revision === revision;
   return actionErrors[
     taskActionStateDecision(
-      modelActions[action],
+      modelAction,
       modelTaskState(state),
       revisionMatches,
       goalDiscarding,
@@ -198,11 +209,13 @@ export function resumableV2Hold(
 }
 
 export function v2TaskActionDecision(action: V2TaskAction, facts: ActionFacts) {
+  const modelAction = modelTaskAction(action);
+  if (modelAction === undefined) return actionErrors.InvalidTransition;
   const { prNumber } = facts.state;
   const hasPr =
     prNumber !== null && Number.isSafeInteger(prNumber) && prNumber > 0;
   return taskActionAllowed(
-    modelActions[action],
+    modelAction,
     modelTaskState(facts.state),
     hasPr,
     facts.publishReady,

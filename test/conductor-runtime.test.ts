@@ -8061,6 +8061,7 @@ for (const corrupt of [
   "retry-time",
   "deadline",
   "evidence",
+  "condition-kind",
   "attempt",
   "resume-flag",
 ] as const) {
@@ -8087,6 +8088,11 @@ for (const corrupt of [
               ...dueCondition,
               ...(corrupt === "retry-time" && { retryAtMs: null }),
               ...(corrupt === "evidence" && { hostResponseId: " " }),
+              ...(corrupt === "condition-kind" && {
+                kind: "future-condition",
+                outageEventId: "future-outage",
+                recovered: true,
+              }),
             },
           },
         },
@@ -10492,7 +10498,7 @@ for (const limit of ["attempts", "elapsed-time", "stage"] as const) {
 
 test("unknown holds are boundary stops and recovery audit failure prevents the retry", async () => {
   let now = Date.parse(at);
-  using unknown = fixture();
+  using unknown = fixture({ goalConcurrency: 2 });
   unknown.store.transitionV2Task(unknown.taskId, 0, {
     stage: "plan",
     reason: "new-code",
@@ -10503,7 +10509,12 @@ test("unknown holds are boundary stops and recovery audit failure prevents the r
     code: "unknown-stop",
     originalCode: "new-code",
   });
-  assert.equal(await unknown.conductor().tick(), false);
+  const conductor = unknown.conductor();
+  assert.equal(await conductor.tick(), false);
+  const sibling = registerFixtureTask(unknown, unknown.goalId, "Healthy Task");
+  assert.equal(await conductor.tick(), true);
+  assert.equal(unknown.store.v2Task(sibling)?.stage, "implement");
+  assert.equal(unknown.stage().holdReason, "new-code");
 
   using f = fixture({
     clock: () => now,
@@ -13702,6 +13713,7 @@ test("collision rebuild from a previous attempt does not delay the Worker", asyn
 for (const [subject, action] of [
   ["task", "resume"],
   ["goal", "rebuild"],
+  ["task", "future-rebuild"],
 ] as const) {
   test(`collision rebuild does not start from a ${subject} ${action} record`, async () => {
     using f = fixture();

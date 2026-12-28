@@ -10,7 +10,11 @@ import {
 } from "./mutation-harness-timeout.ts";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
+import {
+  enumMatchCaseMutations,
+  generatedMatchBody,
+  withoutParens,
+} from "./enum-match-mutation-cases.ts";
 
 declare const Bun: {
   plugin(options: {
@@ -47,9 +51,23 @@ function logicalExpression(node: ts.Expression) {
     return node;
 }
 
-function withoutParens(node: ts.Expression) {
-  while (ts.isParenthesizedExpression(node)) node = node.expression;
-  return node;
+function matchArmWithFalseFallback(node: ts.Expression) {
+  const statement = generatedMatchBody(node);
+  if (!statement || !ts.isReturnStatement(statement) || !statement.expression)
+    return;
+  const arm = withoutParens(statement.expression);
+  if (!ts.isConditionalExpression(arm)) return;
+  let fallback = withoutParens(arm.whenFalse);
+  while (ts.isConditionalExpression(fallback)) {
+    if (withoutParens(fallback.whenTrue).kind !== ts.SyntaxKind.FalseKeyword)
+      return;
+    fallback = withoutParens(fallback.whenFalse);
+  }
+  if (
+    ts.isCallExpression(fallback) &&
+    fallback.expression.getText(tree) === "$unexpectedMatch"
+  )
+    return arm.whenTrue;
 }
 
 type Condition = {
@@ -94,6 +112,13 @@ function* conditions(
           };
       }
     }
+    return;
+  }
+  // 旧版では Held の判定を外すと false に落ちた。新版でも同じ変異を
+  // 作るため、Held の結果だけを false にして未知タグの例外を残す。
+  const matchArm = matchArmWithFalseFallback(node);
+  if (matchArm) {
+    yield { node: matchArm, replacement: false };
     return;
   }
   const logical = logicalExpression(node);

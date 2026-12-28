@@ -174,6 +174,7 @@ type TaskFlowSnapshot = {
 };
 
 function restoreTaskDecisionFlow(state: TaskFlowSnapshot) {
+  if (!stages.includes(state.stage)) return null;
   return Workflow.restoreTaskFlow({
     id: decisionId,
     state: toModelStage[state.stage],
@@ -191,7 +192,9 @@ export function decideTaskFlowChange(
     unknown
   >,
 ) {
-  const result = run(restoreTaskDecisionFlow(state));
+  const flow = restoreTaskDecisionFlow(state);
+  if (!flow) return null;
+  const result = run(flow);
   if (!result.ok) return null;
   const { aggregate } = outcome(result.value);
   return {
@@ -206,7 +209,6 @@ export function decideStoredTaskFlowChange(
   run: Parameters<typeof decideTaskFlowChange>[1],
 ) {
   if (
-    !stages.includes(state.stage) ||
     !Number.isSafeInteger(state.roundTrips) ||
     state.roundTrips < 0 ||
     (state.holdReason !== null &&
@@ -223,6 +225,7 @@ export function decide(
   limits: { maxRetries: number },
 ): ConductorDecision {
   const flow = restoreTaskDecisionFlow(state);
+  if (!flow) throw new Error("invalid-transition");
   const result = decideEvent(flow, event, limits);
   if (!result.ok) throw new Error("invalid-transition");
   const { aggregate } = outcome(result.value);

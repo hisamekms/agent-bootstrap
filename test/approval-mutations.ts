@@ -39,8 +39,11 @@ function removeGuard(fn: string, rule: string) {
   };
 }
 
-function mutateFunction(fn: string, before: string, after: string) {
+function mutateFunction(fn: string, pattern: string | RegExp, after: string) {
   const body = modelFunction(fn).getText(tree);
+  const before =
+    typeof pattern === "string" ? pattern : body.match(pattern)?.[0];
+  assert.ok(before, fn + " " + pattern);
   assert.ok(body.includes(before), fn + " " + before);
   assert.equal(body.split(before).length, 2, fn + " " + before);
   return {
@@ -97,7 +100,7 @@ const modelPredicates = [
   ),
   mutateFunction(
     "mergeReviewDecisionAllowed",
-    "sameApprovalNumber(decision.goalRevision, policy.goalRevision)",
+    /sameApprovalNumber\(\$\d+\.goalRevision, policy\.goalRevision\)/,
     "true",
   ),
   mutateFunction(
