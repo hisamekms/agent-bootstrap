@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   resumableV2Hold,
   runningV2HostCheckError,
+  v2TaskActionBlockedByGoalDiscard,
   v2TaskActionDecision,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
@@ -521,6 +522,19 @@ test("Resume rejects an unknown Task stage even when its hold is resumable", () 
     }),
     false,
   );
+});
+
+test("an unknown Task action is rejected before the generated match", () => {
+  for (const value of ["future-action", "constructor", { toString: null }]) {
+    const action = value as V2TaskAction;
+    assert.equal(v2TaskActionBlockedByGoalDiscard(action), false);
+    assert.equal(v2TaskActionStateError(action, stateFacts), invalid);
+    assert.equal(
+      v2TaskActionStateError(action, { ...stateFacts, goalDiscarding: true }),
+      invalid,
+    );
+    assert.equal(v2TaskActionDecision(action, actionFacts), invalid);
+  }
 });
 
 test("review actions are unavailable before HumanReview and MergeQueue", () => {

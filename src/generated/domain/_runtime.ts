@@ -11,6 +11,25 @@ export interface Err<E> {
     readonly error: E;
 }
 
+const matchFailure = Symbol.for('domaintrail.unexpectedMatch');
+
+/** Identifies a failed match when a validation oracle needs to report it. */
+export function isUnexpectedMatch(error: unknown): error is Error {
+    return error instanceof Error && error.cause === matchFailure;
+}
+
+/** Reports the value left over after all declared match cases. */
+export function unexpectedMatch(type: string, subject: unknown, tag?: string): never {
+    const isObject = (value: unknown): value is object => value !== null && (typeof value === 'object' || typeof value === 'function');
+    const value: unknown = tag === undefined ? subject : isObject(subject) ? Reflect.get(subject, tag) : undefined;
+    const text = isObject(value) ? '<' + typeof value + '>' : String(value);
+    const shortened = text.length > 80 ? text.slice(0, 80) + '…' : text;
+    const received = typeof value === 'string' ? JSON.stringify(shortened) : shortened;
+    throw new Error('DomainTrail match over ' + (tag === undefined ? type : type + '.' + tag) + ' received ' + received, {
+        cause: matchFailure,
+    });
+}
+
 /** One independently observed contract violation in a model-based transition check. */
 export interface TransitionViolation {
     readonly id: string;
@@ -45,7 +64,7 @@ export function eventContractViolations(
     for (const contract of contracts) {
         if ((contract.from.length && (from === undefined || !contract.from.includes(from))) || (contract.to.length && !contract.to.includes(to))) continue;
         const value = events[contract.key];
-        const actual = Array.isArray(value) ? value.length : value === undefined ? 0 : 1;
+        const actual = Array.isArray(value) ? value.length : value == null ? 0 : 1;
         const violationSite = contract.site ?? site;
         if (actual < contract.lower || (contract.upper !== undefined && actual > contract.upper))
             violations.push({
@@ -61,7 +80,7 @@ export function eventContractViolations(
         const allowed = new Set(contracts.filter((contract) => (!contract.from.length || (from !== undefined && contract.from.includes(from))) && (!contract.to.length || contract.to.includes(to))).map((contract) => contract.key));
         const unexpectedSite = contracts[0]?.site ?? site;
         for (const [key, value] of Object.entries(events)) {
-            if (value !== undefined && !allowed.has(key))
+            if (value != null && !allowed.has(key))
                 violations.push({ id: key, kind: 'events', source: 'unexpected event ' + key, ...(unexpectedSite ? { site: unexpectedSite } : {}), expected: 'event is declared for this transition', actual: key });
         }
     }
@@ -106,7 +125,7 @@ export const eventList = <E extends object>(events: E): readonly EventOf<E>[] =>
         .sort()
         .flatMap((type) => {
             const v = (events as Record<string, unknown>)[type];
-            return v === undefined ? [] : Array.isArray(v) ? v : [v];
+            return v == null ? [] : Array.isArray(v) ? v : [v];
         }) as EventOf<E>[];
 
 declare const nothing: unique symbol;
@@ -442,8 +461,8 @@ export const fromAnyState = (availability: Availability, commands: object): obje
     );
 
 /** Whether two optional values are equal: both absent, or both present and equal by `same` (for generated checks). */
-export const sameOptional = <T>(a: T | undefined, b: T | undefined, same: (x: T, y: T) => boolean): boolean =>
-    a === undefined || b === undefined ? a === b : same(a, b);
+export const sameOptional = <T, U = T>(a: T | undefined, b: U | undefined, same: (x: T, y: U) => boolean): boolean =>
+    a == null ? b == null : b != null && same(a, b);
 
 /** Whether two lists are equal: the same length, and equal by `same` element by element (for generated checks). */
 export const sameList = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean): boolean =>
