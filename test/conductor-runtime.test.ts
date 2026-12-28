@@ -13700,6 +13700,67 @@ test("collision rebuild from a previous attempt does not delay the Worker", asyn
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
 });
 
+for (const [subject, action] of [
+  ["task", "resume"],
+  ["goal", "rebuild"],
+] as const) {
+  test(`collision rebuild does not start from a ${subject} ${action} record`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    await conductor.tick();
+    const implementing = f.stage();
+    assert.equal(implementing.stage, "implement");
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.operator-action", subject, f.taskId, {
+        action,
+        journalAttempt: implementing.journalAttempt,
+      }),
+    );
+
+    await conductor.tick();
+    assert.equal(f.stage().stage, "check");
+    assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  });
+}
+
+for (const [label, data] of [
+  ["rebuild false", { rebuild: false }],
+  ["rebuild missing", {}],
+] as const) {
+  test(`collision rebuild pins a fresh base after a base update with ${label}`, async () => {
+    const latest = "f".repeat(40);
+    let main = base;
+    using f = fixture({ currentMain: () => main });
+    const conductor = await implement(f);
+    const held = holdForDiagnosis(f, "collision-limit", f.taskId, {
+      collisions: 3,
+    });
+    const requested = f.store.operatorV2TaskAction(
+      f.taskId,
+      held.revision,
+      "rebuild",
+      "cli",
+    );
+    assert.ok(requested);
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.base-updated", "task", f.taskId, {
+        ...data,
+        base: requested.baseMainCommit,
+        journalAttempt: requested.journalAttempt,
+      }),
+    );
+    main = latest;
+
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "implement",
+      baseMainCommit: latest,
+      journalAttempt: requested.journalAttempt,
+    });
+    assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  });
+}
+
 test("collision rebuild evidence does not change how a held Check resumes", async () => {
   using f = fixture();
   await implement(f);

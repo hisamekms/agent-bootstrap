@@ -15499,7 +15499,7 @@ export function checkTaskStageRecord(taskStageRecord: TaskStageRecord): readonly
     return violated;
 }
 
-/** @see model/workflow/task-flow.dt:770 */
+/** @see model/workflow/task-flow.dt:772 */
 export type CollisionRebuildEvidence = 'None' | 'Requested' | 'Carried' | 'BasePinned';
 
 
@@ -16505,7 +16505,7 @@ export function interruptionLimitReached(interruptedInRound: number, lastReasonI
 
 /**
  * @returns implementing && match (latest) { None => false, Requested => true, Carried => true, BasePinned => false }
- * @see model/workflow/task-flow.dt:772
+ * @see model/workflow/task-flow.dt:776
  */
 export function collisionRebuildPending(implementing: boolean, latest: CollisionRebuildEvidence): boolean {
     return (implementing && (() => { switch (latest as CollisionRebuildEvidence) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; } })());

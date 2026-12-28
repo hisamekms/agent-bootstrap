@@ -14,18 +14,51 @@ const records = [
   ["task.base-updated", { rebuild: true }],
   ["task.stage-changed", { from: "check", to: "implement" }],
 ] as const;
-const variants = records.flatMap(([kind, data]) =>
-  [
-    journalAttempt,
-    journalAttempt - 1,
-    undefined,
-    null,
-    String(journalAttempt),
-  ].map((attempt) => ({
+const extraRecords = [
+  ["task.operator-action", { action: "resume" }],
+  ["task.base-updated", { rebuild: false }],
+  ["task.base-updated", {}],
+] as const;
+const variants = [
+  ...records.flatMap(([kind, data]) =>
+    [
+      journalAttempt,
+      journalAttempt - 1,
+      undefined,
+      null,
+      String(journalAttempt),
+    ].map((attempt) => ({
+      subjectKind: "task",
+      subjectId: taskId,
+      kind,
+      data: JSON.stringify({ ...data, journalAttempt: attempt }),
+    })),
+  ),
+  ...extraRecords.map(([kind, data]) => ({
+    subjectKind: "task",
+    subjectId: taskId,
     kind,
-    data: JSON.stringify({ ...data, journalAttempt: attempt }),
+    data: JSON.stringify({ ...data, journalAttempt }),
   })),
-);
+  // JSON.stringify では 2.0 が 2 になるため、記録上の表記をそのまま渡す。
+  ...["2.0", "2.5"].map((attempt) => ({
+    subjectKind: "task",
+    subjectId: taskId,
+    kind: "task.operator-action",
+    data: `{"action":"rebuild","journalAttempt":${attempt}}`,
+  })),
+  ...(
+    [
+      ["goal", taskId],
+      ["task", "other-task"],
+    ] as const
+  ).map(([subjectKind, subjectId]) => ({
+    subjectKind,
+    subjectId,
+    kind: "task.operator-action",
+    data: JSON.stringify({ action: "rebuild", journalAttempt }),
+  })),
+];
 
 type Event = (typeof variants)[number];
 
@@ -52,14 +85,15 @@ test(
       subject_kind TEXT, subject_id TEXT, kind TEXT, data TEXT CHECK (json_valid(data))
     ) STRICT`);
       const clear = db.query("DELETE FROM events");
-      const insert = db.query("INSERT INTO events VALUES ('task', ?, ?, ?)");
+      const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
       let comparisons = 0;
       let differences = 0;
       let firstDifference: unknown;
       db.transaction(() => {
         for (const history of histories(4)) {
           clear.run();
-          for (const { kind, data } of history) insert.run(taskId, kind, data);
+          for (const { subjectKind, subjectId, kind, data } of history)
+            insert.run(subjectKind, subjectId, kind, data);
           for (const stage of stages) {
             const state = { taskId, stage, journalAttempt };
             const previous = previousPending(db, state);
@@ -75,7 +109,7 @@ test(
       console.log(
         `作り直し未了の比較 ${comparisons} 件、差分 ${differences} 件`,
       );
-      assert.equal(comparisons, 1_347_368);
+      assert.equal(comparisons, 4_415_048);
       assert.equal(differences, 0, JSON.stringify(firstDifference));
     } finally {
       db.close();

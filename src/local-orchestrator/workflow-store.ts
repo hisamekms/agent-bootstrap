@@ -2635,18 +2635,19 @@ export function v2BaseFenced(
 
 export const cleanRebasePriorityThreshold = 3;
 
-const collisionRebuildEvidence = {
-  "task.operator-action": "Requested",
-  "task.collision-rebuild-carried": "Carried",
-  "task.base-updated": "BasePinned",
-} as const satisfies Record<string, CollisionRebuildEvidence>;
+const collisionRebuildEvidence = new Map<string, CollisionRebuildEvidence>([
+  ["task.operator-action", "Requested"],
+  ["task.collision-rebuild-carried", "Carried"],
+  ["task.base-updated", "BasePinned"],
+]);
 
+// Bind the request to its current attempt until the Conductor pins a fresh base.
 export function v2CollisionRebuildPending(
   db: Connection,
   state: Pick<V2Task, "stage" | "taskId" | "journalAttempt">,
 ) {
   const event = db
-    .query<{ kind: keyof typeof collisionRebuildEvidence }>(
+    .query<{ kind: string }>(
       `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?1
         AND json_extract(data, '$.journalAttempt') = ?2 AND (
           (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
@@ -2656,7 +2657,7 @@ export function v2CollisionRebuildPending(
         ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.journalAttempt);
-  const latest = event ? collisionRebuildEvidence[event.kind] : "None";
+  const latest = (event && collisionRebuildEvidence.get(event.kind)) ?? "None";
   return collisionRebuildPending(state.stage === "implement", latest);
 }
 

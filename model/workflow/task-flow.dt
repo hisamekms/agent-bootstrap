@@ -767,8 +767,12 @@ context Workflow {
     implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
   }
 
+  // None は該当する記録なし、Requested は作り直しの要求、
+  // Carried は要求の持ち越し、BasePinned は新しい base の固定を表す。
   enum CollisionRebuildEvidence { None Requested Carried BasePinned }
 
+  // 今の試行番号に結び付く最新の記録で、実装段階の作り直しが未了かを判定する。
+  // 試行番号のない古い記録は該当せず、ほかに該当する記録がなければ None になる。
   function collisionRebuildPending(implementing: Bool, latest: CollisionRebuildEvidence): Bool {
     implementing && match (latest) {
       None => false,

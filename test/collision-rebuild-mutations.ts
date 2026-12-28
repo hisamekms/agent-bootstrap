@@ -43,6 +43,17 @@ const wiring = [
     "?2 IS NOT NULL",
   ],
   [
+    "作り直し以外の操作も要求とみなす",
+    " AND json_extract(data, '$.action') = 'rebuild'",
+    "",
+  ],
+  [
+    "作り直し以外の base 更新も固定とみなす",
+    " AND json_extract(data, '$.rebuild') = 1",
+    "",
+  ],
+  ["Task 以外の記録も読む", "subject_kind = 'task' AND ", ""],
+  [
     "要求を読まない",
     "(kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR",
     "",
