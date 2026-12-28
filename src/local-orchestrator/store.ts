@@ -124,7 +124,6 @@ import {
   goalCompletionHistorySchema,
   pendingPlannerAnswerCorrections,
   goalNoteArchiveSchema,
-  GOAL_NOTE_SCAN_LIMIT,
   holdForIncompletePlannerScan,
   idlePlanningGoals,
   latestPlannerInvocation,
@@ -362,6 +361,8 @@ import {
   journalAttemptLimitHold,
   legacyApprovalRulesMatch,
   plannerOverturnPendingHold,
+  plannerScanRetryDelayMs,
+  planningAdmission,
   questionAnswerCredentialHold,
   ruleApprovalRevisionChanged,
   taskRoundLimit,
@@ -6073,24 +6074,35 @@ ${text}`,
           }
         );
       });
-      if (!turn || turn.settled || turn.blocked) continue;
+      if (!turn) continue;
       const { scan, ...planning } = turn;
-      if (scan.length >= GOAL_NOTE_SCAN_LIMIT) {
-        // A store may already have reached the cap before the upgrade.
+      const scanAt = scan[0] && Date.parse(scan[0].at);
+      const admission = planningAdmission(
+        Boolean(turn.settled),
+        Boolean(turn.blocked),
+        turn.attempts,
+        scan.length,
+        Number.isNaN(scanAt),
+      );
+      if (admission === "Settled" || admission === "Blocked") continue;
+      if (admission === "ScanHold") {
         this.workflowWrite((db, audit) =>
           holdForIncompletePlannerScan(db, audit, id, turn.event),
         );
         continue;
       }
-      if (scan[0] && now < Date.parse(scan[0].at) + 30_000 * scan.length)
-        continue;
+      const retryAt =
+        scanAt === undefined
+          ? undefined
+          : scanAt + plannerScanRetryDelayMs(scan.length);
+      if (retryAt !== undefined && now < retryAt) continue;
       const goal = this.getGoal(id);
       if (!goal) continue;
       yield {
         goal,
         ...planning,
         scanFailures: scan.length,
-        retryAt: scan[0] && Date.parse(scan[0].at) + 30_000 * scan.length,
+        retryAt,
       };
     }
   }

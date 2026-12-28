@@ -32,6 +32,7 @@ import { ContractError, type TaskContent } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import { plannerActiveTasks } from "./workflow-store.ts";
 import type { ReadCurrentMain } from "./live-base.ts";
+import { plannerAttemptLimit } from "../generated/domain/Workflow.ts";
 
 export type GoalPlannerInput = {
   goalId: string;
@@ -129,7 +130,7 @@ export async function planGoal(
   };
 
   if (invalidBudget) return reject(null, "config-invalid", true);
-  if (turn.attempts >= 2) {
+  if (turn.attempts >= plannerAttemptLimit()) {
     reject(null, turn.reason ?? "planner-interrupted", true);
     return true;
   }
@@ -184,7 +185,12 @@ export async function planGoal(
   const handoffs = note.sections["findings-handoff"];
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   const fail = (reason: string, mismatch?: RejectionDetails) =>
-    reject(executionId, reason, turn.attempts === 1, mismatch);
+    reject(
+      executionId,
+      reason,
+      turn.attempts + 1 === plannerAttemptLimit(),
+      mismatch,
+    );
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
     if (store.v2Runtime || conductorExecution)
