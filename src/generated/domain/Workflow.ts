@@ -865,6 +865,9 @@ export const makeJournalAttempt: MakeJournalAttempt = (value) => {
     return err({ type: 'Workflow.InvalidJournalAttempt', value, invariant });
 };
 
+/** @see model/workflow/goal-planning.dt:16 */
+export type PlanningAdmission = 'Start' | 'Settled' | 'Blocked' | 'AttemptLimit' | 'ScanHold';
+
 /** @see model/workflow/goal-status.dt:2 */
 export type GoalStatus = 'Active' | 'Done' | 'Cancelled' | 'Unknown';
 
@@ -15817,6 +15820,46 @@ export function ruleApprovalRevisionChanged(ruleApproval: boolean, approvalRevis
  */
 export function carriesRuleMergeApproval(answerer: string, rule: string, hasReviewRun: boolean, savedPatch: string | undefined, patch: string | undefined, savedCheck: string | undefined, check: string | undefined, savedRules: string | undefined, rules: string, savedGoalRevision: number | undefined, goalRevision: number | undefined, method: string | undefined, tier: string, pinnedChecks: boolean, humanPathPolicyUnavailable: boolean, checksCurrent: boolean): boolean {
     return ((((((((((((((((answerer === 'rule') && (rule === 'ai-tier')) && hasReviewRun) && (savedPatch != null)) && !(savedPatch === '')) && sameApprovalText(savedPatch, patch)) && sameApprovalText(savedCheck, check)) && sameApprovalText(savedRules, rules)) && (savedGoalRevision != null)) && (savedGoalRevision >= 0)) && sameApprovalNumber(savedGoalRevision, goalRevision)) && approvalMergeMethodAllowed(method)) && (tier === 'ai-tier')) && pinnedChecks) && !(humanPathPolicyUnavailable)) && checksCurrent);
+}
+
+/**
+ * @returns 2
+ * @see model/workflow/goal-planning.dt:3
+ */
+export function plannerAttemptLimit(): number {
+    return 2;
+}
+
+/**
+ * @returns 3
+ * @see model/workflow/goal-planning.dt:7
+ */
+export function goalNoteScanLimit(): number {
+    return 3;
+}
+
+/**
+ * @returns 30000 * failures
+ * @see model/workflow/goal-planning.dt:10
+ */
+export function plannerScanRetryDelayMs(failures: number): number {
+    return (30000 * failures);
+}
+
+/**
+ * @returns ["credential-leak", "scan-incomplete"]
+ * @see model/workflow/goal-planning.dt:13
+ */
+export function goalBoundaryHoldReasons(): readonly [string, ...string[]] {
+    return ['credential-leak', 'scan-incomplete'];
+}
+
+/**
+ * @returns settled ? PlanningAdmission.Settled : blocked ? PlanningAdmission.Blocked : scanFailures >= goalNoteScanLimit() || invalidScanTime ? PlanningAdmission.ScanHold : attempts >= plannerAttemptLimit() ? PlanningAdmission.AttemptLimit : PlanningAdmission.Start
+ * @see model/workflow/goal-planning.dt:19
+ */
+export function planningAdmission(settled: boolean, blocked: boolean, attempts: number, scanFailures: number, invalidScanTime: boolean): PlanningAdmission {
+    return (settled ? 'Settled' : (blocked ? 'Blocked' : (((scanFailures >= goalNoteScanLimit()) || invalidScanTime) ? 'ScanHold' : ((attempts >= plannerAttemptLimit()) ? 'AttemptLimit' : 'Start'))));
 }
 
 /**
