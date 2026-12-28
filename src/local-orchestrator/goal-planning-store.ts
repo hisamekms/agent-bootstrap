@@ -19,6 +19,11 @@ import {
 } from "./credential-scan.ts";
 import { strictSources } from "./proposal-screening.ts";
 import { terminalStageList } from "./terminal-stages.ts";
+import {
+  goalBoundaryHoldReasons,
+  goalNoteScanLimit,
+  planningAdmission,
+} from "../generated/domain/Workflow.ts";
 
 function immutableRows(table: string, binding: string) {
   return `
@@ -478,6 +483,19 @@ export function goalNoteBoundaryHold(db: Connection, goalId: string) {
   return goalBoundaryHoldRecord(db, goalId)?.reason;
 }
 
+const boundaryHoldReasonList = goalBoundaryHoldReasons()
+  .map((reason) => `'${reason}'`)
+  .join(", ");
+
+function latestGoalBoundaryRecord(alias: string, goalId: string) {
+  return `
+    FROM events ${alias}
+    WHERE ${alias}.subject_kind = 'goal' AND ${alias}.subject_id = ${goalId}
+      AND (${alias}.kind = 'goal.boundary-hold-cleared' OR
+        (${alias}.kind = 'goal.v2-held' AND json_extract(${alias}.data, '$.reason') IN (${boundaryHoldReasonList})))
+    ORDER BY ${alias}.rowid DESC LIMIT 1`;
+}
+
 export function goalBoundaryHoldRecord(db: Connection, goalId: string) {
   return db
     .query<{
@@ -485,11 +503,8 @@ export function goalBoundaryHoldRecord(db: Connection, goalId: string) {
       reason: "credential-leak" | "scan-incomplete" | null;
     }>(
       `
-    SELECT id, CASE WHEN kind = 'goal.v2-held' THEN json_extract(data, '$.reason') END AS reason
-    FROM events WHERE subject_kind = 'goal' AND subject_id = ?
-      AND (kind = 'goal.boundary-hold-cleared' OR
-        (kind = 'goal.v2-held' AND json_extract(data, '$.reason') IN ('credential-leak', 'scan-incomplete')))
-    ORDER BY rowid DESC LIMIT 1
+    SELECT b.id, CASE WHEN b.kind = 'goal.v2-held' THEN json_extract(b.data, '$.reason') END AS reason
+    ${latestGoalBoundaryRecord("b", "?")}
   `,
     )
     .get(goalId);
@@ -512,20 +527,24 @@ export function latestPlannerInvocation(
     .get(goalId, triggerEventId)?.id;
 }
 
-export const GOAL_NOTE_SCAN_LIMIT = 3;
-
 export function plannerScanFailures(db: Connection, goalId: string) {
-  const outcomes = db
+  return db
     .query<{ at: string; incomplete: number }>(
-      `SELECT at, kind = 'goal.planner-rejected'
-          AND json_extract(data, '$.reason') = 'scan-incomplete' AS incomplete
-        FROM events WHERE subject_kind = 'goal' AND subject_id = ?
-          AND kind IN ('goal.planner-rejected', 'goal.planner-settled', 'goal.boundary-hold-cleared')
-        ORDER BY rowid DESC LIMIT ?`,
+      `WITH recent AS (
+        SELECT rowid AS position, at, kind = 'goal.planner-rejected'
+            AND json_extract(data, '$.reason') = 'scan-incomplete' AS incomplete
+          FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+            AND kind IN ('goal.planner-rejected', 'goal.planner-settled', 'goal.boundary-hold-cleared')
+          ORDER BY rowid DESC LIMIT ?
+      )
+      SELECT at, incomplete FROM recent
+      WHERE NOT EXISTS (
+        SELECT 1 FROM recent reset
+        WHERE reset.position >= recent.position AND reset.incomplete IS NOT 1
+      )
+      ORDER BY position DESC`,
     )
-    .all(goalId, GOAL_NOTE_SCAN_LIMIT);
-  const reset = outcomes.findIndex(({ incomplete }) => !incomplete);
-  return reset < 0 ? outcomes : outcomes.slice(0, reset);
+    .all(goalId, goalNoteScanLimit());
 }
 
 export function holdForIncompletePlannerScan(
@@ -534,9 +553,13 @@ export function holdForIncompletePlannerScan(
   goalId: string,
   triggerEventId: string,
 ) {
+  if (goalNoteBoundaryHold(db, goalId)) return false;
+  const scan = plannerScanFailures(db, goalId);
+  const invalidScanTime =
+    scan[0] !== undefined && Number.isNaN(Date.parse(scan[0].at));
   if (
-    goalNoteBoundaryHold(db, goalId) ||
-    plannerScanFailures(db, goalId).length < GOAL_NOTE_SCAN_LIMIT
+    planningAdmission(false, false, 0, scan.length, invalidScanTime) !==
+    "ScanHold"
   )
     return false;
   audit.append("goal.v2-held", "goal", goalId, {
@@ -567,11 +590,8 @@ export function planningState(
           AND json_extract(r.data, '$.executionId') = json_extract(events.data, '$.executionId')
       )) AS attempts,
       count(*) FILTER (WHERE kind = 'goal.planner-settled') AS settled,
-      coalesce((SELECT kind = 'goal.v2-held' FROM events b
-        WHERE b.subject_kind = 'goal' AND b.subject_id = ?1
-          AND (b.kind = 'goal.boundary-hold-cleared' OR
-            (b.kind = 'goal.v2-held' AND json_extract(b.data, '$.reason') IN ('credential-leak', 'scan-incomplete')))
-        ORDER BY b.rowid DESC LIMIT 1), 0) AS blocked,
+      coalesce((SELECT b.kind = 'goal.v2-held'
+        ${latestGoalBoundaryRecord("b", "?1")}), 0) AS blocked,
       (SELECT json_extract(last.data, '$.reason') FROM events last
        WHERE last.subject_kind = 'goal' AND last.subject_id = ?1
          AND last.kind = 'goal.planner-rejected' AND json_extract(last.data, '$.triggerEventId') = ?2

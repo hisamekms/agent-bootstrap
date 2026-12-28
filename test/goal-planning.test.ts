@@ -97,6 +97,7 @@ import {
   WorkSessionStore,
 } from "../src/work-session.ts";
 import {
+  appendLegacyFixtureEvent,
   claudeResult,
   openTestStore,
   orchestratorFixture,
@@ -1986,6 +1987,54 @@ test("stale replies get one durable re-ask across restart", async () => {
   );
 });
 
+test("two interrupted Planner launches settle the trigger without launching again", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const { store } = f;
+  const candidate = store.nextGoalPlanningCandidate(Infinity);
+  assert.ok(candidate);
+  store.workflowWrite((_db, audit) => {
+    for (const executionId of ["interrupted-first", "interrupted-second"])
+      audit.append("goal.planner-authorized", "goal", id, {
+        triggerEventId: candidate.event,
+        executionId,
+      });
+  });
+
+  const exhausted = store.nextGoalPlanningCandidate(Infinity);
+  assert.equal(exhausted?.attempts, 2);
+  let launches = 0;
+  await turn(store, async (input) => {
+    launches++;
+    return answer(input, nextTask());
+  });
+  assert.equal(launches, 0);
+  assert.equal(store.nextGoalPlanningCandidate(Infinity), undefined);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 20 })
+      .find(({ kind }) => kind === "goal.planner-settled")?.data,
+    { reason: "planner-interrupted", triggerEventId: candidate.event },
+  );
+});
+
+for (const reason of ["credential-leak", "scan-incomplete"] as const) {
+  test(`a saved ${reason} boundary hold blocks Planner admission until cleared`, async () => {
+    using f = fixture();
+    const id = register(f.store);
+    const { store } = f;
+    assert.ok(store.nextGoalPlanningCandidate(Infinity));
+    store.workflowWrite((_db, audit) => {
+      audit.append("goal.v2-held", "goal", id, { reason });
+    });
+    assert.equal(store.goalBoundaryHoldReason(id), reason);
+    assert.equal(store.nextGoalPlanningCandidate(Infinity), undefined);
+    await store.clearGoalBoundaryHold(id, "cli", f.root);
+    assert.equal(store.goalBoundaryHoldReason(id), undefined);
+    assert.equal(store.nextGoalPlanningCandidate(Infinity)?.goal.id, id);
+  });
+}
+
 test("goal changes during the Planner call supersede a previously valid reply", async () => {
   using f = fixture();
   const id = register(f.store);
@@ -3590,7 +3639,9 @@ test("Planner scan retries back off, survive restart, and hold the Goal until cl
   f.store.close();
   using reopened = openTestStore(f.filename);
   const { store } = reopened;
-  assert.equal(store.nextGoalPlanningTurn(secondAt)?.scanFailures, 1);
+  const retry = store.nextGoalPlanningTurn(secondAt);
+  assert.equal(retry?.scanFailures, 1);
+  assert.equal(retry?.retryAt, secondAt);
   assert.equal(await turn(store, incomplete, undefined, secondAt), false);
   const thirdAt = lastFailureAt(store) + 60_000;
   assert.equal(store.nextGoalPlanningTurn(thirdAt - 1), undefined);
@@ -3614,6 +3665,45 @@ test("Planner scan retries back off, survive restart, and hold the Goal until cl
     true,
   );
   assert.equal(store.listTasks(id).length, 1);
+});
+
+test("an unreadable saved Planner scan timestamp creates an operator-visible hold", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const candidate = f.store.nextGoalPlanningCandidate(Infinity);
+  assert.ok(candidate);
+  f.store.workflowWrite((db) =>
+    appendLegacyFixtureEvent(
+      db,
+      "unreadable-time",
+      "goal.planner-rejected",
+      "goal",
+      id,
+      {
+        triggerEventId: candidate.event,
+        reason: "scan-incomplete",
+      },
+    ),
+  );
+  f.store.close();
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  assert.equal(store.goalBoundaryHoldReason(id), undefined);
+  assert.equal(store.nextGoalPlanningCandidate(Infinity), undefined);
+  assert.equal(store.nextGoalPlanningCandidate(Infinity), undefined);
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: id, limit: 20 })
+      .filter(({ kind }) => kind === "goal.v2-held")
+      .map(({ data }) => data),
+    [{ triggerEventId: candidate.event, reason: "scan-incomplete" }],
+  );
+  assert.equal(
+    (await readOperatorGoal(store, f.root, id))?.goalBoundaryHoldReason,
+    "scan-incomplete",
+  );
+  await store.clearGoalBoundaryHold(id, "cli", f.root);
+  assert.equal(store.nextGoalPlanningTurn()?.scanFailures, 0);
 });
 
 test("a successful Planner turn resets the Goal scan failure count", async () => {

@@ -1,5 +1,8 @@
 import { latestObservedPrText } from "../publish/observed-pr.ts";
-import { taskRoundLimit } from "../generated/domain/Workflow.ts";
+import {
+  goalNoteScanLimit,
+  taskRoundLimit,
+} from "../generated/domain/Workflow.ts";
 import { isBoundaryStop } from "./stop-reasons.ts";
 import {
   recordConductorBoundary,
@@ -36,11 +39,7 @@ import {
   QUESTION_MAX_BYTES,
   type ExecutorQuestionRejection,
 } from "./question-schema.ts";
-import {
-  GOAL_NOTE_SCAN_LIMIT,
-  goalNoteBoundaryHold,
-  readGoalNote,
-} from "./goal-planning-store.ts";
+import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
 import { strictSources } from "./proposal-screening.ts";
 import {
   goalNoteFiles as sliceFiles,
@@ -1127,6 +1126,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
             reason,
             version: note.version,
           });
+          const scanLimit = goalNoteScanLimit();
           const outcomes = db
             .query<{ kind: string }>(
               `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?
@@ -1134,9 +1134,9 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
                   OR (kind = 'task.stage-changed' AND json_extract(data, '$.reason') = 'operator-resume'))
                 ORDER BY rowid DESC LIMIT ?`,
             )
-            .all(task.id, GOAL_NOTE_SCAN_LIMIT);
+            .all(task.id, scanLimit);
           if (
-            outcomes.length === GOAL_NOTE_SCAN_LIMIT &&
+            outcomes.length === scanLimit &&
             outcomes.every(({ kind }) => kind === "goal.note-withheld")
           ) {
             transitionV2Task(db, audit, task.id, state.revision, {

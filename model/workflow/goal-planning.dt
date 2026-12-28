@@ -1,0 +1,24 @@
+context Workflow {
+  // 同じきっかけで Planner を呼べる試行の上限。走査の失敗は試行に含めない。
+  function plannerAttemptLimit(): Int { 2 }
+
+  // Goal の走査が連続して失敗したとき、境界の保留にする上限。
+  function goalNoteScanLimit(): Int { 3 }
+
+  // 走査の失敗後は、連続した失敗 1 回につき 30 秒待つ。
+  function plannerScanRetryDelayMs(failures: Int): Int { 30000 * failures }
+
+  // Goal の境界の記録として扱う保留理由。
+  function goalBoundaryHoldReasons(): String[1..2] { ["credential-leak", "scan-incomplete"] }
+
+  // Planner を呼ぶ前の判定。ScanHold は境界の保留を記録する。
+  enum PlanningAdmission { Start Settled Blocked AttemptLimit ScanHold }
+
+  // 決着と既存の保留を優先し、走査の上限と最新時刻の破損は同じ保留にする。
+  function planningAdmission(settled: Bool, blocked: Bool, attempts: Int, scanFailures: Int, invalidScanTime: Bool): PlanningAdmission {
+    settled ? PlanningAdmission.Settled :
+    blocked ? PlanningAdmission.Blocked :
+    scanFailures >= goalNoteScanLimit() || invalidScanTime ? PlanningAdmission.ScanHold :
+    attempts >= plannerAttemptLimit() ? PlanningAdmission.AttemptLimit : PlanningAdmission.Start
+  }
+}
