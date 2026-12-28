@@ -2018,6 +2018,46 @@ test("two interrupted Planner launches settle the trigger without launching agai
   );
 });
 
+for (const [state, overrides] of [
+  ["scan failures", { attempts: 2, scanFailures: 3 }],
+  ["settlement", { attempts: 2, settled: 1 }],
+  ["a boundary hold", { attempts: 3, blocked: 1 }],
+] as const) {
+  test(`planGoal rejects exhausted attempts on a supplied turn with ${state}`, async () => {
+    using f = fixture();
+    const { store } = f;
+    const id = register(store);
+    const candidate = store.nextGoalPlanningCandidate(Infinity);
+    assert.ok(candidate);
+
+    const handled = await planGoal(
+      store,
+      async () => assert.fail("unexpected main read"),
+      {
+        run: async () => assert.fail("unexpected Planner launch"),
+        contains: async () => assert.fail("unexpected commit lookup"),
+      },
+      { ...candidate, ...overrides },
+      () => true,
+    );
+
+    assert.equal(handled, true);
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: id, limit: 20 })
+        .filter(({ kind }) => kind === "goal.planner-rejected")
+        .map(({ data }) => data),
+      [
+        {
+          triggerEventId: candidate.event,
+          executionId: null,
+          reason: "planner-interrupted",
+        },
+      ],
+    );
+  });
+}
+
 for (const reason of ["credential-leak", "scan-incomplete"] as const) {
   test(`a saved ${reason} boundary hold blocks Planner admission until cleared`, async () => {
     using f = fixture();

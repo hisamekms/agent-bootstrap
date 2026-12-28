@@ -32,10 +32,7 @@ import { ContractError, type TaskContent } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import { plannerActiveTasks } from "./workflow-store.ts";
 import type { ReadCurrentMain } from "./live-base.ts";
-import {
-  plannerAttemptLimit,
-  planningAdmission,
-} from "../generated/domain/Workflow.ts";
+import { plannerAttemptLimit } from "../generated/domain/Workflow.ts";
 
 export type GoalPlannerInput = {
   goalId: string;
@@ -133,15 +130,7 @@ export async function planGoal(
   };
 
   if (invalidBudget) return reject(null, "config-invalid", true);
-  if (
-    planningAdmission(
-      Boolean(turn.settled),
-      Boolean(turn.blocked),
-      turn.attempts,
-      turn.scanFailures,
-      false,
-    ) === "AttemptLimit"
-  ) {
+  if (turn.attempts >= plannerAttemptLimit()) {
     reject(null, turn.reason ?? "planner-interrupted", true);
     return true;
   }

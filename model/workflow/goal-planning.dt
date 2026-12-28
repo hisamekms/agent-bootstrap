@@ -3,6 +3,7 @@ context Workflow {
   function plannerAttemptLimit(): Int { 2 }
 
   // Goal の走査が連続して失敗したとき、境界の保留にする上限。
+  // Task 側の goal.note-withheld が連続したときの上限にも使う（tasks.ts）。
   function goalNoteScanLimit(): Int { 3 }
 
   // 走査の失敗後は、連続した失敗 1 回につき 30 秒待つ。

@@ -11,6 +11,7 @@ import {
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
+const goalPlanning = "src/local-orchestrator/goal-planning.ts";
 const goalStore = "src/local-orchestrator/goal-planning-store.ts";
 const store = "src/local-orchestrator/store.ts";
 
@@ -43,12 +44,28 @@ const rules = [
         `${branch} の判定結果を変える`,
         "planningAdmission",
         `'${branch}'`,
-        branch === "Start" ? "'AttemptLimit'" : "'Start'",
+        // 候補選定では Start と AttemptLimit のどちらも turn を返す。
+        branch === "Start" || branch === "AttemptLimit"
+          ? "'Settled'"
+          : "'Start'",
       ] as const,
   ),
 ] as const;
 
 const wiring = [
+  [
+    "試行を使い切った turn を候補選定と同じ優先順で判定する",
+    goalPlanning,
+    /^export async function planGoal\([\s\S]*?^}/m,
+    "turn.attempts >= plannerAttemptLimit()",
+    `require("../generated/domain/Workflow.ts").planningAdmission(
+      Boolean(turn.settled),
+      Boolean(turn.blocked),
+      turn.attempts,
+      turn.scanFailures,
+      false,
+    ) === "AttemptLimit"`,
+  ],
   [
     "境界の古い記録を優先する",
     goalStore,
@@ -96,6 +113,7 @@ const mutations = [
 const testNames = [
   "stale replies get one durable re-ask",
   "two interrupted Planner launches",
+  "planGoal rejects exhausted attempts on a supplied turn",
   "saved .* boundary hold blocks Planner admission",
   "incomplete transcript screen is retried",
   "Planner scan retries back off",

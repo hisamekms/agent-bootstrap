@@ -72,52 +72,6 @@ function* histories(
     yield* histories(remaining - 1, [...history, event]);
 }
 
-function journalReads(db: Connection) {
-  const statements = new Map<string, ReturnType<Connection["query"]>>();
-  let revision = 0;
-  const reader: Connection = {
-    exec: db.exec.bind(db),
-    transaction: db.transaction.bind(db),
-    close: db.close.bind(db),
-    query<T>(sql: string): ReturnType<typeof db.query<T>> {
-      let cached = statements.get(sql);
-      if (!cached) {
-        const statement = db.query(sql);
-        let lastRevision = -1;
-        let lastBindings: Parameters<typeof statement.get> = [];
-        let result: unknown;
-        cached = {
-          all: statement.all.bind(statement),
-          iterate: statement.iterate.bind(statement),
-          run: statement.run.bind(statement),
-          get(...bindings) {
-            if (
-              lastRevision !== revision ||
-              bindings.length !== lastBindings.length ||
-              bindings.some(
-                (value, index) => !Object.is(value, lastBindings[index]),
-              )
-            ) {
-              result = statement.get(...bindings);
-              lastRevision = revision;
-              lastBindings = bindings;
-            }
-            return result;
-          },
-        };
-        statements.set(sql, cached);
-      }
-      return cached as ReturnType<typeof db.query<T>>;
-    },
-  };
-  return {
-    reader,
-    nextHistory() {
-      revision++;
-    },
-  };
-}
-
 test(
   "作り直し未了の判定が全段階と長さ 0〜4 の記録で 2f651595 と一致する",
   { timeout: 60_000 },
@@ -132,7 +86,6 @@ test(
     ) STRICT`);
       const clear = db.query("DELETE FROM events");
       const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
-      const reads = journalReads(db);
       let comparisons = 0;
       let differences = 0;
       let firstDifference: unknown;
@@ -141,12 +94,10 @@ test(
           clear.run();
           for (const { subjectKind, subjectId, kind, data } of history)
             insert.run(subjectKind, subjectId, kind, data);
-          // 同じ履歴で段階だけを変える間は、SQL と引数が同じ読み取りを共有する。
-          reads.nextHistory();
           for (const stage of stages) {
             const state = { taskId, stage, journalAttempt };
-            const previous = previousPending(reads.reader, state);
-            const current = v2CollisionRebuildPending(reads.reader, state);
+            const previous = previousPending(db, state);
+            const current = v2CollisionRebuildPending(db, state);
             comparisons++;
             if (previous !== current) {
               differences++;

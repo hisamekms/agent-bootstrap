@@ -837,7 +837,7 @@ export const makeJournalAttempt: MakeJournalAttempt = (value) => {
     return err({ type: 'Workflow.InvalidJournalAttempt', value, invariant });
 };
 
-/** @see model/workflow/goal-planning.dt:15 */
+/** @see model/workflow/goal-planning.dt:16 */
 export type PlanningAdmission = 'Start' | 'Settled' | 'Blocked' | 'AttemptLimit' | 'ScanHold';
 
 /** @see model/workflow/goal-status.dt:2 */
@@ -15716,7 +15716,7 @@ export function plannerAttemptLimit(): number {
 
 /**
  * @returns 3
- * @see model/workflow/goal-planning.dt:6
+ * @see model/workflow/goal-planning.dt:7
  */
 export function goalNoteScanLimit(): number {
     return 3;
@@ -15724,7 +15724,7 @@ export function goalNoteScanLimit(): number {
 
 /**
  * @returns 30000 * failures
- * @see model/workflow/goal-planning.dt:9
+ * @see model/workflow/goal-planning.dt:10
  */
 export function plannerScanRetryDelayMs(failures: number): number {
     return (30000 * failures);
@@ -15732,7 +15732,7 @@ export function plannerScanRetryDelayMs(failures: number): number {
 
 /**
  * @returns ["credential-leak", "scan-incomplete"]
- * @see model/workflow/goal-planning.dt:12
+ * @see model/workflow/goal-planning.dt:13
  */
 export function goalBoundaryHoldReasons(): readonly [string, ...string[]] {
     return ['credential-leak', 'scan-incomplete'];
@@ -15740,7 +15740,7 @@ export function goalBoundaryHoldReasons(): readonly [string, ...string[]] {
 
 /**
  * @returns settled ? PlanningAdmission.Settled : blocked ? PlanningAdmission.Blocked : scanFailures >= goalNoteScanLimit() || invalidScanTime ? PlanningAdmission.ScanHold : attempts >= plannerAttemptLimit() ? PlanningAdmission.AttemptLimit : PlanningAdmission.Start
- * @see model/workflow/goal-planning.dt:18
+ * @see model/workflow/goal-planning.dt:19
  */
 export function planningAdmission(settled: boolean, blocked: boolean, attempts: number, scanFailures: number, invalidScanTime: boolean): PlanningAdmission {
     return (settled ? 'Settled' : (blocked ? 'Blocked' : (((scanFailures >= goalNoteScanLimit()) || invalidScanTime) ? 'ScanHold' : ((attempts >= plannerAttemptLimit()) ? 'AttemptLimit' : 'Start'))));
