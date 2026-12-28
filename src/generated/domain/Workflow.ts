@@ -868,6 +868,20 @@ export const makeJournalAttempt: MakeJournalAttempt = (value) => {
 /** @see model/workflow/goal-planning.dt:16 */
 export type PlanningAdmission = 'Start' | 'Settled' | 'Blocked' | 'AttemptLimit' | 'ScanHold';
 
+/**
+ * Names of PlanningAdmission values in declaration order.
+ * @see model/workflow/goal-planning.dt:16
+ */
+export const PlanningAdmissionValues = ['Start', 'Settled', 'Blocked', 'AttemptLimit', 'ScanHold'] as const satisfies readonly PlanningAdmission[];
+
+/**
+ * Whether the value is an exact PlanningAdmission name.
+ * @see model/workflow/goal-planning.dt:16
+ */
+export function isPlanningAdmission(value: unknown): value is PlanningAdmission {
+    return PlanningAdmissionValues.some((name) => name === value);
+}
+
 /** @see model/workflow/goal-status.dt:2 */
 export type GoalStatus = 'Active' | 'Done' | 'Cancelled' | 'Unknown';
 
