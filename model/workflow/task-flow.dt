@@ -766,4 +766,15 @@ context Workflow {
   function interruptionLimitReached(interruptedInRound: Int, lastReasonInterrupted: Bool, implementing: Bool): Bool {
     implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
   }
+
+  enum CollisionRebuildEvidence { None Requested Carried BasePinned }
+
+  function collisionRebuildPending(implementing: Bool, latest: CollisionRebuildEvidence): Bool {
+    implementing && match (latest) {
+      None => false,
+      Requested => true,
+      Carried => true,
+      BasePinned => false
+    }
+  }
 }

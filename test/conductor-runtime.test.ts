@@ -13676,6 +13676,48 @@ test("a stage record malformed during rebuild rolls back the base update", async
   assertStageWriteRejected(f, executionId);
 });
 
+test("collision rebuild from a previous attempt does not delay the Worker", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  const implementing = f.stage();
+  assert.equal(implementing.stage, "implement");
+  assert.ok(
+    f.store.transitionV2Task(f.taskId, implementing.revision, {
+      stage: "implement",
+      reason: "operator-resume",
+      journalAttempt: implementing.journalAttempt + 1,
+    }),
+  );
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.operator-action", "task", f.taskId, {
+      action: "rebuild",
+      journalAttempt: implementing.journalAttempt,
+    });
+  });
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});
+
+test("collision rebuild evidence does not change how a held Check resumes", async () => {
+  using f = fixture();
+  await implement(f);
+  const held = holdForDiagnosis(f, "verification-infrastructure");
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.operator-action", "task", f.taskId, {
+      action: "rebuild",
+      journalAttempt: held.journalAttempt,
+    });
+  });
+  f.store.resumeV2Task(f.taskId, held.revision, "cli");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    holdReason: null,
+    journalAttempt: held.journalAttempt + 1,
+  });
+});
+
 test("collision rebuild resumes base preparation and retries a later Check without rebuilding again", async () => {
   const latest = "f".repeat(40);
   let mainUnavailable = false;

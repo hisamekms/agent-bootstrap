@@ -80,6 +80,7 @@ export interface $WorkflowArbitraries {
     readonly TaskFlow: fc.Arbitrary<Workflow.TaskFlow>;
     readonly HostCheckBlock: fc.Arbitrary<Workflow.HostCheckBlock>;
     readonly TaskStageRecord: fc.Arbitrary<Workflow.TaskStageRecord>;
+    readonly CollisionRebuildEvidence: fc.Arbitrary<Workflow.CollisionRebuildEvidence>;
     readonly BindMergeApprovalMergeApprovalGateParams: fc.Arbitrary<Workflow.BindMergeApprovalMergeApprovalGateParams>;
     readonly CompleteGoalLifecycleParams: fc.Arbitrary<Workflow.CompleteGoalLifecycleParams>;
     readonly ReopenGoalLifecycleParams: fc.Arbitrary<Workflow.ReopenGoalLifecycleParams>;
@@ -214,6 +215,7 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         TaskFlow: () => given.TaskFlow ?? fc.oneof(a.PlanTaskFlow, a.ImplementTaskFlow, a.CheckTaskFlow, a.AiReviewTaskFlow, a.HumanReviewTaskFlow, a.MergeQueueTaskFlow, a.DoneTaskFlow, a.WithdrawnTaskFlow),
         HostCheckBlock: () => given.HostCheckBlock ?? fc.constantFrom<Workflow.HostCheckBlock>('Interrupted', 'Tampered', 'Fault'),
         TaskStageRecord: () => testing.valid(given.TaskStageRecord ?? testing.cast<Workflow.TaskStageRecord>(fc.record({ stage: testing.cast<string>(scalar.String), hasBase: testing.cast<boolean>(scalar.Bool), hasCandidate: testing.cast<boolean>(scalar.Bool), branchConflict: testing.cast<boolean>(scalar.Bool), journalAttempt: testing.cast<number>(scalar.Int), prNumber: testing.cast<number>(scalar.Int), roundTrips: testing.cast<number>(scalar.Int), collisions: testing.cast<number>(scalar.Int) }, { requiredKeys: ['stage', 'hasBase', 'hasCandidate', 'branchConflict', 'journalAttempt', 'roundTrips', 'collisions'] })), Workflow.checkTaskStageRecord, 'Workflow.TaskStageRecord'),
+        CollisionRebuildEvidence: () => given.CollisionRebuildEvidence ?? fc.constantFrom<Workflow.CollisionRebuildEvidence>('None', 'Requested', 'Carried', 'BasePinned'),
         BindMergeApprovalMergeApprovalGateParams: () => testing.cast<Workflow.BindMergeApprovalMergeApprovalGateParams>(fc.record({ stage: testing.cast<string>(scalar.String), checksCurrent: testing.cast<boolean>(scalar.Bool), approved: a.MergeApprovalTuple, current: a.MergeApprovalTuple, decision: a.MergeReviewDecision, policy: a.MergeApprovalPolicy })),
         CompleteGoalLifecycleParams: () => testing.cast<Workflow.CompleteGoalLifecycleParams>(fc.record({ discarding: testing.cast<boolean>(scalar.Bool) })),
         ReopenGoalLifecycleParams: () => testing.cast<Workflow.ReopenGoalLifecycleParams>(fc.record({ merged: testing.cast<boolean>(scalar.Bool) })),
