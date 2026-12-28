@@ -74,7 +74,8 @@ function* histories(
 
 test(
   "作り直し未了の判定が全段階と長さ 0〜4 の記録で 2f651595 と一致する",
-  { timeout: 60_000 },
+  // 約 440 万件の総当たりが CI で 60 秒を超えたため、120 秒まで許す。
+  { timeout: 120_000 },
   () => {
     const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
       Database: new (path: string) => Connection;
