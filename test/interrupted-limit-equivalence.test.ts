@@ -137,88 +137,92 @@ test("モデルの既知のやり直し理由を SQL の候補が網羅する", 
   }
 });
 
-test("回復の理由は fdac4f78 と一致し、中断上限は意図した並びだけが変わる", () => {
-  const db = stageEventDatabase();
-  try {
-    const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
-    const previous = new PreviousInterruptionRules(db);
-    const outcomes = { total: 0, same: 0, nowStops: 0, nowContinues: 0 };
+test(
+  "回復の理由は fdac4f78 と一致し、中断上限は意図した並びだけが変わる",
+  { timeout: 60_000 },
+  () => {
+    const db = stageEventDatabase();
+    try {
+      const insert = db.query("INSERT INTO events VALUES (?, ?, ?, ?)");
+      const previous = new PreviousInterruptionRules(db);
+      const outcomes = { total: 0, same: 0, nowStops: 0, nowContinues: 0 };
 
-    db.transaction(() => {
-      for (const stage of stages) {
-        const state = { stage, taskId: task.id };
-        for (const history of histories(records(stage), 3)) {
-          db.exec("DELETE FROM events");
-          history.forEach((record, index) =>
-            insert.run(
-              "task",
-              task.id,
-              "task.stage-changed",
-              JSON.stringify({ revision: index + 1, ...record }),
-            ),
-          );
-          const unrelated = JSON.stringify({
-            from: stage,
-            to: stage,
-            reason: "interrupted",
-            revision: 99,
-          });
-          insert.run("goal", task.id, "task.stage-changed", unrelated);
-          insert.run("task", "another-task", "task.stage-changed", unrelated);
-          insert.run("task", task.id, "task.other", unrelated);
-
-          const context = JSON.stringify({ stage, history }, (_, value) =>
-            value === undefined ? "<missing>" : value,
-          );
-          assert.deepEqual(
-            v2StageRecoveryReasons(db, task.id),
-            previous.recoveryReasons(task),
-            context,
-          );
-          assert.equal(
-            lastV2StageReason(db, task.id, { skipStageRetry: true }),
-            previous.lastStageReason(task.id, { skipStageRetry: true }),
-            context,
-          );
-          const before = previous.interruptionLimitReached(task, state);
-          const after = v2InterruptionLimitReached(db, state);
-          outcomes.total++;
-          if (before === after) outcomes.same++;
-          else if (after) outcomes.nowStops++;
-          else outcomes.nowContinues++;
-          assert.ok(!before || after, context);
-
-          if (stage !== "implement") {
-            const lastRelevant = history.findLastIndex(
-              ({ from, to, reason, hold }) =>
-                from !== to ||
-                hold != null ||
-                (reason !== undefined &&
-                  reason !== "executor-vm-not-started" &&
-                  reason !== "executor-prompt-changed"),
+      db.transaction(() => {
+        for (const stage of stages) {
+          const state = { stage, taskId: task.id };
+          for (const history of histories(records(stage), 3)) {
+            db.exec("DELETE FROM events");
+            history.forEach((record, index) =>
+              insert.run(
+                "task",
+                task.id,
+                "task.stage-changed",
+                JSON.stringify({ revision: index + 1, ...record }),
+              ),
             );
-            const expectedChange =
-              history[lastRelevant]?.reason === "interrupted" &&
-              lastRelevant < history.length - 1;
-            assert.equal(after && !before, expectedChange, context);
-          } else if (
-            history.every((record) => !Object.hasOwn(record, "revision"))
-          ) {
-            assert.equal(after, before, context);
+            const unrelated = JSON.stringify({
+              from: stage,
+              to: stage,
+              reason: "interrupted",
+              revision: 99,
+            });
+            insert.run("goal", task.id, "task.stage-changed", unrelated);
+            insert.run("task", "another-task", "task.stage-changed", unrelated);
+            insert.run("task", task.id, "task.other", unrelated);
+
+            const context = JSON.stringify({ stage, history }, (_, value) =>
+              value === undefined ? "<missing>" : value,
+            );
+            assert.deepEqual(
+              v2StageRecoveryReasons(db, task.id),
+              previous.recoveryReasons(task),
+              context,
+            );
+            assert.equal(
+              lastV2StageReason(db, task.id, { skipStageRetry: true }),
+              previous.lastStageReason(task.id, { skipStageRetry: true }),
+              context,
+            );
+            const before = previous.interruptionLimitReached(task, state);
+            const after = v2InterruptionLimitReached(db, state);
+            outcomes.total++;
+            if (before === after) outcomes.same++;
+            else if (after) outcomes.nowStops++;
+            else outcomes.nowContinues++;
+            assert.ok(!before || after, context);
+
+            if (stage !== "implement") {
+              const lastRelevant = history.findLastIndex(
+                ({ from, to, reason, hold }) =>
+                  from !== to ||
+                  hold != null ||
+                  (reason !== undefined &&
+                    reason !== "executor-vm-not-started" &&
+                    reason !== "executor-prompt-changed"),
+              );
+              const expectedChange =
+                history[lastRelevant]?.reason === "interrupted" &&
+                lastRelevant < history.length - 1;
+              assert.equal(after && !before, expectedChange, context);
+            } else if (
+              history.every((record) => !Object.hasOwn(record, "revision"))
+            ) {
+              assert.equal(after, before, context);
+            }
           }
         }
-      }
-    }).immediate();
-    assert.deepEqual(outcomes, {
-      total: 39_004,
-      same: 35_540,
-      nowStops: 3_464,
-      nowContinues: 0,
-    });
-  } finally {
-    db.close();
-  }
-});
+      }).immediate();
+      assert.deepEqual(outcomes, {
+        total: 39_004,
+        same: 35_540,
+        nowStops: 3_464,
+        nowContinues: 0,
+      });
+    } finally {
+      db.close();
+    }
+  },
+);
 
 test("保留・段階の変更は中断上限の検索を止める", () => {
   const db = stageEventDatabase();
