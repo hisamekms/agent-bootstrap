@@ -49,6 +49,8 @@ import {
   checkTaskStageRecord,
   humanApprovalRecorded,
   humanReviewApprovalRecorded,
+  interruptionLimitReached,
+  interruptionRetryReason,
   journalAttemptLimitExceeded,
   journalAttemptLimitHold,
   makeMergeApprovalId,
@@ -57,6 +59,7 @@ import {
   maxStoredJournalAttempt,
   maxTaskCollisions,
   runnableTaskStage,
+  stageRetryReason,
   terminalTaskStage,
   validCheckApprovalAnchor,
   validMergeApprovalTuple,
@@ -68,6 +71,9 @@ import {
 import {
   classifyConductorHold,
   decideStoredTaskFlowChange,
+  executorPromptChanged,
+  executorVmNotStarted,
+  interruptedStageReason,
   stages,
   taskFlowFromAnyState,
   type Stage,
@@ -120,6 +126,23 @@ const candidateStages: readonly Stage[] = [
 export type { Stage } from "./conductor.ts";
 const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
 const runnableStageList = sqlList(stages.filter(runnableTaskStage));
+const interruptionResetReasons = [
+  "operator-resume",
+  "environment-resolution-resumed",
+] as const;
+// モデルにやり直し理由を足すときは、この候補にも足す。
+const stageRetryReasonCandidates = [
+  interruptedStageReason,
+  executorPromptChanged,
+  executorVmNotStarted,
+  ...interruptionResetReasons,
+];
+const stageRetryReasonList = sqlList(
+  stageRetryReasonCandidates.filter(stageRetryReason),
+);
+const interruptionRetryReasonList = sqlList(
+  stageRetryReasonCandidates.filter(interruptionRetryReason),
+);
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
 const pacingRules = [
@@ -1618,20 +1641,94 @@ export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND =
   maxExecutorCheckpointsPerRound();
 export const MAX_V2_JOURNAL_ATTEMPT = maxJournalAttempt();
 
-export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
+export function lastV2StageReason(
+  db: Connection,
+  taskId: string,
+  options?: { skipStageRetry: true | "except-interrupted" },
+) {
+  const keepInterrupted = options?.skipStageRetry === "except-interrupted";
+  const skippedReasons = keepInterrupted
+    ? interruptionRetryReasonList
+    : stageRetryReasonList;
+  return db
+    .query<{ reason: string | null }>(
+      `SELECT json_extract(data, '$.reason') AS reason FROM events
+         WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
+           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN (${skippedReasons})
+             OR json_extract(data, '$.hold') IS NOT NULL
+             OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
+         ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId, options?.skipStageRetry ? 1 : 0)?.reason;
+}
+
+export function v2StageRecoveryReasons(db: Connection, taskId: string) {
+  const lastStageReason = lastV2StageReason(db, taskId);
+  const recoveryReason = stageRetryReason(lastStageReason ?? "")
+    ? lastV2StageReason(db, taskId, { skipStageRetry: true })
+    : lastStageReason;
+  return { lastStageReason, recoveryReason };
+}
+
+export function v2InterruptionLimitReached(
+  db: Connection,
+  state: Pick<V2Task, "stage" | "taskId">,
+) {
+  const { taskId } = state;
+  const implementing = state.stage === "implement";
+  const interruptedInRound = implementing
+    ? db
+        .query<{ count: number }>(
+          `
+            SELECT count(*) AS count FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+              AND kind = 'task.stage-changed' AND json_extract(data, '$.reason') = '${interruptedStageReason}'
+              AND (typeof(json_extract(data, '$.revision')) <> 'integer'
+                OR json_extract(data, '$.revision') > COALESCE((
+                  SELECT max(json_extract(data, '$.revision')) FROM events
+                  WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
+                    AND json_extract(data, '$.reason') IN (${sqlList(interruptionResetReasons)})
+                    AND typeof(json_extract(data, '$.revision')) = 'integer'
+                    AND json_extract(data, '$.revision') >= ?2
+                ), ?2))
+          `,
+        )
+        .get(
+          taskId,
+          v2ImplementationRoundStart(db, state, { integerRevisionOnly: true }),
+        )!.count
+    : 0;
+  const lastReasonInterrupted =
+    !implementing &&
+    lastV2StageReason(db, taskId, { skipStageRetry: "except-interrupted" }) ===
+      interruptedStageReason;
+  return interruptionLimitReached(
+    interruptedInRound,
+    lastReasonInterrupted,
+    implementing,
+  );
+}
+
+export function v2ImplementationRoundStart(
+  db: Connection,
+  state: Pick<V2Task, "taskId">,
+  // 中断上限は壊れた起点を 0 とし、チェックポイントとフィードバックは保存された起点を使う。
+  options?: { integerRevisionOnly: true },
+) {
   return (
     db
       .query<{ revision: number }>(
         `
-    SELECT json_extract(data, '$.revision') AS revision FROM events
-    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
+    SELECT CASE WHEN ?2 = 0 OR (json_type(data, '$.revision') = 'integer'
+      AND typeof(json_extract(data, '$.revision')) = 'integer')
+      THEN json_extract(data, '$.revision') ELSE 0 END AS revision FROM events
+    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?1
       AND json_extract(data, '$.to') = 'implement'
       AND (json_extract(data, '$.from') IS NOT 'implement'
         OR json_extract(data, '$.reason') IN ('candidate-rejected', 'investigator-executor-fix', 'operator-rebuild', 'scope-requested'))
     ORDER BY rowid DESC LIMIT 1
   `,
       )
-      .get(state.taskId)?.revision ?? 0
+      .get(state.taskId, options?.integerRevisionOnly ? 1 : 0)?.revision ?? 0
   );
 }
 

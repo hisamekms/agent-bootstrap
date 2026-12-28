@@ -16467,6 +16467,38 @@ export function validStageText(utf16Length: number, hasNul: boolean): boolean {
 export function validStageChangeReason(utf16Length: number, hasNul: boolean): boolean {
     return ((1 <= utf16Length && utf16Length <= 256) && !(hasNul));
 }
+
+/**
+ * @returns reason == "interrupted" || reason == "executor-prompt-changed" || reason == "executor-vm-not-started"
+ * @see model/workflow/task-flow.dt:754
+ */
+export function stageRetryReason(reason: string): boolean {
+    return (((reason === 'interrupted') || (reason === 'executor-prompt-changed')) || (reason === 'executor-vm-not-started'));
+}
+
+/**
+ * @returns stageRetryReason(reason) && reason != "interrupted"
+ * @see model/workflow/task-flow.dt:759
+ */
+export function interruptionRetryReason(reason: string): boolean {
+    return (stageRetryReason(reason) && !(reason === 'interrupted'));
+}
+
+/**
+ * @returns 1
+ * @see model/workflow/task-flow.dt:763
+ */
+export function maxAutomaticInterruptionRestarts(): number {
+    return 1;
+}
+
+/**
+ * @returns implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
+ * @see model/workflow/task-flow.dt:766
+ */
+export function interruptionLimitReached(interruptedInRound: number, lastReasonInterrupted: boolean, implementing: boolean): boolean {
+    return (implementing ? (interruptedInRound >= maxAutomaticInterruptionRestarts()) : lastReasonInterrupted);
+}
 /** Aggregates of Workflow. */
 export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;
 

@@ -190,6 +190,9 @@ import {
 } from "./feedback-bundle.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import {
+  executorPromptChanged,
+  executorVmNotStarted,
+  interruptedStageReason,
   decide,
   decideStoredTaskFlowChange,
   decideTaskFlowChange,
@@ -239,7 +242,9 @@ import {
   v2CheckFeedback,
   v2AdvisoryChecks,
   v2ExecutorCheckpoint,
-  v2ImplementationRoundStart,
+  lastV2StageReason,
+  v2InterruptionLimitReached,
+  v2StageRecoveryReasons,
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
   MAX_V2_JOURNAL_ATTEMPT,
   v2LegacyVerificationReviewRules,
@@ -2746,13 +2751,9 @@ export class Conductor {
     }
     if (store.workflowRead((db) => store.v2CarriedReviewPending(db, state)))
       return;
-    const lastStageReason = this.#lastStageReason(task.id);
-    const recoveryReason =
-      lastStageReason === "interrupted" ||
-      lastStageReason === "executor-prompt-changed" ||
-      lastStageReason === "executor-vm-not-started"
-        ? this.#lastStageReason(task.id, { skipStageRetry: true })
-        : lastStageReason;
+    const { lastStageReason, recoveryReason } = store.workflowRead((db) =>
+      v2StageRecoveryReasons(db, task.id),
+    );
     if (state.stage === "check" && state.candidateCommit) {
       // A recorded boundary failure takes precedence over new approval or
       // configuration handling after an interrupted Check batch.
@@ -2970,7 +2971,7 @@ export class Conductor {
       (state.stage === "check" || state.stage === "ai-review") &&
       [
         "operator-resume",
-        "interrupted",
+        interruptedStageReason,
         "conductor-stale-result",
         "pr-content-changed",
         "pr-description-unreviewed",
@@ -3080,7 +3081,7 @@ export class Conductor {
         stage: state.stage,
         reason: resolving
           ? "environment-resolution-resumed"
-          : "executor-vm-not-started",
+          : executorVmNotStarted,
         ...(pin && { ...pinFields(pin), patchId: null }),
         ...(tail &&
           uncertain(tail) && { journalAttempt: state.journalAttempt + 1 }),
@@ -3097,7 +3098,7 @@ export class Conductor {
     ) {
       this.#transitionStage(state, {
         stage: state.stage,
-        reason: "executor-vm-not-started",
+        reason: executorVmNotStarted,
         ...(tail &&
           uncertain(tail) && {
             journalAttempt: state.journalAttempt + 1,
@@ -3312,11 +3313,11 @@ export class Conductor {
           // its execution and preserve its evidence before scheduling again.
           const retry = this.#transitionStage(state, {
             stage: state.stage,
-            reason: "executor-prompt-changed",
+            reason: executorPromptChanged,
             journalAttempt: state.journalAttempt + 1,
           });
           throw new ExecutorVmStartCancelled(
-            retry ? "executor-prompt-changed" : "interrupted",
+            retry ? executorPromptChanged : "interrupted",
           );
         }
       };
@@ -4830,7 +4831,7 @@ export class Conductor {
       if (
         splitVmJobs &&
         (worker.failure === "interrupted" ||
-          worker.failure === "executor-prompt-changed" ||
+          worker.failure === executorPromptChanged ||
           worker.failure === "workplace-drain-active")
       )
         return;
@@ -5200,8 +5201,9 @@ export class Conductor {
       return undefined;
     const { store } = this.#options;
     if (
-      this.#lastStageReason(state.taskId, { skipStageRetry: true }) ===
-      "environment-resolution-resumed"
+      store.workflowRead((db) =>
+        lastV2StageReason(db, state.taskId, { skipStageRetry: true }),
+      ) === "environment-resolution-resumed"
     )
       return undefined;
     const notes = store.workflowRead((db) => v2CheckFeedback(db, state))?.notes;
@@ -6344,22 +6346,6 @@ export class Conductor {
     );
   }
 
-  #lastStageReason(taskId: string, options?: { skipStageRetry: true }) {
-    return this.#options.store.workflowRead(
-      (db) =>
-        db
-          .query<{ reason: string }>(
-            `SELECT json_extract(data, '$.reason') AS reason FROM events
-         WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-           AND (?2 = 0 OR json_extract(data, '$.reason') NOT IN ('interrupted', 'executor-prompt-changed', 'executor-vm-not-started')
-             OR json_extract(data, '$.hold') IS NOT NULL
-             OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
-         ORDER BY rowid DESC LIMIT 1`,
-          )
-          .get(taskId, options?.skipStageRetry ? 1 : 0)?.reason,
-    );
-  }
-
   async #afterCheckpoint(task: Task, state: V2Task, recovered: boolean) {
     const { checkpoint, pending, retryQuestion } =
       this.#options.store.workflowRead((db) => {
@@ -6697,26 +6683,9 @@ export class Conductor {
       keepPinnedStage?: true;
     } = {},
   ) {
-    const limitReached =
-      state.stage === "implement"
-        ? this.#options.store.workflowRead((db) => {
-            const start = v2ImplementationRoundStart(db, state);
-            return !!db
-              .query(
-                `
-            SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?1
-              AND kind = 'task.stage-changed' AND json_extract(data, '$.reason') = 'interrupted'
-              AND json_extract(data, '$.revision') > COALESCE((
-                SELECT max(json_extract(data, '$.revision')) FROM events
-                WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
-                  AND json_extract(data, '$.reason') IN ('operator-resume', 'environment-resolution-resumed')
-                  AND json_extract(data, '$.revision') >= ?2
-              ), ?2) LIMIT 1
-          `,
-              )
-              .get(task.id, start);
-          })
-        : this.#lastStageReason(task.id) === "interrupted";
+    const limitReached = this.#options.store.workflowRead((db) =>
+      v2InterruptionLimitReached(db, state),
+    );
     if (
       limitReached &&
       splitVmJobs &&

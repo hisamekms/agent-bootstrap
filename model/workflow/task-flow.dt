@@ -750,4 +750,20 @@ context Workflow {
   function validStageChangeReason(utf16Length: Int, hasNul: Bool): Bool {
     utf16Length in 1..256 && !hasNul
   }
+
+  function stageRetryReason(reason: String): Bool {
+    reason == "interrupted" || reason == "executor-prompt-changed" || reason == "executor-vm-not-started"
+  }
+
+  // 中断の上限を調べるときに飛ばす、中断以外のやり直し理由。
+  function interruptionRetryReason(reason: String): Bool {
+    stageRetryReason(reason) && reason != "interrupted"
+  }
+
+  function maxAutomaticInterruptionRestarts(): Int { 1 }
+
+  // 実装はラウンド内の中断回数で、ほかの段階は直前の理由が中断かどうかで判定する。
+  function interruptionLimitReached(interruptedInRound: Int, lastReasonInterrupted: Bool, implementing: Bool): Bool {
+    implementing ? interruptedInRound >= maxAutomaticInterruptionRestarts() : lastReasonInterrupted
+  }
 }
