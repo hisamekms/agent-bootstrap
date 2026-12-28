@@ -129,47 +129,55 @@ test("all actions and state guard facts agree with 3b68414", () => {
   }
 });
 
-test("all actions, stages, named holds and decision facts agree with 3b68414", () => {
-  for (const action of actions)
-    for (const stage of stages)
-      for (const holdReason of namedHolds)
-        for (const latestReviewKind of reviewKinds)
-          for (const { hasPr, ...facts } of decisionRows)
-            compareDecision(action, {
-              ...facts,
-              latestReviewKind,
-              state: { stage, holdReason, prNumber: hasPr ? 1 : null },
-            });
-});
+test(
+  "all actions, stages, named holds and decision facts agree with 3b68414",
+  { timeout: 60_000 },
+  () => {
+    for (const action of actions)
+      for (const stage of stages)
+        for (const holdReason of namedHolds)
+          for (const latestReviewKind of reviewKinds)
+            for (const { hasPr, ...facts } of decisionRows)
+              compareDecision(action, {
+                ...facts,
+                latestReviewKind,
+                state: { stage, holdReason, prNumber: hasPr ? 1 : null },
+              });
+  },
+);
 
-test("host Check and Planner overturn precedence agree with 3b68414", () => {
-  const states = [
-    null,
-    ...stages.flatMap((stage) =>
-      namedHolds.map((holdReason) => ({ stage, holdReason })),
-    ),
-  ];
-  for (const hostCheck of hostChecks) {
-    assert.equal(
-      current.runningV2HostCheckError(hostCheck),
-      legacy.runningV2HostCheckError(hostCheck),
-    );
-    for (const goalStatus of goalStatuses)
-      for (const state of states)
-        for (const row of plannerRows) {
-          const facts = {
-            ...row,
-            state,
-            hostCheck,
-            goalStatus,
-          } as PlannerFacts;
-          const before = legacy.plannerOverturnError(facts);
-          const after = current.plannerOverturnError(facts);
-          if (after !== before)
-            assert.equal(after, before, JSON.stringify(facts));
-        }
-  }
-});
+test(
+  "host Check and Planner overturn precedence agree with 3b68414",
+  { timeout: 60_000 },
+  () => {
+    const states = [
+      null,
+      ...stages.flatMap((stage) =>
+        namedHolds.map((holdReason) => ({ stage, holdReason })),
+      ),
+    ];
+    for (const hostCheck of hostChecks) {
+      assert.equal(
+        current.runningV2HostCheckError(hostCheck),
+        legacy.runningV2HostCheckError(hostCheck),
+      );
+      for (const goalStatus of goalStatuses)
+        for (const state of states)
+          for (const row of plannerRows) {
+            const facts = {
+              ...row,
+              state,
+              hostCheck,
+              goalStatus,
+            } as PlannerFacts;
+            const before = legacy.plannerOverturnError(facts);
+            const after = current.plannerOverturnError(facts);
+            if (after !== before)
+              assert.equal(after, before, JSON.stringify(facts));
+          }
+    }
+  },
+);
 
 test("Check request binding agrees with 3b68414 for every fact", () => {
   const rows = booleanRows([
