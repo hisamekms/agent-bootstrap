@@ -14543,6 +14543,45 @@ for (const plannerEnabled of [true, false]) {
   });
 }
 
+for (const stage of ["human-review", "merge-queue"] as const) {
+  test(`Replan refuses to replace a Planner Task at ${stage}`, async () => {
+    let plannerCalls = 0;
+    using env = fixture({
+      investigator: {
+        investigate: async () => diagnose("replan"),
+        goalPlanner: {
+          ...replacementPlanner(),
+          async run() {
+            plannerCalls++;
+            return assert.fail("Planner must not run");
+          },
+        },
+      },
+    });
+    markPlannerTask(env);
+    holdForDiagnosis(env, "actor-failed", env.taskId, {
+      stage,
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      candidateDigest: digest,
+      prNumber: null,
+    });
+    const conductor = env.conductor();
+    await conductor.tick();
+    assert.deepEqual(routing(env), {
+      action: "human",
+      reason: "replacement-requires-human",
+    });
+    assert.partialDeepStrictEqual(env.stage(), {
+      stage,
+      holdReason: "investigator-human",
+    });
+    assert.equal(await conductor.tick(), false);
+    assert.equal(plannerCalls, 0);
+    assert.equal(env.store.listTasks(env.goalId).length, 1);
+  });
+}
+
 test("Replan refuses a human-registered Task before asking Planner", async () => {
   using env = fixture({
     investigator: {
@@ -15070,6 +15109,11 @@ for (const [action, label, transition] of addedRepairActions) {
         assert.equal(
           operatorNow({ store: env.store, target: "fixture" }).repairBanner,
           null,
+        );
+      if (action === "restart-workplace-component")
+        assert.equal(
+          env.stage().holdReason,
+          i === 0 ? "env-missing" : "repair-failed",
         );
     }
     using read = openTestStore(env.filename);

@@ -12,9 +12,15 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/repair-store.ts";
+const runtime = "src/local-orchestrator/investigator-runtime.ts";
 const taskLimitTest =
   "Repair allows repeated failures up to a durable per-Task limit";
+const retryLimitTest = "Repair enforces the retry-stage action limit";
+const workplaceLimitTest =
+  "Repair stops repeated failures of restart-workplace-component";
+const resumeLimitTest = "Repair stops repeated failures of resume-task";
 const stageTest = "investigator repair stage: ";
+const stageCheck = "isRepairableStage(state.stage)";
 const runnableStages = ["plan", "implement", "check", "ai-review"];
 
 type RuleMutation = readonly [
@@ -35,7 +41,7 @@ const rules: RuleMutation[] = [
     "repairActionLimit",
     "case 'RetryStage': return maxTaskRepairs();",
     "case 'RetryStage': return 2;",
-    "Repair enforces the retry-stage action limit",
+    retryLimitTest,
   ],
   ...[
     ["ResumeTask", "resume-task"],
@@ -64,20 +70,95 @@ const rules: RuleMutation[] = [
   ]),
 ];
 
-const wiring: RuleMutation[] = [
+const wiring: (readonly [path: string, ...RuleMutation])[] = [
   [
+    store,
     "hasRepairAttemptsRemaining",
     "< maxTaskRepairs()",
     "<= maxTaskRepairs()",
     taskLimitTest,
   ],
   [
+    store,
     "isRepairableStage",
     'typeof stage === "string" && repairableTaskStage(stage)',
     "true",
     stageTest + "human-review",
   ],
+  [
+    runtime,
+    "tickInvestigator",
+    `eligible && ${stageCheck}`,
+    "eligible && true",
+    stageTest + "human-review",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    `state.prNumber === null &&\n                ${stageCheck}`,
+    "state.prNumber === null &&\n                true",
+    "Replan refuses to replace a Planner Task at human-review",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    `${stageCheck}\n            ? (launch.repair ?? detectedRepair)`,
+    "true\n            ? (launch.repair ?? detectedRepair)",
+    "investigator refuses executor-fix for diagnosis class infrastructure at human-review",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    `!state.baseMainCommit ||\n            !${stageCheck}`,
+    "!state.baseMainCommit ||\n            !true",
+    "investigator refuses executor-fix for diagnosis class task-content at human-review",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    `decision.action === "retry-stage" &&\n          !${stageCheck}`,
+    'decision.action === "retry-stage" &&\n          !true',
+    "investigator refuses retry-stage for diagnosis class task-content at human-review",
+  ],
 ];
+
+const boundaries: (readonly [
+  path: string,
+  name: string,
+  before: string,
+  pattern: string,
+])[] = [
+  [
+    runtime,
+    "finishWorkplaceRepair",
+    "repairActionUsage(db, taskId, workplaceAction).attempts >=",
+    workplaceLimitTest,
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    "repairActionUsage(db, state.taskId, proposedRepair).attempts >=",
+    retryLimitTest,
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    "repairActionUsage(db, state.taskId, action).attempts >=",
+    resumeLimitTest,
+  ],
+  [
+    store,
+    "readRepairs",
+    "failures >= repairActionLimit(action)",
+    resumeLimitTest,
+  ],
+];
+wiring.push(
+  ...boundaries.map(
+    ([path, name, before, pattern]) =>
+      [path, name, before, before.replace(">=", ">"), pattern] as const,
+  ),
+);
 
 const mutations = [
   ...rules.map(([name, before, after, pattern]) => ({
@@ -87,12 +168,12 @@ const mutations = [
     pattern,
     path: model,
   })),
-  ...wiring.map(([name, before, after, pattern]) => ({
+  ...wiring.map(([path, name, before, after, pattern]) => ({
     name,
     before,
     after,
     pattern,
-    path: store,
+    path,
   })),
 ];
 
@@ -130,7 +211,7 @@ if (import.meta.main) {
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
   for (const [index, { name, after, pattern }] of mutations.entries()) {
-    const label = `${name} → ${after}`;
+    const label = `${name}: ${after.trim().replace(/\s+/g, " ")}`;
     const result = run(pattern, label, index);
     const failed = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.stderr)?.[1];
     if (
@@ -154,7 +235,7 @@ if (import.meta.main) {
   assert.ok(mutation);
   const { name, before, after, path } = mutation;
   const declaration = new RegExp(
-    `^export function ${name}\\([\\s\\S]*?^}`,
+    `^(?:export )?(?:async )?function ${name}\\([\\s\\S]*?^}`,
     "m",
   );
   preloadStoreHoldSource(
