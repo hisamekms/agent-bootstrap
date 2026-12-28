@@ -26,6 +26,7 @@ import {
   nextTaskRoundTrip,
   type InvestigatorAnswer,
   type InvestigatorStop,
+  type RepairAction as ModelRepairAction,
   type RouteDiagnosisInvestigatorRoutingParams,
 } from "../generated/domain/Workflow.ts";
 import { safeTime } from "./stop-reasons.ts";
@@ -37,14 +38,15 @@ export const repairClasses = [
   "infrastructure",
 ] as const;
 export type RepairClass = (typeof repairClasses)[number];
-export const repairActions = [
-  "retry-stage",
-  "resume-task",
-  "restart-task-vm",
-  "release-slot",
-  "restart-workplace-component",
-] as const;
-export type RepairAction = (typeof repairActions)[number];
+export const repairActionKinds = {
+  "retry-stage": "RetryStage",
+  "resume-task": "ResumeTask",
+  "restart-task-vm": "RestartTaskVm",
+  "release-slot": "ReleaseSlot",
+  "restart-workplace-component": "RestartWorkplaceComponent",
+} as const satisfies Record<string, ModelRepairAction>;
+export type RepairAction = keyof typeof repairActionKinds;
+export const repairActions = Object.keys(repairActionKinds) as RepairAction[];
 
 const repairDraftSchema = {
   ...objectField({

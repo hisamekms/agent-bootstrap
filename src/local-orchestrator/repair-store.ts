@@ -1,6 +1,12 @@
 import {
+  maxTaskRepairs,
+  repairActionLimit as modelRepairActionLimit,
+  repairableTaskStage,
+} from "../generated/domain/Workflow.ts";
+import {
   repairClasses,
   repairActions,
+  repairActionKinds,
   type RepairAction,
   type RepairClass,
   type RepairDraft,
@@ -11,14 +17,10 @@ import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
 
-export const MAX_TASK_REPAIRS = 4;
-export const repairActionLimits: Record<RepairAction, number> = {
-  "retry-stage": MAX_TASK_REPAIRS,
-  "resume-task": 2,
-  "restart-task-vm": 2,
-  "release-slot": 2,
-  "restart-workplace-component": 2,
-};
+export function repairActionLimit(action: RepairAction) {
+  return modelRepairActionLimit(repairActionKinds[action]);
+}
+
 const repairActionLabels: Record<RepairAction, string> = {
   "retry-stage": "段階のやり直し",
   "resume-task": "Task の再開",
@@ -27,7 +29,7 @@ const repairActionLabels: Record<RepairAction, string> = {
   "restart-workplace-component": "Workplace の再起動",
 };
 
-export function repairAction(value: string | undefined) {
+export function repairAction(value: unknown) {
   return repairActions.find((action) => action === value);
 }
 
@@ -66,12 +68,9 @@ export function recordRepairActionOutcome(
     status,
   });
 }
-export const repairableStages = new Set<V2Task["stage"]>([
-  "plan",
-  "implement",
-  "check",
-  "ai-review",
-]);
+export function isRepairableStage(stage: unknown) {
+  return typeof stage === "string" && repairableTaskStage(stage);
+}
 
 export type RepairCause = RepairClass | "stalled" | "ab-code";
 
@@ -333,6 +332,10 @@ export function repairAttempts(db: Connection, taskId: string) {
     .get(taskId)!.count;
 }
 
+export function hasRepairAttemptsRemaining(db: Connection, taskId: string) {
+  return repairAttempts(db, taskId) < maxTaskRepairs();
+}
+
 // A restart was authorized at the previous revision. Only actual Task
 // progress confirms that it worked. Human gates keep their own authority.
 export function settleRepairOnTransition(
@@ -475,7 +478,7 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
             .map(({ taskId }) => taskId);
     const count = taskIds.reduce((total, taskId) => {
       const { failures } = repairActionUsage(db, taskId, action);
-      return total + (failures >= repairActionLimits[action] ? failures : 0);
+      return total + (failures >= repairActionLimit(action) ? failures : 0);
     }, 0);
     return count ? [{ action, count, label: repairActionLabels[action] }] : [];
   });

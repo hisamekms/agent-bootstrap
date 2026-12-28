@@ -1860,6 +1860,9 @@ export function validateInvestigatorRoutingTransition(t: InvestigatorRoutingTran
     return result();
 }
 
+/** @see model/workflow/repair.dt:6 */
+export type RepairAction = 'RetryStage' | 'ResumeTask' | 'RestartTaskVm' | 'ReleaseSlot' | 'RestartWorkplaceComponent';
+
 /** @see model/workflow/stop-reasons.dt:2 */
 export type HumanOnlyStopCode = 'ApprovalInputsUnavailable' | 'ApprovalStale' | 'MergeBlocked' | 'MergeUnconfirmed' | 'MergeRejected' | 'MergeMethodNotAllowed' | 'RemoteChecksFailed' | 'RemoteMergeQueue' | 'PrRetargeted' | 'AuthRequired' | 'AuthenticationFailed' | 'AutoMergeEnabled' | 'CheckConfigInvalid' | 'CodexAuth' | 'ConfigInvalid' | 'CredentialsDetached' | 'EnvUnconfigured' | 'EnvUpdateDisabled' | 'EnvironmentResolveConfigChanged' | 'EnvironmentResolveInterrupted' | 'ForeignHead' | 'GoalDependencyInvalid' | 'GoalTextTooLarge' | 'GoalWaiting' | 'HostCheckEnvMissing' | 'HostCheckInputsUnavailable' | 'HostCheckRequired' | 'HostCheckFault' | 'HostCheckInterrupted' | 'ExecutorQuestion' | 'QuestionSessionUnavailable' | 'HumanReview' | 'HumanReviewDiffUnavailable' | 'HumanReviewRequired' | 'InstructionLayerInvalid' | 'InstructionLayerTooLarge' | 'InstructionLayerUnreadable' | 'MergedUnbound' | 'MissingGoalNote' | 'NoGates' | 'GatesSkipped' | 'PlannerInputTooLarge' | 'PlannerOverturnPending' | 'PrClosed' | 'PublishCloseUnconfirmed' | 'PublishCommentUnsupported' | 'PublishDisabled' | 'PublishFailed' | 'PublishInvalidTitle' | 'PublishNotReady' | 'PublishPollFailed' | 'PublishPrFailed' | 'PublishPushFailed' | 'PublishRemoteHeadChanged' | 'PublishUnavailable' | 'RecoveryDeadlinePassed' | 'RemoteHeadMismatch' | 'ScopeChange' | 'SecretTestRequired' | 'SiwcMissing' | 'SiwcRejected' | 'SiwcUnavailable' | 'Specification' | 'ToolchainProfile' | 'UnexpectedPrState' | 'UsageLimit' | 'VerificationConfigChanged' | 'VerificationUnconfigured' | 'WithdrawPending' | 'WorkerPathRulesTooLarge' | 'WorkflowV1Configured' | 'InvestigatorHuman' | 'InvestigatorReplan' | 'RepairFailed';
 
@@ -15845,6 +15848,30 @@ export function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: 
  */
 export function investigatorRouteReason(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, consecutiveReplans: number | undefined): string {
     return (!(investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) === '') ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : (stop.kind === 'Recoverable' ? 'recoverable-stop' : stop.kind === 'Open' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'HumanOnly' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : stop.kind === 'Boundary' ? 'hard-stop' : 'recorded-budget-stop'));
+}
+
+/**
+ * @returns 4
+ * @see model/workflow/repair.dt:3
+ */
+export function maxTaskRepairs(): number {
+    return 4;
+}
+
+/**
+ * @returns match (action) { RetryStage => maxTaskRepairs(), ResumeTask => 2, RestartTaskVm => 2, ReleaseSlot => 2, RestartWorkplaceComponent => 2 }
+ * @see model/workflow/repair.dt:9
+ */
+export function repairActionLimit(action: RepairAction): number {
+    return (() => { switch (action as RepairAction) { case 'RetryStage': return maxTaskRepairs(); case 'ResumeTask': return 2; case 'RestartTaskVm': return 2; case 'ReleaseSlot': return 2; case 'RestartWorkplaceComponent': return 2; } })();
+}
+
+/**
+ * @returns runnableTaskStage(stage)
+ * @see model/workflow/repair.dt:20
+ */
+export function repairableTaskStage(stage: string): boolean {
+    return runnableTaskStage(stage);
 }
 
 /**

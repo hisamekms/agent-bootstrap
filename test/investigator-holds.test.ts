@@ -11,10 +11,7 @@ import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
 import { escalateQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { heldDiagnosisContext } from "../src/local-orchestrator/investigator-store.ts";
 import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
-import {
-  MAX_TASK_REPAIRS,
-  recordRepair,
-} from "../src/local-orchestrator/repair-store.ts";
+import { recordRepair } from "../src/local-orchestrator/repair-store.ts";
 import {
   auditRejectedTaskHold,
   recordRejectedTaskHold,
@@ -153,7 +150,7 @@ function repeatedCause(f: Fixture, state: V2Task) {
 
 function blockedRepair(f: Fixture, state: V2Task) {
   f.store.workflowWrite((_db, audit) => {
-    for (let i = 0; i < MAX_TASK_REPAIRS; i++)
+    for (let i = 0; i < 4; i++)
       recordRepair(audit, state, "environment", { status: "investigating" });
   });
 }
@@ -1121,6 +1118,49 @@ for (const [name, seed] of [
     assert.deepEqual(f.errors, [
       { taskId: state.taskId, code: "hold-command-rejected" },
     ]);
+  });
+}
+
+for (const stage of [
+  "plan",
+  "implement",
+  "check",
+  "ai-review",
+  "human-review",
+] as const) {
+  test(`investigator repair stage: ${stage}`, async () => {
+    using f = fixture(regularOptions);
+    const repairable = stage !== "human-review";
+    task(
+      f,
+      stage,
+      "host-error",
+      stage === "human-review" ? { prNumber: 1 } : {},
+    );
+    let calls = 0;
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate(input) {
+          calls++;
+          assert.equal(input.repair, repairable ? "infrastructure" : undefined);
+          return { ...humanDiagnosis, class: "infrastructure" };
+        },
+      }),
+      true,
+    );
+    assert.equal(calls, 1);
+    const started = observations(f).find(
+      ({ kind }) => kind === "task.investigator-started",
+    );
+    assert.equal(
+      (started?.data as { repair?: string } | undefined)?.repair,
+      repairable ? "infrastructure" : undefined,
+    );
+    assert.equal(
+      observations(f).some(({ kind }) => kind === "task.repair-state"),
+      repairable,
+    );
+    assert.deepEqual(f.errors, []);
   });
 }
 

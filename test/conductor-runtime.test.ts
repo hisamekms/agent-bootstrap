@@ -60,7 +60,6 @@ import {
 import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import {
   latestRepair,
-  MAX_TASK_REPAIRS,
   recordRepair,
 } from "../src/local-orchestrator/repair-store.ts";
 import {
@@ -15353,19 +15352,48 @@ test("Repair allows repeated failures up to a durable per-Task limit", async () 
     },
   });
   const conductor = env.conductor();
-  for (let attempt = 0; attempt < MAX_TASK_REPAIRS; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     holdForDiagnosis(env, "actor-failed");
     await conductor.tick();
     assert.equal(env.stage().holdReason, null);
   }
   holdForDiagnosis(env, "actor-failed");
   await env.conductor().tick();
-  assert.equal(calls, MAX_TASK_REPAIRS);
+  assert.equal(calls, 4);
   assert.equal(env.stage().holdReason, "repair-failed");
   assert.deepEqual(
     operatorNow({ store: env.store, target: "fixture" }).repairBanner?.failures,
     [{ reason: "repair-attempt-limit", count: 1 }],
   );
+});
+
+test("Repair enforces the retry-stage action limit independently of the Task limit", async () => {
+  for (const attempts of [3, 4]) {
+    using env = fixture({
+      investigator: {
+        investigate: async () => diagnose("retry-stage", "infrastructure"),
+      },
+    });
+    const state = holdForDiagnosis(env);
+    env.store.workflowWrite((_db, audit) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        audit.append("task.repair-action-authorized", "task", state.taskId, {
+          revision: state.revision - 1,
+          action: "retry-stage",
+          executionId: `prior-retry-${attempt}`,
+        });
+      }
+    });
+    await env.conductor().tick();
+    assert.equal(
+      routing(env)?.reason,
+      attempts === 3 ? "recommended-retry-stage" : "repair-action-limit",
+    );
+    assert.equal(
+      env.stage().holdReason,
+      attempts === 3 ? null : "repair-failed",
+    );
+  }
 });
 
 test("Conductor repairs a recorded stall and counts its Task only once", async () => {
