@@ -425,6 +425,7 @@ if (import.meta.main) {
       pattern,
       preload: "./test/conductor-hold-mutations.ts",
       mutation,
+      label: `conductor-hold mutation ${label}`,
     });
     const failure = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.output);
     if (

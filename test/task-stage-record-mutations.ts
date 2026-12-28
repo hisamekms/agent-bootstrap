@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import ts from "typescript";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
@@ -400,9 +405,16 @@ function run(index?: number) {
         AB_STAGE_RECORD_MUTATION: index?.toString(),
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
+  const label =
+    index === undefined
+      ? "task-stage-record baseline"
+      : `task-stage-record mutation ${mutations[index]!.label}`;
+  throwIfMutationHarnessTimedOut(execution, label);
+  throwIfMutationTestTimedOut(execution, label);
   assert.ifError(execution.error);
   return execution;
 }

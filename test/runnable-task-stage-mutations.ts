@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 
 const model = "src/generated/domain/Workflow.ts";
@@ -69,6 +74,10 @@ const wiring: Mutation[] = [
 const mutations = [...rules, ...wiring];
 
 function run(testFile: string, index?: number) {
+  const label =
+    index === undefined
+      ? `runnable-task-stage baseline ${testFile}`
+      : `runnable-task-stage mutation ${mutations[index]!.label}`;
   const result = spawnSync(
     process.execPath,
     [
@@ -86,9 +95,12 @@ function run(testFile: string, index?: number) {
         AB_RUNNABLE_TASK_STAGE_MUTATION: index?.toString(),
       },
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   assert.ifError(result.error);
   return result;
 }

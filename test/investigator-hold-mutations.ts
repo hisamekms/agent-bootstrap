@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  mutationHarnessTimeoutMs,
+  throwIfMutationHarnessTimedOut,
+  throwIfMutationTestTimedOut,
+} from "./mutation-harness-timeout.ts";
 import ts from "typescript";
 import { enumMatchCaseMutations } from "./enum-match-mutation-cases.ts";
 import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
@@ -339,9 +344,15 @@ function run(mutation?: Mutation, selection?: Mutation["test"]) {
           : undefined,
       },
       encoding: "utf8",
-      timeout: 24_000,
+      timeout: mutationHarnessTimeoutMs,
+      killSignal: "SIGKILL",
     },
   );
+  const label = mutation
+    ? `investigator-hold mutation ${mutation.label}`
+    : `investigator-hold baseline ${selection ?? "default"}`;
+  throwIfMutationHarnessTimedOut(result, label);
+  throwIfMutationTestTimedOut(result, label);
   if (result.error) throw result.error;
   return { status: result.status, output: result.stdout + result.stderr };
 }

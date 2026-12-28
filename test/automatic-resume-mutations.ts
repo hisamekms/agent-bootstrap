@@ -71,9 +71,19 @@ const guards = [
 ] as const;
 
 function assertKilled(selection: string, file: string, pattern: string) {
-  const baseline = runAutomaticResumeTests("current", [file], pattern);
+  const baseline = runAutomaticResumeTests(
+    "current",
+    [file],
+    pattern,
+    `automatic-resume baseline (${file}; ${pattern})`,
+  );
   assert.equal(baseline.status, 0, baseline.output);
-  const mutant = runAutomaticResumeTests(selection, [file], pattern);
+  const mutant = runAutomaticResumeTests(
+    selection,
+    [file],
+    pattern,
+    `automatic-resume mutation ${selection} (${file}; ${pattern})`,
+  );
   assert.equal(mutant.status, 1, selection + "\n" + mutant.output);
   assert.match(
     mutant.output,
