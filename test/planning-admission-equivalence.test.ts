@@ -92,12 +92,14 @@ test(
     );
     const baseAt = Date.parse("2026-01-01T12:00:00Z");
     const scanCounts = new Set<number>();
-    let comparisons = 0;
+    const candidateInputs = new Set<string>();
+    let journalComparisons = 0;
+    let candidateComparisons = 0;
     let differences = 0;
     let invalidTimeChecks = 0;
     let firstDifference: unknown;
 
-    store.workflowRead((db) => {
+    const compareHistories = (db: Connection) => {
       const trigger = planningTrigger(db, id)!;
       assert.ok(trigger);
       const insert = db.query(
@@ -120,15 +122,31 @@ test(
         });
 
       const compare = (before: unknown, after: unknown, scenario: object) => {
-        comparisons++;
         if (isDeepStrictEqual(before, after)) return;
         differences++;
         firstDifference ??= { ...scenario, before, after };
       };
 
       for (const history of histories(4)) {
-        for (const executionId of ["matching", "different"]) {
-          for (const invalidTime of [false, true]) {
+        const hasAuthorization = history.some(
+          ([kind]) => kind === "goal.planner-authorized",
+        );
+        const hasRejection = history.some(
+          ([kind]) => kind === "goal.planner-rejected",
+        );
+        const hasScanFailure = history.some(
+          ([kind, data]) =>
+            kind === "goal.planner-rejected" &&
+            data.reason === "scan-incomplete",
+        );
+        // 対照になる記録がある場合だけ、実行 ID と時刻の変種を作る。
+        const executionIds =
+          hasAuthorization && hasRejection
+            ? ["matching", "different"]
+            : ["matching"];
+        const invalidTimes = hasScanFailure ? [false, true] : [false];
+        for (const executionId of executionIds) {
+          for (const invalidTime of invalidTimes) {
             withJournalRows(db, () => {
               let consecutiveScans = 0;
               for (const [index, [kind, data, scope]] of history.entries()) {
@@ -166,9 +184,11 @@ test(
               const event = planningTrigger(db, id)!;
               const state = previousPlanningState(db, id, event);
               const scan = previousScanFailures(db, id);
+              const hold = previousBoundaryHold(db, id);
               const scenario = { history, executionId, invalidTime };
+              journalComparisons++;
               compare(
-                { state, scan, hold: previousBoundaryHold(db, id) },
+                { state, scan, hold },
                 {
                   state: planningState(db, id, event),
                   scan: plannerScanFailures(db, id),
@@ -178,6 +198,15 @@ test(
               );
 
               const turn = { event, ...state, scan };
+              // 記録の全順列で SQL の結果を比較する。候補の判定と待ち時間は、
+              // 同じ集計結果と境界記録を持つ履歴のうち 1 件で実際の Store を通す。
+              const candidateInput = JSON.stringify([
+                turn,
+                hold,
+                consecutiveScans,
+              ]);
+              if (candidateInputs.has(candidateInput)) return;
+              candidateInputs.add(candidateInput);
               const retryAt =
                 scan[0] && Date.parse(scan[0].at) + 30_000 * scan.length;
               const times =
@@ -211,6 +240,7 @@ test(
                     ],
                   });
                 } else {
+                  candidateComparisons++;
                   compare(before, after, { ...scenario, now });
                 }
               }
@@ -218,14 +248,16 @@ test(
           }
         }
       }
-    });
+    };
+    store.workflowRead((db) => withJournalRows(db, () => compareHistories(db)));
 
     console.log(
-      `Planner 判定の比較 ${comparisons} 件、差分 ${differences} 件、時刻破損による保留 ${invalidTimeChecks} 件`,
+      `Planner 判定の比較 ${journalComparisons} 件（集計）、${candidateComparisons} 件（候補）、差分 ${differences} 件、時刻破損による保留 ${invalidTimeChecks} 件`,
     );
     assert.deepEqual([...scanCounts].sort(), [0, 1, 2, 3, 4]);
-    assert.equal(comparisons, 205_920);
+    assert.equal(journalComparisons, 40_733);
+    assert.equal(candidateComparisons, 3_081);
     assert.equal(differences, 0, JSON.stringify(firstDifference));
-    assert.equal(invalidTimeChecks, 6_760);
+    assert.equal(invalidTimeChecks, 53);
   },
 );
