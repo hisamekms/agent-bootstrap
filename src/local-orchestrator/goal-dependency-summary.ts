@@ -6,7 +6,10 @@ export function goalDependencySummary(
   if (dependencies.some(({ status }) => status === "missing"))
     return { goalDependencyMissing: true };
   const waitingForGoals = dependencies.flatMap((entry) =>
-    entry.status !== "missing" && entry.status !== "done" && !entry.released
+    "ref" in entry &&
+    entry.status !== "missing" &&
+    entry.status !== "done" &&
+    !entry.released
       ? [entry.ref]
       : [],
   );

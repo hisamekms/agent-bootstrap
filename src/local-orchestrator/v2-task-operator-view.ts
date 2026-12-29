@@ -1,8 +1,4 @@
-import {
-  isTaskMergeMethod,
-  type AutoMerge,
-  type PublishConfig,
-} from "../publish/port.ts";
+import { isTaskMergeMethod, type PublishConfig } from "../publish/port.ts";
 import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
 import type {
@@ -10,7 +6,7 @@ import type {
   v2InvestigatorRunView,
 } from "./investigator-store.ts";
 import type {
-  V2Task,
+  ReadV2Task,
   v2CheckApprovalRequest,
   v2HeldMerge,
   v2MergeApproval,
@@ -24,10 +20,10 @@ import type {
 } from "./workflow-store.ts";
 
 type OperatorViewFacts<Hold extends string> = {
-  state: V2Task & { holdReason: Hold | null };
+  state: ReadV2Task & { holdReason: Hold | null };
   includeMergeReview: boolean;
   configuredMergeMethod: PublishConfig["mergeMethod"];
-  goalMergeMethod: AutoMerge | undefined;
+  goalMergeMethod: unknown;
   mergedObservation: ReturnType<typeof v2HeldMerge>;
   checkApproval: ReturnType<typeof v2CheckApprovalRequest>;
   recoveryWait: ReturnType<typeof v2RecoveryWait>;
@@ -281,13 +277,18 @@ export function buildV2TaskOperatorView<Hold extends string>({
         }),
     } as const;
   })();
+  let displayState: Omit<ReadV2Task, "stage"> & { stage: unknown } = state;
+  if ("storedStage" in state) {
+    const { storedStage, ...fields } = state;
+    displayState = { ...fields, stage: storedStage };
+  }
   return {
     needsMergeReview:
       includeMergeReview &&
       merge !== null &&
       (humanWait !== undefined || (!!authorization && !state.holdReason)),
     view: {
-      ...state,
+      ...displayState,
       ...(mergedObservation && { mergedObservation }),
       ...(originalHoldReason && { originalHoldReason }),
       ...(checkApproval && { checkApproval }),
@@ -301,8 +302,12 @@ export function buildV2TaskOperatorView<Hold extends string>({
       }),
       ...(diagnosis && {
         diagnosis: {
-          ...(diagnosis.diagnosis && { diagnosis: diagnosis.diagnosis }),
-          decision: diagnosis.decision,
+          ...(diagnosis.diagnosis !== undefined && {
+            diagnosis: diagnosis.diagnosis,
+          }),
+          ...(diagnosis.decision !== undefined && {
+            decision: diagnosis.decision,
+          }),
         },
       }),
       ...(question && {

@@ -119,6 +119,8 @@ import {
 import {
   appendLegacyFixtureEvent,
   corruptStageCollisions,
+  corruptTaskStageName,
+  savedTaskStage,
   orchestratorFixture,
   openTestStore,
   reopenAfterSchedulerStop,
@@ -212,7 +214,7 @@ function fixture(sibling?: {
         url: "https://github.com/example/docs/pull/8",
       }
     : prIdentity;
-  const stage = () => store.v2Task(taskId)!;
+  const stage = () => store.knownV2Task(taskId)!;
   let currentCheck = checkVersion;
   let autoMergeRule:
     | import("../src/local-orchestrator/review-tier.ts").ReviewAutoMerge
@@ -638,7 +640,7 @@ async function driveCrashSweep(
   const publisher = remote.publisher(store);
   try {
     for (let turn = 0; turn < 20; turn++) {
-      const state = store.v2Task(taskId)!;
+      const state = store.knownV2Task(taskId)!;
       if (state.stage === "done") break;
       if (trace) trace.phase = state.stage;
       const view = store.v2TaskOperatorView(taskId)!;
@@ -682,7 +684,7 @@ async function driveCrashSweep(
       }
       if (trace?.interrupted) return;
     }
-    return store.v2Task(taskId)!;
+    return store.knownV2Task(taskId)!;
   } finally {
     await conductor.stop();
   }
@@ -1592,7 +1594,7 @@ for (const step of ["push", "create-pr", "update-pr", "close-pr"] as const)
     );
     using reopened = openTestStore(f.filename);
     await f.publisher(reopened.store).tick();
-    const state = reopened.store.v2Task(f.taskId)!;
+    const state = reopened.store.knownV2Task(f.taskId)!;
     assert.equal(state.prNumber, prIdentity.number);
     assert.equal(
       state.stage,
@@ -2948,6 +2950,49 @@ test("a stage record that becomes malformed during polling cannot record a merge
     1,
   );
 });
+
+for (const phase of ["after export", "before a publish hold"] as const) {
+  test(`an unknown stage ${phase} rejects publishing and records the stage audit`, async () => {
+    using f = fixture();
+    f.ready();
+    const before = savedTaskStage(f.store, f.taskId)!;
+    const changes = { ...before, stage: "future-stage" };
+    const git: TaskPublishGit = {
+      ...f.git,
+      async export(...args) {
+        await f.git.export(...args);
+        corruptTaskStageName(f.store, f.taskId);
+      },
+    };
+    const publisher =
+      phase === "after export" ? f.publisher(f.store, git) : f.publisher();
+    if (phase === "before a publish hold") {
+      f.provider.findPullRequest = async () => {
+        corruptTaskStageName(f.store, f.taskId);
+        throw new PublishError("pr-retargeted");
+      };
+    }
+    await publisher.tick();
+
+    assert.deepEqual(savedTaskStage(f.store, f.taskId), changes);
+    assert.deepEqual(f.mutations, phase === "after export" ? ["export"] : []);
+    assert.equal(f.branchHead(), null);
+    assert.equal(f.pr(), null);
+    assert.deepEqual(
+      f
+        .events()
+        .filter(({ kind }) => kind === "task.hold-command-rejected")
+        .map(({ data }) => data),
+      [
+        {
+          revision: before.revision,
+          recordRevision: String(before.revision),
+          request: { actor: "host", route: "stage-record" },
+        },
+      ],
+    );
+  });
+}
 
 test("an audit failure for a malformed stage record stops publication before authorization", async () => {
   using f = fixture();
@@ -4795,9 +4840,12 @@ for (const scenario of [
             ? "protected-paths"
             : scenario;
     assert.equal(tier?.tier, "human");
+    assert.ok(Array.isArray(tier.reasons));
     assert.ok(tier.reasons.includes(code), JSON.stringify(tier));
-    if (path || scenario.startsWith("rename-"))
+    if (path || scenario.startsWith("rename-")) {
+      assert.ok(Array.isArray(tier.paths));
       assert.ok(tier.paths.includes(path ?? githubPath));
+    }
     assert.equal(
       f.events().filter(({ kind }) => kind === "task.review-tier").length,
       1,
@@ -4871,11 +4919,9 @@ test("merge approval rejects the automatic tier after a malformed invalidation",
   await publisher.tick();
   await publisher.tick();
   assert.equal(f.stage().stage, "human-review");
-  assert.ok(
-    f.store
-      .v2TaskOperatorView(f.taskId)
-      ?.reviewTier?.reasons.includes("rule-approval-void"),
-  );
+  const reasons = f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.reasons;
+  assert.ok(Array.isArray(reasons));
+  assert.ok(reasons.includes("rule-approval-void"));
   assert.deepEqual(f.mergeCalls, []);
 });
 
@@ -6124,7 +6170,7 @@ test("a pre-7b human approval in merge-queue is invalidated exactly once and res
   const publisher = f.publisher(reopened.store);
   await publisher.tick();
   await publisher.tick();
-  assert.partialDeepStrictEqual(reopened.store.v2Task(f.taskId), {
+  assert.partialDeepStrictEqual(reopened.store.knownV2Task(f.taskId), {
     stage: "check",
     journalAttempt: attempt + 1,
     checkDigest: null,
@@ -7003,7 +7049,7 @@ for (const outcome of [
         reopened.store.workflowRead((connection) =>
           reopened.store.v2CarriedReviewPending(
             connection,
-            reopened.store.v2Task(f.taskId)!,
+            reopened.store.knownV2Task(f.taskId)!,
           ),
         ),
       );
@@ -8255,7 +8301,7 @@ for (const remoteState of ["closed", "merged"] as const) {
       assert.throws(() => f.action("accept-merged"), { code: "write-failed" });
       using reopened = openTestStore(f.filename);
       const { store } = reopened;
-      assert.deepEqual(store.v2Task(f.taskId), held);
+      assert.deepEqual(store.knownV2Task(f.taskId), held);
       assert.deepEqual(
         store.workflowRead((db) =>
           pendingPlannerAnswerCorrections(db, f.goalId),
@@ -8507,7 +8553,16 @@ for (const [kind, subjectKind] of [
     const queued = f.stage();
     const versions = f.store.v2MergeVersions(queued);
     f.store.workflowRead((db) => {
-      assert.equal(legacyMergeApproval(db, queued, versions)?.kind, "human");
+      assert.equal(
+        legacyMergeApproval(db, queued, {
+          ...versions,
+          goalAutoMerge: {
+            ...versions.goalAutoMerge,
+            method: String(versions.goalAutoMerge.method),
+          },
+        })?.kind,
+        "human",
+      );
       assert.equal(v2MergeApproval(db, queued, versions), null);
     });
 
@@ -10143,7 +10198,7 @@ for (const related of [false, true]) {
       await conductor.stop();
       using reopened = await reopenAfterSchedulerStop(f);
       const { store } = reopened;
-      const stage = () => store.v2Task(f.taskId)!;
+      const stage = () => store.knownV2Task(f.taskId)!;
       f.observeAuditFrom(store);
       const restarted = reviewConductor(
         { ...f, store, stage },
@@ -10861,7 +10916,7 @@ for (const restart of [false, true]) {
           ),
       );
     assert.equal(store.v2Task(f.taskId)?.stage, "withdrawn");
-    assert.deepEqual(store.v2Task(other.taskId), done);
+    assert.deepEqual(store.knownV2Task(other.taskId), done);
     assert.equal(operatorGoal(store, goal.id)?.discarded, true);
     assert.equal(store.getGoal(goal.id)?.status, "cancelled");
     assert.equal(

@@ -528,7 +528,7 @@ function merge(
   commit: string,
   detail: string | null = null,
 ) {
-  const state = store.v2Task(taskId)!;
+  const state = store.knownV2Task(taskId)!;
   store.workflowWrite((db, audit) => {
     const operationId = randomUUID();
     audit.append("task.publish-authorized", "task", taskId, {
@@ -698,7 +698,7 @@ test("schema 26 migration seeds the long v2 Goal and leaves the v1 Goal without 
   const store = reopened.store;
   const id = store.getGoal("G2")!.id;
   assert.equal(store.getGoalNote("G1"), null);
-  assert.equal(store.v2Task(store.listTasks(id)[0]!.id)?.stage, "plan");
+  assert.equal(store.knownV2Task(store.listTasks(id)[0]!.id)?.stage, "plan");
   const note = store.getGoalNote(id)!;
   assert.equal(note.version, 1);
   const canonical = note.sections["purpose-acceptance"][0]!;
@@ -795,7 +795,7 @@ test(
       f.store.startExecution(executionId);
       f.store.finishExecution(executionId, "succeeded");
       f.store.workflowWrite((db, audit) => {
-        const state = f.store.v2Task(taskId)!;
+        const state = f.store.knownV2Task(taskId)!;
         saveExecutorCheckpoint(
           db,
           audit,
@@ -869,7 +869,7 @@ test("Planner adoption links a withdrawn Task's progress to only the selected Ex
   )!;
   const executionId = randomUUID();
   f.store.workflowWrite((db, audit) => {
-    const state = f.store.v2Task(taskId)!;
+    const state = f.store.knownV2Task(taskId)!;
     saveExecutorCheckpoint(
       db,
       audit,
@@ -2648,7 +2648,7 @@ for (const mode of ["diagnosis", "scope", "scope scan"] as const) {
     using f = fixture();
     const goalId = register(f.store);
     const taskId = addTask(f.store, goalId);
-    const state = f.store.v2Task(taskId)!;
+    const state = f.store.knownV2Task(taskId)!;
     const held = f.store.transitionV2Task(taskId, state.revision, {
       stage: state.stage,
       reason: "recommended-replan",
@@ -2968,7 +2968,7 @@ test("an Executor clarification collects only its explanation and lets the human
           question,
           note: "",
         });
-        const state = store.v2Task(taskId)!;
+        const state = store.knownV2Task(taskId)!;
         const pending = store.v2TaskOperatorView(taskId)?.question;
         assert.ok(pending?.canAnswer);
         assert.ok(
@@ -4265,7 +4265,7 @@ test("a registered Task starts while its pending sibling prevents Goal replannin
     canContinue: () => true,
   });
   await conductor.tick();
-  const state = store.v2Task(task.id)!;
+  const state = store.knownV2Task(task.id)!;
   assert.equal(state.baseMainCommit, main);
   assert.equal(state.stage, "implement");
   store.transitionV2Task(task.id, state.revision, {
@@ -4367,7 +4367,7 @@ test("the Planner registers two overlapping Tasks in answer order and the Conduc
   });
   for (const task of [first, second]) {
     await conductor.tick();
-    const state = store.v2Task(task.id)!;
+    const state = store.knownV2Task(task.id)!;
     assert.equal(state.baseMainCommit, main);
     assert.equal(state.stage, "implement");
     store.transitionV2Task(task.id, state.revision, {
@@ -4483,7 +4483,7 @@ test("a batch adopts all handoffs in one Goal note and supplies each Task its ow
       ),
     )!;
     store.workflowWrite((db, audit) => {
-      const state = store.v2Task(taskId)!;
+      const state = store.knownV2Task(taskId)!;
       saveExecutorCheckpoint(
         db,
         audit,
@@ -4940,7 +4940,7 @@ test("Goal discard cancels queued executions and waits for a running Task result
     reason: "planned",
     baseMainCommit: main,
   });
-  const stage = store.v2Task(taskId)!;
+  const stage = store.knownV2Task(taskId)!;
   const running = store.createExecution({
     actor: "Executor",
     mode: "task",
@@ -4995,7 +4995,7 @@ test("Goal discard cancels queued executions and waits for a running Task result
     }),
     null,
   );
-  const pending = store.v2Task(taskId)!;
+  const pending = store.knownV2Task(taskId)!;
   assert.equal(pending.holdReason, "withdraw-pending");
   // A terminal Task alone is insufficient to finalize a Goal with live work.
   store.transitionV2Task(taskId, pending.revision, {

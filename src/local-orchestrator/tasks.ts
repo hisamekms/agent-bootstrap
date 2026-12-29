@@ -847,7 +847,7 @@ export function createTaskExecutor(
       v2 &&
       worker.workSessionEnabled &&
       (options.allowsWorkSession?.() ?? true);
-    const state = v2 ? store.v2Task(task.id) : null;
+    const state = v2 ? store.knownV2Task(task.id) : null;
     const checkpoint =
       state && store.workflowRead((db) => v2ExecutorCheckpoint(db, state));
     const questionRejection =

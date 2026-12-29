@@ -1,3 +1,10 @@
+import {
+  storedObject,
+  storedStrings,
+} from "../../local-orchestrator/stored-json.ts";
+import { investigatorAnswerSchema } from "../../local-orchestrator/investigator.ts";
+import { matchesAnswer } from "../../local-orchestrator/policy-answer-schema.ts";
+import { stages, type Stage } from "../../local-orchestrator/conductor.ts";
 import type {
   PlannerAnswerHistory,
   PlannerAnswerHistoryEntry,
@@ -116,6 +123,7 @@ import {
   isHumanDecision,
   pendingDecisions,
   groupProblems,
+  validReviewTier,
   validScopeRequest,
   type Activity,
   type ActivityRow,
@@ -848,6 +856,10 @@ function delegationWarning(
   );
 }
 
+function autoMergeLabel(method: unknown) {
+  return Object.entries(autoMergeLabels).find(([key]) => key === method)?.[1];
+}
+
 function proposalHasCancelledDependency(proposal: ReviewableProposal) {
   return (
     proposal.kind === "goal" &&
@@ -870,7 +882,10 @@ function proposalDependencies(proposal: ReviewableProposal) {
               "",
               textElement("span", `${index ? "、" : ""}${ref} `),
               modelTitle("span", title),
-              textElement("span", `（${goalDependencyStatuses[status]}）`),
+              textElement(
+                "span",
+                `（${goalDependencyStatuses[String(status)]}）`,
+              ),
             ),
           ),
           textElement("span", "の完了後"),
@@ -3491,7 +3506,7 @@ export function createInboxPanel(
           if (workflow.wait) full.append(taskWaitFacts(workflow.wait));
           const diffLink = prFilesLink(item);
           if (diffLink) full.append(diffLink);
-          if (workflow.reviewTier)
+          if (validReviewTier(workflow.reviewTier))
             full.append(
               facts([
                 ["レビューの確認パス", proposalList(workflow.reviewTier.paths)],
@@ -3584,12 +3599,15 @@ export function createInboxPanel(
           )
             summary.append(facts([["変更", taskMergeReviewPaths(merge)]]));
         } else if (workflow.checkApproval) {
-          const check = workflow.checkApproval;
+          const check = checkApprovalDisplay(
+            workflow.checkApproval,
+            workflow.revision,
+          );
           if (check.rebaseComparison)
             summary.append(
               textElement(
                 "p",
-                checkApprovalLapseReason(check.rebaseComparison),
+                checkApprovalLapseReason(check.rebaseComparison) ?? "",
               ),
             );
           if (check.inputsChanged.length)
@@ -3649,9 +3667,9 @@ export function createInboxPanel(
               [
                 "理由",
                 task.hostCheckRequest.rebaseComparison
-                  ? checkApprovalLapseReason(
+                  ? (checkApprovalLapseReason(
                       task.hostCheckRequest.rebaseComparison,
-                    )
+                    ) ?? "")
                   : "ホストで検査を実行する前に承認が必要です。",
               ],
               [
@@ -5574,7 +5592,12 @@ const workflowStageLabels = {
   "merge-queue": "マージ",
   done: "完了",
   withdrawn: "取り下げ済み",
-} satisfies Record<NonNullable<TaskSummary["workflowStage"]>, string>;
+} satisfies Record<Stage, string>;
+
+function workflowStageLabel(value: unknown) {
+  const stage = stages.find((stage) => stage === value);
+  return stage === undefined ? undefined : workflowStageLabels[stage];
+}
 
 function taskFlowNote(
   task: TaskSummary,
@@ -5609,7 +5632,7 @@ function taskFlowNote(
         : "依存 Task 待ち";
   }
   if (workflowStage) {
-    const label = workflowStageLabels[workflowStage];
+    const label = workflowStageLabel(workflowStage);
     if (workflowHoldReason === "executor-question")
       return "Executor の質問への回答待ち";
     if (workflowHoldReason === "merged-unbound")
@@ -5621,11 +5644,14 @@ function taskFlowNote(
       return needsDecision ? "GitHub での人のマージ待ち" : "マージの準備中";
     if (workflowStage === "human-review")
       return needsDecision ? "人のレビュー待ち" : "PR を準備中";
-    if (workflowStage === "done" || workflowStage === "withdrawn") return label;
+    if (workflowStage === "done" || workflowStage === "withdrawn")
+      return label ?? "";
     if (task.retries > 0) return `再試行 ${task.retries}回目`;
     return run ? runningState(run) : `${label}中`;
   }
   switch (task.stage) {
+    case undefined:
+      return "";
     case "done":
       return task.completionNote ?? "コミットのみ";
     case "cancelled":
@@ -6239,7 +6265,7 @@ function goalProgressHeader(
     ? current
         .map(
           ({ task, note }) =>
-            `${task.ref} · ${task.workflowStage ? workflowStageLabels[task.workflowStage] : note}`,
+            `${task.ref} · ${task.workflowStage ? workflowStageLabel(task.workflowStage) : note}`,
         )
         .join("、")
     : reason.kind === "running"
@@ -6281,7 +6307,7 @@ function goalProgressHeader(
           "自動マージ",
           goal.publish.autoMerge === "off"
             ? "なし"
-            : `あり · ${autoMergeLabels[goal.publish.autoMerge]}`,
+            : `あり · ${autoMergeLabel(goal.publish.autoMerge)}`,
         ],
         ["いまの Task", currentLabel],
         [
@@ -6695,8 +6721,7 @@ function goalScope(goal: GoalDetail) {
   ]);
 }
 
-const goalDependencyStatuses = {
-  Unknown: "状態不明",
+const goalDependencyStatuses: Readonly<Record<string, string>> = {
   done: "完了",
   active: "進行中",
   cancelled: "取り消し済み",
@@ -6719,7 +6744,8 @@ function goalDependencies(
         "ul",
         "stack",
         ...goal.dependencies.flatMap((dependency) => {
-          if (dependency.status === "missing") return [];
+          if (!("id" in dependency) || dependency.status === "missing")
+            return [];
           const { id, ref, title, status, released } = dependency;
           return group(
             "li",
@@ -6728,7 +6754,9 @@ function goalDependencies(
             modelTitle("span", title),
             textElement(
               "span",
-              released ? "外した" : goalDependencyStatuses[status],
+              released
+                ? "外した"
+                : (goalDependencyStatuses[String(status)] ?? ""),
               "meta",
             ),
             ...(goal.status === "active" &&
@@ -8426,10 +8454,7 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     human: "Operator に引き継ぐ",
     "use-resume-policy": "自動再開の条件に従う",
   };
-  const reasonLabels: Record<
-    NonNullable<typeof result>["decision"]["reason"],
-    string
-  > = {
+  const reasonLabels: Readonly<Record<string, string>> = {
     "hard-stop": "安全上の停止",
     "human-only-stop": "人の操作が必要",
     "budget-exceeded": "実行予算を超過",
@@ -8470,7 +8495,10 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
     "recommended-retry-stage": "調査役が段階の再試行を推奨",
     "recommended-repair-action": "調査役が修理操作を推奨",
   };
-  const diagnosis = result?.diagnosis;
+  const diagnosis = matchesAnswer(investigatorAnswerSchema, result?.diagnosis)
+    ? result.diagnosis
+    : undefined;
+  const decision = storedObject(result?.decision);
   const running = investigator
     ? textElement(
         "p",
@@ -8497,10 +8525,17 @@ function investigatorCard(workflow: NonNullable<TaskDetail["workflow"]>) {
                   ["勧める対応", actionLabels[diagnosis.recommended]],
                 ] as const)
               : []),
-            ["Conductor が決めた対応", actionLabels[result.decision.action]],
+            [
+              "Conductor が決めた対応",
+              Object.entries(actionLabels).find(
+                ([action]) => action === decision?.action,
+              )?.[1] ?? "",
+            ],
             [
               "振り分けの理由",
-              reasonLabels[result.decision.reason] ?? "理由を確認できません",
+              (typeof decision?.reason === "string"
+                ? reasonLabels[decision.reason]
+                : undefined) ?? "理由を確認できません",
             ],
           ]),
           ...(diagnosis
@@ -9307,7 +9342,9 @@ export function taskWorkflowControls(
       ...resumeControls("待機を解除して再開"),
     );
   }
-  const request = workflow.checkApproval;
+  const request =
+    workflow.checkApproval &&
+    checkApprovalDisplay(workflow.checkApproval, workflow.revision);
   if (!request) {
     const hold = workflow.holdReason;
     if (hold === "host-check-required" && task.hostCheckJob?.taskId === task.id)
@@ -9383,7 +9420,7 @@ export function taskWorkflowControls(
               ]),
             ]
           : []),
-        ...(reviewTier
+        ...(validReviewTier(reviewTier)
           ? [
               facts([
                 ["レビューの階層", reviewTier.tier === "human" ? "人" : "AI"],
@@ -9518,10 +9555,15 @@ export function taskWorkflowControls(
       ...(usage && atBudgetLimit
         ? [
             facts([
-              ["自動回復の試行回数", usage.attempts.toLocaleString()],
+              [
+                "自動回復の試行回数",
+                typeof usage.attempts === "number"
+                  ? usage.attempts.toLocaleString()
+                  : String(usage.attempts ?? ""),
+              ],
               [
                 "自動回復の経過時間",
-                `${Math.floor(usage.elapsedMs / 1_000).toLocaleString()} 秒`,
+                `${Math.floor(Number(usage.elapsedMs) / 1_000).toLocaleString()} 秒`,
               ],
             ]),
           ]
@@ -9562,8 +9604,8 @@ export function taskWorkflowControls(
   );
 }
 
-function checkApprovalLapseReason(comparison: CheckApprovalComparison) {
-  return {
+function checkApprovalLapseReason(comparison: { reason: unknown }) {
+  const reasons: Readonly<Record<string, string>> = {
     "approval-subject-changed":
       "rebase で検査定義または入力が変わったため、前回の承認が切れました。",
     "approval-subject-unavailable":
@@ -9571,15 +9613,21 @@ function checkApprovalLapseReason(comparison: CheckApprovalComparison) {
     "approval-already-lapsed": "前回の承認は、以前の rebase で切れています。",
     "approval-carry-over-disabled":
       "ホスト検査の設定で承認の引き継ぎが許可されていません。",
-  }[comparison.reason];
+  };
+  return typeof comparison.reason === "string"
+    ? reasons[comparison.reason]
+    : undefined;
 }
 
 function checkApprovalRebaseEvidence(
-  comparison: CheckApprovalComparison,
+  comparison: Pick<
+    CheckApprovalComparison,
+    "changedPaths" | "patch" | "omitted" | "previousHead"
+  > & { reason: unknown },
   head: string,
 ) {
   return [
-    textElement("p", checkApprovalLapseReason(comparison)),
+    textElement("p", checkApprovalLapseReason(comparison) ?? ""),
     ...(comparison.changedPaths.length
       ? [
           textElement("h4", "前回の承認から変わった検査入力"),
@@ -9613,8 +9661,42 @@ function checkApprovalRebaseEvidence(
   ];
 }
 
-function checkDefinitionEvidence(
+function checkApprovalDisplay(
   request: NonNullable<NonNullable<TaskDetail["workflow"]>["checkApproval"]>,
+  revision: number,
+) {
+  const comparison = storedObject(request.rebaseComparison);
+  return {
+    base: typeof request.base === "string" ? request.base : "",
+    head: typeof request.head === "string" ? request.head : "",
+    revision:
+      typeof request.revision === "number" ? request.revision : revision,
+    definitionDiff: storedObject(request.definitionDiff),
+    definitionDiffOmitted: request.definitionDiffOmitted,
+    inputsChanged: storedStrings(request.inputsChanged)
+      ? request.inputsChanged
+      : [],
+    inputsOmitted: request.inputsOmitted,
+    inputPatch:
+      typeof request.inputPatch === "string" ? request.inputPatch : null,
+    inputPatchOmitted: request.inputPatchOmitted,
+    rebaseComparison: comparison && {
+      reason: comparison.reason,
+      changedPaths: storedStrings(comparison.changedPaths)
+        ? comparison.changedPaths
+        : [],
+      patch: typeof comparison.patch === "string" ? comparison.patch : null,
+      omitted: Boolean(comparison.omitted),
+      previousHead:
+        typeof comparison.previousHead === "string"
+          ? comparison.previousHead
+          : "",
+    },
+  };
+}
+
+function checkDefinitionEvidence(
+  request: ReturnType<typeof checkApprovalDisplay>,
 ) {
   const displayDiff = (text: string) =>
     text.split("\n").map(escapeTerminalControls).join("\n");
@@ -12081,6 +12163,7 @@ function goalDependencyReleaseAction(
         current.status !== "active" ||
         !current.dependencies?.some(
           (entry) =>
+            "id" in entry &&
             entry.status !== "missing" &&
             entry.id === dependency.id &&
             entry.ref === dependency.ref &&
@@ -12230,7 +12313,7 @@ export function goalPublishPanel(
     option.value = value;
     method.append(option);
   }
-  method.value = publish.autoMerge;
+  method.value = String(publish.autoMerge);
   method.disabled = Boolean(blocked);
   const key = goal.id;
   const methodChanged = () => method.value !== publish.autoMerge;
@@ -12386,7 +12469,7 @@ function projectPublishSettings(
       ["リモート", publish.remote],
       ["ベース", publish.base],
       ["既定のマージ方式", publish.mergeMethod],
-      ["既定の自動マージ", autoMergeLabels[publish.autoMerge]],
+      ["既定の自動マージ", autoMergeLabel(publish.autoMerge) ?? ""],
     ]),
     textElement(
       "p",

@@ -10110,7 +10110,7 @@ async function mountReviewFailure(
             task: {
               id,
               title: task.title,
-              status: task.status,
+              status: task.status ?? "failed",
               ...note(),
             },
           },

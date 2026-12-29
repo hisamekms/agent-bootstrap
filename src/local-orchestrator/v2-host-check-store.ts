@@ -688,7 +688,8 @@ function hold(
       db,
       { at: audit.at, append: audit.append },
       state,
-    )
+    ) ||
+    state.stage === undefined
   )
     return;
   if (

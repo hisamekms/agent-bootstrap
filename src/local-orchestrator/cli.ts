@@ -1,3 +1,4 @@
+import { storedStrings } from "./stored-json.ts";
 import {
   isRetiredWorkflowCommand,
   requireWorkflowV2,
@@ -727,18 +728,21 @@ async function execute(
         if (io.json) writeJson(io, preview, false);
         else {
           writeJson(io, { ...preview, checkApproval: evidence }, false);
-          if (inputPatch !== null)
+          if (typeof inputPatch === "string")
             io.stdout.write(
               `Grading input diff\n${inputPatch.split("\n").map(escapeTerminalControls).join("\n")}\n`,
             );
         }
+        const { base, head, inputsChanged } = checkApproval;
+        if (typeof base !== "string" || typeof head !== "string")
+          return refuse(io, "invalid-transition");
         if (checkApproval.inputPatchOmitted)
           io.stdout.write(
-            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, checkApproval.inputsOmitted ? [] : checkApproval.inputsChanged))}`,
+            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(base, head, !checkApproval.inputsOmitted && storedStrings(inputsChanged) ? inputsChanged : []))}`,
           );
         if (checkApproval.definitionDiffOmitted)
           io.stdout.write(
-            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, [CHECK_DEFINITION_FILE]))}`,
+            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(base, head, [CHECK_DEFINITION_FILE]))}`,
           );
       } else {
         await writeCheckedJson({

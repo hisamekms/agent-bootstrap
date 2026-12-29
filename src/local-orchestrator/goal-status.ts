@@ -74,10 +74,9 @@ export const goalStatusRejected = "goal.status-record-rejected";
 export const invalidGoalStatus = "invalid-goal-status";
 
 export function readGoalStatus(db: Connection, id: string) {
-  const row = db
+  return db
     .query<{ status: unknown }>("SELECT status FROM goals WHERE id = ?")
     .get(id);
-  return row && { status: parseStoredGoalStatus(row.status) };
 }
 
 const goalStatusRejectedSql = (id: string) => `EXISTS (

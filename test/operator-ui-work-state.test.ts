@@ -324,7 +324,10 @@ test("Task stages distinguish runs, host blocks, and human decisions", () => {
     failed: ["failed", "failed"],
     cancelled: ["cancelled", "cancelled"],
     done: ["succeeded", "done"],
-  } satisfies Record<TaskSummary["stage"], [TaskSummary["status"], WorkState]>;
+  } satisfies Record<
+    NonNullable<TaskSummary["stage"]>,
+    [TaskSummary["status"], WorkState]
+  >;
   for (const stage of Object.keys(stages) as (keyof typeof stages)[]) {
     const [status, expected] = stages[stage];
     assert.equal(taskWorkState({ stage, status }, taskFacts), expected, stage);
@@ -451,7 +454,7 @@ test("Task progress uses timing during execution and the stage position otherwis
     done: 1,
     cancelled: 1,
     failed: 0,
-  } satisfies Record<TaskSummary["stage"], number>;
+  } satisfies Record<NonNullable<TaskSummary["stage"]>, number>;
   for (const stage of Object.keys(
     stageFractions,
   ) as (keyof typeof stageFractions)[]) {

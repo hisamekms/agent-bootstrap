@@ -11,18 +11,20 @@ import {
   type RecoveryCause,
   type StopReason,
   type TaskRecoveryBudget,
-  type TaskRecoverySnapshot,
+  type RecordedRecoveryAttempt,
 } from "./stop-reasons.ts";
 import {
   investigatorAnswerSchema,
   validInvestigatorCause,
-  isRepairActionName,
-  type DiagnosisDecision,
 } from "./investigator.ts";
 import { matchesAnswer } from "./policy-answer-schema.ts";
-import { isRepairCause, type RepairCause } from "./repair-store.ts";
+import type { RepairCause } from "./repair-store.ts";
 import type { Connection } from "./store.ts";
-import { storedV2RecoverySnapshot, type V2Task } from "./workflow-store.ts";
+import {
+  storedV2RecoverySnapshot,
+  type ReadV2Task,
+  type V2Task,
+} from "./workflow-store.ts";
 import { isReviewerDiagnosticNote } from "../reviewed-integration.ts";
 import { reviewConcernText } from "./reviewer-answer.ts";
 import {
@@ -65,13 +67,7 @@ export function scopeRoute(db: Connection, state: V2Task) {
     .get(state.taskId, state.revision);
   const saved = row && storedJsonObject(row.data);
   if (!saved) return;
-  const { executionId, action } = saved;
-  if (action === "reply" || action === "replan" || action === "human")
-    return {
-      ...saved,
-      executionId: typeof executionId === "string" ? executionId : undefined,
-      action,
-    };
+  return saved;
 }
 
 export function repeatsReplacedScopeRequest(
@@ -114,20 +110,19 @@ export type InvestigatorRun = {
   repair?: RepairCause;
 };
 
-function diagnosisAction(
-  value: unknown,
-): DiagnosisDecision["action"] | undefined {
-  if (
-    value === "human" ||
-    value === "executor-fix" ||
-    value === "replan" ||
-    value === "use-resume-policy" ||
-    isRepairActionName(value)
-  )
-    return value;
-}
+type RecordedDiagnosis = {
+  revision?: unknown;
+  executionId?: unknown;
+  cause?: unknown;
+  repair?: unknown;
+  diagnosis?: unknown;
+  decision?: unknown;
+};
 
-function recordedDiagnoses(db: Connection, taskId: string) {
+function recordedDiagnoses(
+  db: Connection,
+  taskId: string,
+): RecordedDiagnosis[] {
   return db
     .query<{ data: string; diagnosis: string | null }>(
       `SELECT e.data, d.data AS diagnosis FROM events e
@@ -138,70 +133,53 @@ function recordedDiagnoses(db: Connection, taskId: string) {
     )
     .all(taskId)
     .map(({ data, diagnosis }) => {
-      const saved = storedJsonObject(data);
-      const decision = storedObject(saved?.decision);
-      const action = diagnosisAction(decision?.action);
-      const reason =
-        typeof decision?.reason === "string" ? decision.reason : undefined;
-      const answer: unknown = diagnosis
-        ? JSON.parse(diagnosis)
-        : saved?.diagnosis;
-      const revision = safeTime(saved?.revision);
-      const executionId = saved?.executionId;
-      const cause = validInvestigatorCause(saved?.cause)
-        ? saved.cause
-        : undefined;
-      const repair = isRepairCause(saved?.repair) ? saved.repair : undefined;
-      const parsedDiagnosis = matchesAnswer(investigatorAnswerSchema, answer)
-        ? answer
-        : undefined;
-      const record = {
-        revision,
-        executionId:
-          executionId === null || typeof executionId === "string"
-            ? executionId
-            : undefined,
-        cause,
-        repair,
-        diagnosis: parsedDiagnosis,
-        decision: { ...decision, action, reason },
-      };
+      const answer: unknown = diagnosis ? JSON.parse(diagnosis) : undefined;
       return {
-        record,
-        valid:
-          revision !== undefined &&
-          revision >= 0 &&
-          (executionId === null ||
-            (typeof executionId === "string" && executionId !== "")) &&
-          cause !== undefined &&
-          action !== undefined &&
-          reason !== undefined &&
-          (answer === undefined || parsedDiagnosis !== undefined),
+        ...storedJsonObject(data),
+        ...(diagnosis && { diagnosis: answer }),
       };
     });
 }
 
-type RecordedDiagnosis = ReturnType<typeof recordedDiagnoses>[number]["record"];
-
 export function v2Diagnosis(db: Connection, taskId: string) {
-  const record = recordedDiagnoses(db, taskId)[0]?.record;
-  if (!record) return;
-  const { action, reason } = record.decision;
-  if (action !== undefined && reason !== undefined)
-    return { ...record, decision: { ...record.decision, action, reason } };
+  return recordedDiagnoses(db, taskId)[0];
+}
+
+function parsedDiagnosis(record: RecordedDiagnosis) {
+  const { revision, executionId, cause, diagnosis } = record;
+  const decision = storedObject(record.decision);
+  if (
+    typeof revision === "number" &&
+    safeTime(revision) !== undefined &&
+    revision >= 0 &&
+    (executionId === null ||
+      (typeof executionId === "string" && executionId !== "")) &&
+    validInvestigatorCause(cause) &&
+    typeof decision?.action === "string" &&
+    typeof decision.reason === "string" &&
+    (diagnosis === undefined ||
+      matchesAnswer(investigatorAnswerSchema, diagnosis))
+  )
+    return {
+      ...record,
+      revision,
+      executionId,
+      cause,
+      diagnosis,
+      decision: {
+        ...decision,
+        action: decision.action,
+        reason: decision.reason,
+      },
+    };
 }
 
 export function v2DiagnosisForReplan(db: Connection, taskId: string) {
-  // 原因がない旧記録も閲覧時の証拠になるが、自動再計画の根拠には使わない。
-  const latest = recordedDiagnoses(db, taskId)[0];
-  if (!latest?.valid) return;
-  const { record } = latest;
-  const { cause, revision, executionId } = record;
-  if (cause && revision !== undefined && executionId !== undefined)
-    return { ...record, cause, revision, executionId };
+  const record = v2Diagnosis(db, taskId);
+  return record && parsedDiagnosis(record);
 }
 
-export function currentV2Diagnosis(db: Connection, state: V2Task) {
+export function currentV2Diagnosis(db: Connection, state: ReadV2Task) {
   if (!state.holdReason) return undefined;
   // Use journal order because a diagnosis and a transition may share a timestamp.
   const latest = db
@@ -217,7 +195,10 @@ export function currentV2Diagnosis(db: Connection, state: V2Task) {
     return v2Diagnosis(db, state.taskId);
 }
 
-function investigatorRunRow(db: Connection, state: V2Task) {
+function investigatorRunRow(
+  db: Connection,
+  state: Pick<V2Task, "taskId" | "revision">,
+) {
   return db
     .query<{ at: string; data: string }>(
       `SELECT at, data FROM events
@@ -234,7 +215,7 @@ function investigatorRunRow(db: Connection, state: V2Task) {
 }
 
 /** The display only needs the start time and attachment flag, including on old runs. */
-export function v2InvestigatorRunView(db: Connection, state: V2Task) {
+export function v2InvestigatorRunView(db: Connection, state: ReadV2Task) {
   const row = investigatorRunRow(db, state);
   if (!row) return;
   const saved = storedJsonObject(row.data);
@@ -243,8 +224,8 @@ export function v2InvestigatorRunView(db: Connection, state: V2Task) {
 
 export function v2InvestigatorRun(
   db: Connection,
-  state: V2Task,
-): InvestigatorRun | null | undefined {
+  state: Pick<V2Task, "taskId" | "revision">,
+): (Omit<InvestigatorRun, "repair"> & { repair?: unknown }) | null | undefined {
   const row = investigatorRunRow(db, state);
   if (!row) return;
   const saved = storedJsonObject(row.data);
@@ -255,11 +236,11 @@ export function v2InvestigatorRun(
     typeof executionId !== "string" ||
     executionId === "" ||
     !validInvestigatorCause(cause) ||
-    typeof attachment !== "boolean" ||
-    (repair !== undefined && !isRepairCause(repair))
+    typeof attachment !== "boolean"
   )
     return null;
   return {
+    ...saved,
     at: row.at,
     revision,
     executionId,
@@ -332,7 +313,7 @@ export function plannerCreatedTask(db: Connection, taskId: string) {
 
 export function investigatorOriginalHold(
   db: Connection,
-  state: V2Task,
+  state: ReadV2Task,
   diagnosis?: RecordedDiagnosis,
 ) {
   return investigatorOriginalHoldDetails(db, state, () => diagnosis)?.code;
@@ -340,7 +321,7 @@ export function investigatorOriginalHold(
 
 export function investigatorOriginalHoldDetails(
   db: Connection,
-  state: V2Task,
+  state: ReadV2Task,
   readDiagnosis: () => RecordedDiagnosis | undefined = () =>
     currentV2Diagnosis(db, state),
 ): { code: string; at?: string } | undefined {
@@ -375,7 +356,7 @@ export function investigatorOriginalHoldDetails(
   if (
     diagnosis?.revision === undefined ||
     diagnosis.revision !== state.revision - 1 ||
-    current?.reason !== diagnosis.decision.reason
+    current?.reason !== storedObject(diagnosis.decision)?.reason
   )
     return undefined;
   const prior = holdAt.get(state.taskId, diagnosis.revision);
@@ -475,11 +456,10 @@ function parseRecordedStop(
 export function investigatorRecoverySnapshot(
   db: Connection,
   taskId: string,
-): TaskRecoverySnapshot | null {
+): { elapsedMs: number; attempts: readonly RecordedRecoveryAttempt[] } | null {
   const stored = storedV2RecoverySnapshot(db, taskId);
   if (stored === undefined) return EMPTY_RECOVERY_SNAPSHOT;
-  const snapshot = parseRecoverySnapshot(stored);
-  return snapshot;
+  return parseRecoverySnapshot(storedObject(stored));
 }
 
 export function investigatorAttachmentExhausted(
@@ -487,7 +467,7 @@ export function investigatorAttachmentExhausted(
   taskId: string,
   budget: TaskRecoveryBudget,
 ) {
-  const stored = storedV2RecoverySnapshot(db, taskId);
+  const stored = storedObject(storedV2RecoverySnapshot(db, taskId));
   if (!stored) return false;
   const { attempts, elapsedMs } = stored;
   if (!Array.isArray(attempts)) return false;
@@ -559,12 +539,11 @@ export function heldDiagnosisContext(
       failed?.result ?? actorEvidence?.evidence ?? null,
     ]),
   };
-  const history = recordedDiagnoses(db, state.taskId);
-  const prior = history.map(({ record }) => record);
+  const prior = recordedDiagnoses(db, state.taskId);
   const malformedRoutingRecord =
     malformedStop ||
     !validInvestigatorCause(cause) ||
-    history.some(({ valid }) => !valid);
+    prior.some((record) => !parsedDiagnosis(record));
   return { stop, cause, checks, prior, malformedRoutingRecord };
 }
 

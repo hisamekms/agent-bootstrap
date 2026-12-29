@@ -209,7 +209,8 @@ const wiring: Mutation[] = [
   {
     label: "停止理由を添付済みかどうかの判定に使わない",
     path: runtime,
-    before: "held.prior[0].decision?.reason === state.holdReason",
+    before:
+      "storedObject(held.prior[0].decision)?.reason ===\n                state.holdReason",
     after: "false",
   },
   {

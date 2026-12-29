@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { failureGuide, taskStopHold } from "./operator-attention.ts";
@@ -191,7 +192,10 @@ function activeGoals(
       ({ status }) => status === "missing",
     );
     const waitingFor = prerequisites.flatMap((entry) =>
-      entry.status !== "missing" && entry.status !== "done" && !entry.released
+      "id" in entry &&
+      entry.status !== "missing" &&
+      entry.status !== "done" &&
+      !entry.released
         ? [{ id: entry.id, ref: entry.ref }]
         : [],
     );
@@ -205,17 +209,22 @@ function activeGoals(
     const tasks = rows.map((row) => {
       const repair = row.stage ? latestRepair(db, row.id) : undefined;
       const human = humanTasks.get(row.id);
-      const retries =
+      const attempts =
         row.stage && !human
-          ? v2RecoverySnapshot(db, row.id)?.attempts.filter(
-              ({ kind, cause }) =>
-                cause.stage === row.stage &&
-                (kind === "transient-stage-retry" ||
-                  kind === "investigator-stage-retry" ||
-                  kind === "flaky-check-retry" ||
-                  kind === "infrastructure-retry"),
-            ).length
+          ? v2RecoverySnapshot(db, row.id)?.attempts
           : undefined;
+      const entries: unknown[] = Array.isArray(attempts) ? attempts : [];
+      const retries = entries.filter((entry) => {
+        const attempt = storedObject(entry);
+        const kind = attempt?.kind;
+        return (
+          storedObject(attempt?.cause)?.stage === row.stage &&
+          (kind === "transient-stage-retry" ||
+            kind === "investigator-stage-retry" ||
+            kind === "flaky-check-retry" ||
+            kind === "infrastructure-retry")
+        );
+      }).length;
       const task = currentTask(
         retries ? { ...row, retries } : row,
         human,

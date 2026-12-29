@@ -61,7 +61,7 @@ export function taskStopHold(code: string) {
 }
 
 type GroupedGoal = {
-  status: string;
+  status: unknown;
   nextAction?: { kind: string };
   publish: { state: string };
   turn: { owner: "idle" | "ai" | "human" | "stopped" | "done" };

@@ -18,6 +18,7 @@ import {
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
+import type { Stage } from "./conductor.ts";
 import { terminalStageList } from "./terminal-stages.ts";
 import type { DecisionAskCard } from "./decision-ask-card.ts";
 import {
@@ -94,6 +95,7 @@ import {
 } from "./operator-attention.ts";
 import { v2GoalsWithLegacyRecords } from "./workflow-v1-diagnosis.ts";
 import { readNow } from "./operator-now.ts";
+import { storedStrings } from "./stored-json.ts";
 import {
   goalEstimate,
   meanTaskWallTime,
@@ -1967,13 +1969,19 @@ function taskSummary(
   workflow?: ReturnType<OrchestratorStore["v2Task"]>,
 ) {
   const { id, ref, content, attempts, retries } = task;
+  const savedStage =
+    workflow &&
+    ("storedStage" in workflow ? workflow.storedStage : workflow.stage);
   const workflowStage = workflow?.stage;
-  const status = workflowStage ? v2TaskStatus[workflowStage] : task.status;
+  const status = savedStage
+    ? workflowStage && v2TaskStatus[workflowStage]
+    : task.status;
   const timing = timings.get(id);
   const stage =
     workflowStage === "check" || workflowStage === "ai-review"
       ? "review"
-      : taskStage(
+      : status &&
+        taskStage(
           status,
           workflowStage ? undefined : timing?.activeExecution,
           !workflowStage && "code" in task
@@ -1994,7 +2002,9 @@ function taskSummary(
     stage === "cancelled" ||
     stage === "awaiting-host-check"
       ? undefined
-      : timing?.times[stage];
+      : stage === undefined
+        ? undefined
+        : timing?.times[stage];
   const waitingToStart = stage === "registered" || workflowStage === "plan";
   const waitingFor =
     waitingToStart && dependencyFor
@@ -2014,19 +2024,21 @@ function taskSummary(
     status,
     stage,
     ...(v2 && { workflowVersion: "v2" as const }),
-    ...(workflowStage && {
-      workflowStage,
-      workflowHoldReason: workflow.holdReason,
-      ...(workflowStage === "ai-review" &&
-        !workflow.holdReason &&
-        store.workflowRead((db) =>
-          store.v2CarriedReviewPending(db, workflow),
-        ) && {
-          workflowCarryPending: true as const,
-        }),
-      ...(workflow.holdReason &&
-        store.v2HoldOwnedByAi(id) && { workflowHoldOwner: "ai" as const }),
-    }),
+    ...(workflow && savedStage
+      ? {
+          workflowStage: savedStage,
+          workflowHoldReason: workflow.holdReason,
+          ...(workflow.stage === "ai-review" &&
+            !workflow.holdReason &&
+            store.workflowRead((db) =>
+              store.v2CarriedReviewPending(db, workflow),
+            ) && {
+              workflowCarryPending: true as const,
+            }),
+          ...(workflow.holdReason &&
+            store.v2HoldOwnedByAi(id) && { workflowHoldOwner: "ai" as const }),
+        }
+      : {}),
     ...(retired && { retired }),
     ...(supersedes && {
       supersedes: { id: supersedes.id, ref: supersedes.ref },
@@ -2067,7 +2079,7 @@ const v2TaskStatus = {
   "merge-queue": "awaiting-integration",
   done: "succeeded",
   withdrawn: "cancelled",
-} as const;
+} as const satisfies Record<Stage, Task["status"]>;
 
 function taskSummaries(
   store: OrchestratorStore,
@@ -2220,7 +2232,7 @@ export function operatorGoal(
     scope,
     ...(dependencies.length && {
       dependencies: dependencies.map((dependency) =>
-        dependency.status === "missing"
+        !("title" in dependency) || dependency.status === "missing"
           ? dependency
           : { ...dependency, title: escapeTerminalControls(dependency.title) },
       ),
@@ -2362,7 +2374,15 @@ export function operatorTask(
         .map(escapeTerminalControls)
     : [];
   return {
-    ...taskSummary(store, task, context, undefined, goalWait, v2, workflow),
+    ...taskSummary(
+      store,
+      task,
+      context,
+      undefined,
+      goalWait,
+      v2,
+      v2 ? store.v2Task(task.id) : undefined,
+    ),
     goalId,
     goalRef: goal.ref,
     ...(workflow && { workflow }),
@@ -2465,7 +2485,11 @@ export async function screenPathViolations(
 
 export async function readTaskExecutorFailure(
   directory: string,
-  { id, retries, status }: Pick<Task, "id" | "retries" | "status">,
+  {
+    id,
+    retries,
+    status,
+  }: Pick<Task, "id" | "retries"> & { status: Task["status"] | undefined },
   scan = builtInCredentialScanner,
 ): Promise<ExecutorFailure | undefined> {
   if (status !== "failed") return;
@@ -2694,7 +2718,9 @@ export async function screenTaskDiagnosis(
     await checkWorkplaceText(scan, ...strictSources(diagnosis.diagnosis));
     return diagnosis;
   } catch {
-    return { decision: diagnosis.decision };
+    return diagnosis.decision === undefined
+      ? {}
+      : { decision: diagnosis.decision };
   }
 }
 
@@ -2703,7 +2729,7 @@ async function readHeldCheckRun(
   taskId: string,
   commit: string | null,
   hold: string | null,
-  stage: string | null,
+  stage: unknown,
   scan?: CredentialScanner,
 ) {
   if (
@@ -2778,7 +2804,7 @@ export async function readOperatorTask(
     workflow?.holdReason === "investigator-human" &&
     workflow.originalHoldReason === "review-concern"
   ) {
-    const state = store.v2Task(task.id);
+    const state = store.knownV2Task(task.id);
     if (state?.revision === workflow.revision) {
       const { notes, rawAnswer, reviewNotes } = store.workflowRead((db) =>
         v2ReviewConcernEvidence(db, state),
@@ -2802,11 +2828,15 @@ export async function readOperatorTask(
   const questionReviewPaths = scopeAskHumanReviewPaths(store, question?.card);
   const tier = workflow?.reviewTier;
   if (tier) {
-    try {
-      await checkWorkplaceText(scan, ...tier.paths);
-      tier.paths = tier.paths.map(escapeTerminalControls);
-    } catch {
-      tier.paths = [];
+    const { paths } = tier;
+    tier.paths = [];
+    if (storedStrings(paths)) {
+      try {
+        await checkWorkplaceText(scan, ...paths);
+        tier.paths = paths.map(escapeTerminalControls);
+      } catch {
+        // Paths that fail screening are withheld.
+      }
     }
   }
   const merge = workflow?.merge;
@@ -3473,7 +3503,7 @@ export type TaskTimelineInputs = {
   events: readonly TaskTimelineEvent[];
   earlierAttemptsOmitted?: boolean;
   attemptEventsOmitted?: boolean;
-  status: Task["status"];
+  status: Task["status"] | undefined;
   supersedesRef?: string;
   replacementRef?: string;
   updatePackages?: readonly string[] | "all";

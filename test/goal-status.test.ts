@@ -128,7 +128,7 @@ function checkStatus(store: OrchestratorStore, runId: string) {
 
 function recordPlannerAnswer(store: OrchestratorStore, taskId: string) {
   store.workflowWrite((db, audit) => {
-    const state = store.v2Task(taskId)!;
+    const state = store.knownV2Task(taskId)!;
     const pinned = transitionV2Task(db, audit, taskId, state.revision, {
       stage: "implement",
       reason: "started",
@@ -220,7 +220,7 @@ function snapshot(status: (typeof statuses)[number][1]) {
   const queued = store.createExecution(request);
   const v2 = registerGoal(store, "v2");
   const v2Task = registerTask(store, v2.id);
-  const state = store.v2Task(v2Task)!;
+  const state = store.knownV2Task(v2Task)!;
   const queuedTurn = store.reserveConductorExecution(
     "queued-before-status-change",
     {
@@ -502,7 +502,7 @@ test("不正な Goal の拒否をその場で記録し、未選択行も監査�
   store.workflowWrite((db, audit) =>
     finalizeV2GoalDiscard(db, audit, discard.id),
   );
-  assert.equal(store.getGoal(discard.id)?.status, "Unknown");
+  assert.equal(store.getGoal(discard.id)?.status, "paused");
   assert.deepEqual(
     store.workflowRead((db) =>
       db.query("SELECT status FROM goals WHERE id = ?").get(discard.id),

@@ -7,8 +7,8 @@ import {
   transitionV2Task,
   validateStoredV2TaskStage,
   v2Task,
-  type RecoveryWait,
-  type V2Task,
+  type RecordedRecoveryWait,
+  type ReadV2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
@@ -19,7 +19,7 @@ export type HostOutageProbe = {
   revision: number;
   journalAttempt: number;
   previousAttempt: number;
-  wait: RecoveryWait;
+  wait: RecordedRecoveryWait;
   outageDeadlineMs: number;
   deadlineMs: number;
   ordinal: number;
@@ -27,8 +27,8 @@ export type HostOutageProbe = {
 
 export function outageProbeQuestionPending(
   db: Connection,
-  state: V2Task,
-  wait: RecoveryWait,
+  state: ReadV2Task,
+  wait: RecordedRecoveryWait,
 ) {
   return (
     state.stage === "implement" &&
@@ -187,6 +187,7 @@ export function finishHostOutageProbe(
   // 無効な Task でも共有の試行枠は解放し、Task の待ちの記録は残す。
   const state = v2Task(db, probe.taskId);
   if (!state || !validateStoredV2TaskStage(db, audit, state)) return false;
+  if (state.stage === undefined) return false;
   if (rejectedHold)
     finishV2RecoveryWait(db, audit, probe.taskId, probe.wait, now, "human");
   if (retainJournal || state.revision !== probe.revision) return true;

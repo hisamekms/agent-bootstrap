@@ -69,7 +69,7 @@ function fixture(maxTasks = 1) {
   const reviewRuleVersion = store.v2ReviewRulesVersion(goalId);
   const taskId = store.nextStartableV2Task()!.taskId;
   function state() {
-    return store.v2Task(taskId)!;
+    return store.knownV2Task(taskId)!;
   }
   store.transitionV2Task(taskId, state().revision, {
     stage: "check",
@@ -246,7 +246,7 @@ test("v2 host approval is human-only, survives a stage retry, and is consumed at
   );
   reopened.store.clearInterruptedHostCheck(batchId, "operator-ui");
   assert.equal(reopened.store.hostCheckJob(), null);
-  const held = reopened.store.v2Task(taskId)!;
+  const held = reopened.store.knownV2Task(taskId)!;
   assert.equal(held.holdReason, "host-check-interrupted");
   const resumed = reopened.store.resumeV2Task(
     taskId,
@@ -943,7 +943,7 @@ for (const action of [
       revision: approved.revision,
       request: { actor: "host", route: "stage-record" },
     });
-    assert.deepEqual(active.v2Task(taskId), corrupted);
+    assert.deepEqual(active.knownV2Task(taskId), corrupted);
 
     if (action === "quarantined interrupt") {
       assert.throws(() => active.workflowWrite(() => {}), {

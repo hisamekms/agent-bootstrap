@@ -173,18 +173,21 @@ type TaskFlowSnapshot = {
   holdReason?: string | null;
 };
 
-function restoreTaskDecisionFlow(state: TaskFlowSnapshot) {
-  if (!stages.includes(state.stage)) return null;
+function restoreTaskDecisionFlow(
+  state: Omit<TaskFlowSnapshot, "stage"> & { stage: unknown },
+) {
+  const stage = stages.find((stage) => stage === state.stage);
+  if (stage === undefined) return null;
   return Workflow.restoreTaskFlow({
     id: decisionId,
-    state: toModelStage[state.stage],
+    state: toModelStage[stage],
     roundTrips: state.roundTrips,
     hold: state.holdReason ?? "",
   });
 }
 
 export function decideTaskFlowChange(
-  state: TaskFlowSnapshot,
+  state: Omit<TaskFlowSnapshot, "stage"> & { stage: unknown },
   run: (
     flow: Workflow.TaskFlow,
   ) => Result<
@@ -205,7 +208,7 @@ export function decideTaskFlowChange(
 }
 
 export function decideStoredTaskFlowChange(
-  state: TaskFlowSnapshot,
+  state: Omit<TaskFlowSnapshot, "stage"> & { stage: unknown },
   run: Parameters<typeof decideTaskFlowChange>[1],
 ) {
   if (

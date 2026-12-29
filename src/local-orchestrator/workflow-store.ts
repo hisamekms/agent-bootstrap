@@ -82,10 +82,7 @@ import {
   taskFlowFromAnyState,
   type Stage,
 } from "./conductor.ts";
-import {
-  auditRejectedTaskHold,
-  recordRejectedTaskHold,
-} from "./task-hold-rejection.ts";
+import { recordRejectedTaskHold } from "./task-hold-rejection.ts";
 import { settleRepairOnTransition } from "./repair-store.ts";
 import {
   CHECK_CONFIG_BYTES,
@@ -94,8 +91,6 @@ import {
   CHECK_WHERE,
   checksConfigJson,
   checksDigest,
-  checksContent,
-  parseChecksConfig,
   type CheckWhen,
   type CheckWhere,
   type ResolvedChecks,
@@ -115,21 +110,19 @@ import {
 import {
   accountRecoveryAttempt,
   EMPTY_RECOVERY_SNAPSHOT,
-  isRecoverableCode,
-  parseRecoverySnapshot,
+  parseRecoveryCause,
   sameRecoveryCause,
   safeTime,
   type RecoveryAttempt,
   type StopReason,
   type TaskRecoveryBudget,
-  type TaskRecoverySnapshot,
 } from "./stop-reasons.ts";
 import {
+  addStoredNumber,
   storedJsonObject,
   storedObject,
   storedStrings,
 } from "./stored-json.ts";
-import { VerificationConfigError } from "./verification.ts";
 import type { Connection } from "./store.ts";
 import { terminalStageList, terminalStages } from "./terminal-stages.ts";
 
@@ -825,7 +818,7 @@ export function plannerActiveTasks(db: Connection, goalId: string) {
       taskId: string;
       goalId: string;
       title: string;
-      stage: Stage;
+      stage: unknown;
       paths: string;
     }>(
       `SELECT s.task_id AS taskId, s.goal_id AS goalId, s.stage,
@@ -837,10 +830,12 @@ export function plannerActiveTasks(db: Connection, goalId: string) {
     )
     .all(goalId);
   return {
-    activeTasks: rows.slice(0, 32).map(({ paths, ...task }) => ({
-      ...task,
-      predictedPaths: JSON.parse(paths) as string[],
-    })),
+    activeTasks: rows.slice(0, 32).map(({ paths, ...task }) => {
+      const predictedPaths: unknown = JSON.parse(paths);
+      if (!Array.isArray(predictedPaths)) throw new ContractError();
+      const savedPaths: unknown[] = predictedPaths;
+      return { ...task, predictedPaths: savedPaths };
+    }),
     activeTasksTruncated: rows.length > 32,
   };
 }
@@ -1171,8 +1166,9 @@ function validStageRecordFields(
   );
 }
 
-export function validStoredV2TaskStage(task: V2Task): boolean {
+export function validStoredV2TaskStage(task: ReadV2Task): boolean {
   return (
+    task.stage !== undefined &&
     safeTime(task.revision) !== undefined &&
     validStageCount(task.revision) &&
     validStageRecordFields(task)
@@ -1182,7 +1178,7 @@ export function validStoredV2TaskStage(task: V2Task): boolean {
 export function validateStoredV2TaskStage(
   db: Connection,
   audit: WorkflowAudit,
-  task: V2Task,
+  task: ReadV2Task,
 ): boolean {
   if (validStoredV2TaskStage(task)) return true;
   return rejectStoredV2TaskStage(db, audit, task);
@@ -1226,7 +1222,7 @@ export type V2TaskChange = {
 } & {
   stage: Stage;
   reason: string;
-  recoveryWait?: RecoveryWait;
+  recoveryWait?: RecordedRecoveryWait;
   stop?: StopReason;
   investigatorOriginalHold?: string;
 };
@@ -1236,6 +1232,12 @@ export type RecoveryWait = {
   readonly stop: Extract<StopReason, { kind: "recoverable" }>;
   readonly resumeRecovery?: true;
   readonly retryFields?: Pick<V2TaskChange, "journalAttempt">;
+};
+
+type RecoverableStop = RecoveryWait["stop"];
+
+export type RecordedRecoveryWait = Omit<RecoveryWait, "stop"> & {
+  readonly stop: Omit<RecoverableStop, "code"> & { readonly code: string };
 };
 
 export const v2HoldCommandRejected = (taskId: string, revision: string) =>
@@ -1290,7 +1292,7 @@ export const v2CurrentRecoveryWait = (
        AND e.kind = 'task.stage-changed' AND NOT ${v2HoldCommandRejected(taskId, revision)}
      ORDER BY e.rowid DESC LIMIT 1)`;
 
-function parseRecoveryWait(value: unknown): RecoveryWait | null {
+function parseRecoveryWait(value: unknown): RecordedRecoveryWait | null {
   const wait = storedObject(value);
   const stop = storedObject(wait?.stop);
   const condition = storedObject(stop?.condition);
@@ -1299,7 +1301,7 @@ function parseRecoveryWait(value: unknown): RecoveryWait | null {
     !stop ||
     !condition ||
     stop.kind !== "recoverable" ||
-    !isRecoverableCode(stop.code) ||
+    typeof stop.code !== "string" ||
     typeof stop.deadlineMs !== "number" ||
     typeof wait.startedAtMs !== "number"
   )
@@ -1345,8 +1347,8 @@ function parseRecoveryWait(value: unknown): RecoveryWait | null {
 
 export function v2RecoveryWait(
   db: Connection,
-  task: V2Task,
-): RecoveryWait | null {
+  task: ReadV2Task,
+): RecordedRecoveryWait | null {
   if (!validStoredV2TaskStage(task)) return null;
   // A rejected wait needs operator attention for this version of the Task.
   const row = db
@@ -1361,8 +1363,8 @@ export function v2RecoveryWait(
 
 export function v2RecoveryWaitMatches(
   db: Connection,
-  state: V2Task,
-  expected: RecoveryWait,
+  state: ReadV2Task,
+  expected: RecordedRecoveryWait,
 ) {
   const wait = v2RecoveryWait(db, state);
   if (!wait) return false;
@@ -1376,7 +1378,7 @@ export function v2RecoveryWaitMatches(
 
 export function v2InvalidRecoveryWait(
   db: Connection,
-  task: V2Task,
+  task: Pick<V2Task, "taskId" | "revision" | "holdReason">,
   includeStale = false,
 ): boolean {
   const latest = db
@@ -1393,29 +1395,40 @@ export function v2InvalidRecoveryWait(
   return latest?.invalid === 1;
 }
 
-export function storedV2RecoverySnapshot(db: Connection, taskId: string) {
+export function storedV2RecoverySnapshot(
+  db: Connection,
+  taskId: string,
+): unknown {
   const row = db
     .query<{ data: string }>("SELECT data FROM v2_recovery WHERE task_id = ?")
     .get(taskId);
-  return row ? storedJsonObject(row.data) : undefined;
+  const saved: unknown = row ? JSON.parse(row.data) : undefined;
+  return saved;
 }
 
 export function v2RecoverySnapshot(
   db: Connection,
   taskId: string,
-): TaskRecoverySnapshot | null {
+): { attempts: unknown; elapsedMs: unknown } | null {
   const stored = storedV2RecoverySnapshot(db, taskId);
   if (stored === undefined) return null;
-  const snapshot = parseRecoverySnapshot(stored);
-  if (!snapshot) throw new ContractError();
-  return snapshot;
+  if (stored === null) throw new TypeError("Missing Task recovery record");
+  const snapshot = storedObject(stored);
+  return { attempts: snapshot?.attempts, elapsedMs: snapshot?.elapsedMs ?? 0 };
+}
+
+function recordedAttemptCount(attempts: unknown) {
+  if (attempts == null) throw new TypeError("Missing Task recovery attempts");
+  if (Array.isArray(attempts) || typeof attempts === "string")
+    return attempts.length;
+  return storedObject(attempts)?.length;
 }
 
 export function v2RecordedRecoveryUsage(db: Connection, taskId: string) {
   const snapshot = v2RecoverySnapshot(db, taskId);
   return (
     snapshot && {
-      attempts: snapshot.attempts.length,
+      attempts: recordedAttemptCount(snapshot.attempts),
       elapsedMs: snapshot.elapsedMs,
     }
   );
@@ -1424,7 +1437,7 @@ export function v2RecordedRecoveryUsage(db: Connection, taskId: string) {
 function saveRecovery(
   db: Connection,
   taskId: string,
-  snapshot: TaskRecoverySnapshot,
+  snapshot: NonNullable<ReturnType<typeof v2RecoverySnapshot>>,
 ) {
   db.query(
     `INSERT INTO v2_recovery (task_id, data) VALUES (?, ?)
@@ -1441,10 +1454,20 @@ export function recordV2RecoveryAttempt(
   attempt: RecoveryAttempt,
 ) {
   const snapshot = v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
-  const sameCause = snapshot.attempts.some(({ cause }) =>
-    sameRecoveryCause(cause, attempt.cause),
+  if (!Array.isArray(snapshot.attempts))
+    throw new TypeError("Invalid Task recovery attempts");
+  const attempts: unknown[] = snapshot.attempts;
+  const sameCause = attempts.some((entry) => {
+    const cause = storedObject(entry)?.cause;
+    if (cause == null) throw new TypeError("Missing Task recovery cause");
+    const parsed = parseRecoveryCause(cause);
+    return parsed !== undefined && sameRecoveryCause(parsed, attempt.cause);
+  });
+  const result = accountRecoveryAttempt(
+    budget,
+    { ...snapshot, attempts },
+    attempt,
   );
-  const result = accountRecoveryAttempt(budget, snapshot, attempt);
   audit.append(
     result.ok ? "task.recovery-attempt" : "task.recovery-exhausted",
     "task",
@@ -1468,12 +1491,12 @@ export function recordV2RecoveryDuration(
 ) {
   const snapshot =
     v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
-  const elapsedMs = snapshot.elapsedMs + durationMs;
+  const elapsedMs = addStoredNumber(snapshot.elapsedMs, durationMs);
   audit.append("task.recovery-duration", "task", state.taskId, {
     revision: state.revision,
     stage: state.stage,
     durationMs,
-    attempts: snapshot.attempts.length,
+    attempts: recordedAttemptCount(snapshot.attempts),
     elapsedMs,
   });
   saveRecovery(db, state.taskId, { ...snapshot, elapsedMs });
@@ -1490,7 +1513,7 @@ export function resetV2RecoveryBudget(
     reason,
     previous,
     previousUsage: {
-      attempts: previous.attempts.length,
+      attempts: recordedAttemptCount(previous.attempts),
       elapsedMs: previous.elapsedMs,
     },
   });
@@ -1501,8 +1524,8 @@ export function finishV2RecoveryWait(
   db: Connection,
   audit: WorkflowAudit,
   taskId: string,
-  wait: Pick<RecoveryWait, "startedAtMs"> & {
-    stop: Pick<RecoveryWait["stop"], "code" | "deadlineMs">;
+  wait: Pick<RecordedRecoveryWait, "startedAtMs"> & {
+    stop: Pick<RecordedRecoveryWait["stop"], "code" | "deadlineMs">;
   },
   now: number,
   result: "resume" | "human" | "operator-cancelled" | "operator-resumed",
@@ -1539,44 +1562,47 @@ type TaskStageRow = Omit<V2Task, "stage" | "holdReason"> & {
   holdReason: unknown;
 };
 
-function parseTaskStageRow(row: TaskStageRow): V2Task | null {
+// 未知の段階も閲覧・監査には残し、TaskFlow には渡さない。
+type UnrecognizedV2Task = Omit<V2Task, "stage"> & {
+  stage: undefined;
+  storedStage: unknown;
+};
+
+export type ReadV2Task = V2Task | UnrecognizedV2Task;
+
+function parseTaskStageRow(row: TaskStageRow): ReadV2Task {
   const stage = stages.find((stage) => stage === row.stage);
-  const { holdReason } = row;
-  return stage !== undefined &&
+  const { holdReason, ...rest } = row;
+  if (
+    stage !== undefined &&
     (holdReason === null || typeof holdReason === "string")
-    ? { ...row, stage, holdReason }
-    : null;
+  )
+    return { ...rest, stage, holdReason };
+  return {
+    ...rest,
+    stage: undefined,
+    holdReason: typeof holdReason === "string" ? holdReason : null,
+    storedStage: row.stage,
+  };
 }
 
-export function v2Task(
-  db: Connection,
-  taskId: string,
-  audit?: WorkflowAudit,
-  route?: "goal-discard",
-): V2Task | null {
+export function v2Task(db: Connection, taskId: string): ReadV2Task | null {
   const row = db
     .query<TaskStageRow>(`${taskStageRows} WHERE s.task_id = ?`)
     .get(taskId);
-  if (!row) return null;
-  const task = parseTaskStageRow(row);
-  if (!task && audit) {
-    if (route)
-      auditRejectedTaskHold(
-        db,
-        audit,
-        {
-          taskId: row.taskId,
-          revision: row.revision,
-          ...(typeof row.stage === "string" && { stage: row.stage }),
-          ...(typeof row.holdReason === "string" || row.holdReason === null
-            ? { holdReason: row.holdReason }
-            : {}),
-        },
-        { actor: "host", route },
-      );
-    else rejectStoredV2TaskStage(db, audit, row);
-  }
-  return task;
+  return row && parseTaskStageRow(row);
+}
+
+export function knownV2Task(
+  db: Connection,
+  taskId: string,
+  audit?: WorkflowAudit,
+): V2Task | null {
+  const task = v2Task(db, taskId);
+  if (!task) return null;
+  if (task.stage !== undefined) return task;
+  if (audit) validateStoredV2TaskStage(db, audit, task);
+  return null;
 }
 
 // 使用する書き込みトランザクション内で、段階に付随する記録より先に確認する。
@@ -1585,9 +1611,10 @@ export function currentV2TaskForWrite(
   audit: WorkflowAudit,
   expected: Pick<V2Task, "taskId" | "revision">,
 ): V2Task | null {
-  const current = v2Task(db, expected.taskId, audit);
+  const current = v2Task(db, expected.taskId);
   return current?.revision === expected.revision &&
-    validateStoredV2TaskStage(db, audit, current)
+    validateStoredV2TaskStage(db, audit, current) &&
+    current.stage !== undefined
     ? current
     : null;
 }
@@ -1604,7 +1631,7 @@ export function invalidV2TaskStages(db: Connection) {
     .all()
     .filter((row) => {
       const task = parseTaskStageRow(row);
-      return !task || !validStoredV2TaskStage(task);
+      return !validStoredV2TaskStage(task);
     })
     .map(({ taskId }) => taskId);
 }
@@ -1633,7 +1660,10 @@ export function v2PublishReady(db: Connection, state: V2Task): boolean {
   return !!v2PublishEvidence(db, state);
 }
 
-export function v2HeldMerge(db: Connection, state: V2Task) {
+export function v2HeldMerge(
+  db: Connection,
+  state: Pick<V2Task, "taskId" | "revision" | "prNumber" | "holdReason">,
+) {
   if (state.holdReason !== "merged-unbound") return null;
   return db
     .query<{
@@ -1917,7 +1947,7 @@ export function saveV2CheckEvidence(
 
 function v2CheckEvidence(
   db: Connection,
-  state: V2Task,
+  state: Pick<V2Task, "taskId" | "revision">,
   kind: "approval" | "feedback",
 ) {
   const row = db
@@ -2057,125 +2087,28 @@ export function v2AdvisoryChecks(
       state.checkDigest,
     )
     .map(({ result, ...run }) => {
-      const { exitCode = null, lastLines = [] } = JSON.parse(result ?? "{}");
-      return { ...run, exitCode, tail: lastLines.join("\n") };
+      const value: unknown = JSON.parse(result ?? "{}");
+      if (value === null) throw new ContractError();
+      const { exitCode = null, lastLines = [] } = storedObject(value) ?? {};
+      if (!Array.isArray(lastLines)) throw new ContractError();
+      return {
+        ...run,
+        exitCode,
+        tail: lastLines.join("\n"),
+      };
     });
-}
-
-function parseCheckDefinitionContent(value: unknown) {
-  const content = storedObject(value);
-  if (!content || content.v !== 1) return null;
-  const { v: _version, ...config } = content;
-  try {
-    return checksContent(parseChecksConfig(config, "approved"));
-  } catch (error) {
-    if (error instanceof VerificationConfigError) return null;
-    throw error;
-  }
-}
-
-function parseCheckApprovalComparison(
-  value: unknown,
-): CheckApprovalComparison | undefined {
-  const record = storedObject(value);
-  if (!record) return;
-  const {
-    approvalId,
-    previousHead,
-    previousDigest,
-    currentDigest,
-    reason,
-    changedPaths,
-    patch,
-    omitted,
-  } = record;
-  if (
-    typeof approvalId === "string" &&
-    typeof previousHead === "string" &&
-    (previousDigest === null || typeof previousDigest === "string") &&
-    (currentDigest === null || typeof currentDigest === "string") &&
-    (reason === "approval-subject-changed" ||
-      reason === "approval-subject-unavailable" ||
-      reason === "approval-already-lapsed" ||
-      reason === "approval-carry-over-disabled") &&
-    storedStrings(changedPaths) &&
-    (patch === null || typeof patch === "string") &&
-    typeof omitted === "boolean"
-  )
-    return {
-      ...record,
-      approvalId,
-      previousHead,
-      previousDigest,
-      currentDigest,
-      reason,
-      changedPaths,
-      patch,
-      omitted,
-    };
 }
 
 export function v2CheckApprovalRequest(
   db: Connection,
-  state: V2Task,
-): V2CheckApprovalRequest | null {
+  state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
+): Partial<Record<keyof V2CheckApprovalRequest, unknown>> | null {
   if (state.holdReason !== "check-approval-required") return null;
   const request = v2CheckEvidence(db, state, "approval");
-  const binding = parseCheckApprovalBinding(request);
-  if (!request || !binding) return null;
-  const {
-    configVersion,
-    definitionDiff = null,
-    definitionDiffDigest,
-    definitionDiffOmitted,
-    inputsChanged = [],
-    inputsOmitted = 0,
-    inputsChangedDigest,
-    inputPatch = null,
-    inputPatchOmitted = false,
-    rebaseComparison,
-    revision = state.revision,
-    ...rest
-  } = request;
-  if (
-    typeof configVersion !== "string" ||
-    !storedStrings(inputsChanged) ||
-    typeof inputsOmitted !== "number" ||
-    (inputPatch !== null && typeof inputPatch !== "string") ||
-    typeof inputPatchOmitted !== "boolean" ||
-    typeof revision !== "number"
-  )
-    return null;
-  const diff = storedObject(definitionDiff);
-  const before = parseCheckDefinitionContent(diff?.before);
-  const after = parseCheckDefinitionContent(diff?.after);
-  if (
-    definitionDiff !== null &&
-    (!diff ||
-      (diff.before !== null && !before) ||
-      (diff.after !== null && !after))
-  )
-    return null;
-  const comparison = parseCheckApprovalComparison(rebaseComparison);
-  if (rebaseComparison !== undefined && !comparison) return null;
-  // Older evidence could contain only the binding, or a patch for only the displayed paths.
-  return {
-    ...rest,
-    ...binding,
-    configVersion,
-    definitionDiff: diff && { before, after },
-    ...(typeof definitionDiffDigest === "string" && { definitionDiffDigest }),
-    ...(typeof definitionDiffOmitted === "boolean" && {
-      definitionDiffOmitted,
-    }),
-    inputsChanged,
-    inputsOmitted,
-    ...(typeof inputsChangedDigest === "string" && { inputsChangedDigest }),
-    inputPatch: inputsOmitted ? null : inputPatch,
-    inputPatchOmitted: !!inputsOmitted || inputPatchOmitted,
-    ...(comparison && { rebaseComparison: comparison }),
-    revision,
-  };
+  // Older evidence could contain a patch for only the displayed subset of paths.
+  return request?.inputsOmitted
+    ? { ...request, inputPatch: null, inputPatchOmitted: true }
+    : request;
 }
 
 function modelCheckApprovalAnchor(
@@ -2392,7 +2325,7 @@ type MergeVersions = {
   reviewRulesVersion: string;
   tierRule?: ReviewAutoMerge;
   humanPathPolicyUnavailable?: boolean;
-  goalAutoMerge?: { method: string; revision: number };
+  goalAutoMerge?: { method: unknown; revision: number };
 };
 
 function latestReviewDecisionRow(db: Connection, taskId: string) {
@@ -2549,7 +2482,7 @@ export function v2MergeApproval(
           versions.humanPathPolicyUnavailable,
         ),
         hadCollisions: state.collisions > 0,
-        goalMergeMethod: versions.goalAutoMerge?.method ?? "",
+        goalMergeMethod: approvalText(versions.goalAutoMerge?.method) ?? "",
         ...(goalRevision !== undefined && { goalRevision }),
         ...(observedRuleApprovalId !== undefined && { observedRuleApprovalId }),
       },
@@ -2585,11 +2518,13 @@ export function v2MergeApproval(
     : null;
 }
 
+export type RecordedReviewTier = { [Field in keyof ReviewTier]: unknown };
+
 export function v2ReviewTierEvidence(
   db: Connection,
   state: V2Task,
   versions: MergeVersions & { pinnedChecks?: { configVersion: string } },
-): ReviewTier | null {
+): RecordedReviewTier | null {
   const row = db
     .query<{ data: string }>(
       `SELECT data FROM events WHERE subject_id = ?
@@ -2625,16 +2560,6 @@ export function v2ReviewTierEvidence(
     changedFiles,
     changedLines,
   } = saved;
-  if (
-    (tier !== "human" && tier !== "ai") ||
-    !storedStrings(reasons) ||
-    !storedStrings(paths) ||
-    typeof outsidePredicted !== "number" ||
-    !storedStrings(outsidePredictedPaths) ||
-    (changedFiles !== undefined && typeof changedFiles !== "number") ||
-    (changedLines !== undefined && typeof changedLines !== "number")
-  )
-    return null;
   return {
     tier,
     reasons,
@@ -2807,7 +2732,7 @@ export function v2MergeAuthorization(
   if (
     !automaticMergeAuthorized(
       humanOnly,
-      versions.goalAutoMerge?.method,
+      approvalText(versions.goalAutoMerge?.method),
       safeTime(versions.goalAutoMerge?.revision),
     )
   )
@@ -2842,11 +2767,11 @@ export function v2RejectedMergeMethod(
 
 type V2MergeIntent = {
   operationId: string;
-  destination?: PublishDestination;
+  destination: PublishDestination;
   head: string;
   base: string;
   number: number;
-  method?: TaskMergeMethod;
+  method: TaskMergeMethod;
   approvalId?: string;
   goalAutoMergeRevision?: number;
 };
@@ -2878,69 +2803,28 @@ export function v2UnresolvedMergeIntents(db: Connection, taskId: string) {
     )
     .all(taskId);
   const intents = new Map<
-    string,
-    V2MergeIntent & { at: string; acceptedAt: string | null }
+    unknown,
+    StoredV2MergeIntent & { at: string; acceptedAt: string | null }
   >();
   for (const { data, at, acceptedAt } of rows) {
     const saved = storedJsonObject(data);
     if (!saved) throw new ContractError();
-    const {
-      operationId,
-      head,
-      base,
-      number,
-      method,
-      approvalId,
-      goalAutoMergeRevision,
-      destination: savedDestination,
-      ...rest
-    } = saved;
-    if (
-      typeof operationId !== "string" ||
-      typeof head !== "string" ||
-      typeof base !== "string" ||
-      typeof number !== "number"
-    )
-      throw new ContractError();
-    const destination = storedObject(savedDestination);
-    const { remote, repository, base: baseRef, branch } = destination ?? {};
-    // 旧記録の未決判定には、宛先や方式がなくても操作 ID と候補を使える。
-    const intent: V2MergeIntent = {
-      ...rest,
-      operationId,
-      head,
-      base,
-      number,
-      ...(isTaskMergeMethod(method) && { method }),
-      ...(typeof remote === "string" &&
-        typeof repository === "string" &&
-        typeof baseRef === "string" &&
-        typeof branch === "string" && {
-          destination: { remote, repository, base: baseRef, branch },
-        }),
-      ...(typeof approvalId === "string" && { approvalId }),
-      ...(typeof goalAutoMergeRevision === "number" && {
-        goalAutoMergeRevision,
-      }),
-    };
+    const { operationId } = saved;
     if (!intents.has(operationId))
-      intents.set(operationId, {
-        ...intent,
-        at,
-        acceptedAt,
-      });
+      intents.set(operationId, { ...saved, at, acceptedAt });
   }
   return [...intents.values()];
 }
 
+type StoredV2MergeIntent = Partial<Record<keyof V2MergeIntent, unknown>>;
+
 export function recordV2MergeResult(
   audit: WorkflowAudit,
   taskId: string,
-  intent: V2MergeIntent,
+  intent: StoredV2MergeIntent,
   evidence: object,
 ) {
   const { operationId, destination, head, base, number, method } = intent;
-  if (!destination || !method) throw new ContractError();
   audit.append("task.publish-result", "task", taskId, {
     ...evidence,
     operationId,
@@ -3098,7 +2982,11 @@ export function v2MergeCommitPending(
     .get(taskId, number);
 }
 
-export function v2MergeWait(db: Connection, state: V2Task, activeOnly = true) {
+export function v2MergeWait(
+  db: Connection,
+  state: Pick<V2Task, "taskId" | "revision">,
+  activeOnly = true,
+) {
   return db
     .query<{ at: string; deadline: string; reason: string }>(
       `SELECT at, json_extract(data, '$.deadline') AS deadline,
@@ -3354,7 +3242,7 @@ export function beginV2Stage(
   maxActiveTasksPerGoal: number,
   splitExecutorVm?: true,
 ) {
-  const task = v2Task(db, identifier(taskId), audit);
+  const task = knownV2Task(db, identifier(taskId), audit);
   if (
     !task ||
     !validateStoredV2TaskStage(db, audit, task) ||
@@ -3379,7 +3267,7 @@ function auditStage(
   from: Stage | null,
   task: V2Task,
   reason: string,
-  recoveryWait?: RecoveryWait,
+  recoveryWait?: RecordedRecoveryWait,
   stop?: StopReason,
   investigatorOriginalHold?: string,
 ) {
@@ -3499,26 +3387,28 @@ export function finalizeV2GoalDiscard(
   const { changes } = db
     .query("UPDATE goals SET status = ? WHERE id = ?")
     .run(status, goalId);
-  if (changes)
+  if (changes) {
+    const savedOrigin: unknown = JSON.parse(origin);
     audit.append("goal.status", "goal", goalId, {
       status,
       workflow: "v2",
       discarded: true,
-      origin: JSON.parse(origin),
+      origin: savedOrigin,
     });
+  }
 }
 
 export function requestV2TaskWithdrawal(
   db: Connection,
   audit: WorkflowAudit,
-  state: V2Task,
+  state: ReadV2Task,
   reason: "operator-withdraw" | "goal-discard",
 ) {
   const change = decideStoredTaskFlowChange(
     state,
     taskFlowFromAnyState.requestWithdrawal,
   );
-  if (!change) {
+  if (!change || state.stage === undefined) {
     if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
     return recordRejectedTaskHold(db, audit, state, {
       actor: "host",
@@ -3541,7 +3431,10 @@ export function requestV2TaskWithdrawal(
   });
 }
 
-export function v2PlannerOverturnBoundaryHeld(db: Connection, state: V2Task) {
+export function v2PlannerOverturnBoundaryHeld(
+  db: Connection,
+  state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
+) {
   return (
     state.holdReason !== null &&
     db
@@ -3561,7 +3454,7 @@ export function transitionV2Task(
   revision: number,
   change: V2TaskChange,
 ): V2Task | null {
-  const current = v2Task(db, identifier(taskId), audit);
+  const current = knownV2Task(db, identifier(taskId), audit);
   if (
     !current ||
     !validateStoredV2TaskStage(db, audit, current) ||

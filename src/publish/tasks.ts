@@ -81,6 +81,7 @@ import {
   transitionV2Task,
   validateStoredV2TaskStage,
   v2StageRecordRejected,
+  knownV2Task,
   v2Task,
   v2TaskPullRequestCheck,
   v2MergeApproval,
@@ -104,6 +105,7 @@ import {
   v2PublishReady,
   v2PlannerOverturnBoundaryHeld,
   type V2Task,
+  type RecordedReviewTier,
   type V2AlreadyApplied,
   type V2TaskChange,
   type WorkflowAudit,
@@ -189,6 +191,11 @@ function prDescriptionEvidence(
   if (humanApproved) return "human-approved";
   if (digest === undefined) return "legacy";
   return digest === null ? "unavailable" : "recorded";
+}
+
+function reviewReasonList(reasons: unknown): string | unknown[] {
+  if (typeof reasons === "string" || Array.isArray(reasons)) return reasons;
+  throw new TypeError("Invalid saved review tier reasons");
 }
 
 async function screen(
@@ -541,15 +548,18 @@ export class TaskPublisher {
               s.rowid`,
         )
         .all()
-        .map(({ id, busy }) => {
-          const state = v2Task(db, id)!;
-          return {
-            state,
-            busy: !!busy,
-            priority:
-              state.stage === "merge-queue" &&
-              v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
-          };
+        .flatMap(({ id, busy }) => {
+          const state = knownV2Task(db, id);
+          if (!state) return [];
+          return [
+            {
+              state,
+              busy: !!busy,
+              priority:
+                state.stage === "merge-queue" &&
+                v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
+            },
+          ];
         })
         .filter(
           ({ state }) =>
@@ -1765,7 +1775,7 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: Awaited<ReturnType<OrchestratorStore["evaluateV2ReviewTier"]>>;
+      tier: RecordedReviewTier;
     },
   ) {
     const { versions, tier } = evaluation;
@@ -1795,7 +1805,7 @@ export class TaskPublisher {
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
     if (
       previous?.tier === "human" &&
-      !previous.reasons.includes("diff-unavailable") &&
+      !reviewReasonList(previous.reasons).includes("diff-unavailable") &&
       !pending
     )
       return {
@@ -1939,16 +1949,14 @@ export class TaskPublisher {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
-  #rebaseReviewTier<T extends { tier: "ai" | "human"; reasons: string[] }>(
-    tier: T,
-  ) {
-    return tier.reasons.includes("human-approval-not-carried")
-      ? tier
-      : {
-          ...tier,
-          tier: "human" as const,
-          reasons: [...tier.reasons, "human-approval-not-carried"],
-        };
+  #rebaseReviewTier(tier: RecordedReviewTier): RecordedReviewTier {
+    const reasons = reviewReasonList(tier.reasons);
+    if (reasons.includes("human-approval-not-carried")) return tier;
+    return {
+      ...tier,
+      tier: "human",
+      reasons: [...reasons, "human-approval-not-carried"],
+    };
   }
 
   #carryHumanApproval(
@@ -1957,7 +1965,7 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: { reasons: string[] };
+      tier: Pick<RecordedReviewTier, "reasons">;
       run: string | undefined;
     },
     patchId: string,
@@ -1972,13 +1980,18 @@ export class TaskPublisher {
       source.data.reviewRulesVersion !== versions.reviewRulesVersion ||
       !v2ChecksCurrent(db, state, versions) ||
       !run ||
-      tier.reasons.includes("diff-unavailable") ||
-      !approvedReasons ||
+      reviewReasonList(tier.reasons).includes("diff-unavailable") ||
+      !approvedReasons
+    )
+      return false;
+    if (!Array.isArray(tier.reasons))
+      throw new TypeError("Invalid saved review tier reasons");
+    if (
       tier.reasons.some(
-        (reason) =>
+        (reason: unknown) =>
           reason !== "goal-auto-merge-off" &&
           reason !== "project-human-only" &&
-          !approvedReasons.includes(reason),
+          !approvedReasons.some((approved) => approved === reason),
       )
     )
       return false;
@@ -2082,7 +2095,9 @@ export class TaskPublisher {
               !previous ||
               (!carried &&
                 evaluation.humanRebase &&
-                !previous.reasons.includes("human-approval-not-carried"))
+                !reviewReasonList(previous.reasons).includes(
+                  "human-approval-not-carried",
+                ))
             )
               audit.append(
                 "task.review-tier",

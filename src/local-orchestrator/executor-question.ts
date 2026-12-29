@@ -29,6 +29,7 @@ import {
   v2Task,
   v2UnresolvedMergeIntents,
   type V2Task,
+  type ReadV2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
@@ -525,7 +526,13 @@ export function executorQuestionRejection(
     .get(taskId, attempt);
 }
 
-export function executorQuestion(db: Connection, state: V2Task) {
+export function executorQuestion(
+  db: Connection,
+  state: Pick<
+    ReadV2Task,
+    "taskId" | "goalId" | "holdReason" | "revision" | "stage" | "journalAttempt"
+  >,
+) {
   const asked = db
     .query<QuestionEvent>(
       `SELECT id AS eventId, kind, at, data FROM events WHERE subject_kind = 'task'

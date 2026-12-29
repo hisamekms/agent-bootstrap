@@ -141,7 +141,7 @@ function written(
     revision: before.revision + 1,
     updatedAt: event.at,
   };
-  const saved = store.v2Task(before.taskId);
+  const saved = store.knownV2Task(before.taskId);
   assert.deepEqual(saved, row);
   assert.deepEqual(event.data, {
     from: before.stage,
@@ -184,7 +184,7 @@ function snapshot(
   // fixture ごとに変わる ID・時刻・Git コミットをそろえる。
   const ids = new Map<string, string>();
   const normalized = JSON.stringify(
-    { label, before, task: store.v2Task(before.taskId), events },
+    { label, before, task: store.knownV2Task(before.taskId), events },
     (_key, value: unknown) => {
       if (typeof value !== "string") return value;
       if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value))
@@ -211,7 +211,7 @@ function unchanged(
   fixtureCommit: string | null = null,
 ) {
   const events = since(store, state, after);
-  assert.deepEqual(store.v2Task(state.taskId), state);
+  assert.deepEqual(store.knownV2Task(state.taskId), state);
   assert.deepEqual(events, []);
   snapshot(store, state, events, label, fixtureCommit);
 }
@@ -447,7 +447,7 @@ for (const mode of ["valid", "queue-audit-fails", "boundary-audit-fails"]) {
         ["decision.planner-overturned", "task.stage-changed"],
         { kind: "human-only", code: "planner-overturn-pending" },
       );
-      const pending = store.v2Task(before.taskId)!;
+      const pending = store.knownV2Task(before.taskId)!;
       const next = journal(store, pending)[0]!.id;
       execution.boundaryStop = {
         kind: "boundary-violation",
@@ -904,7 +904,7 @@ for (const [reason, auditFails = false] of [
         db.exec("PRAGMA ignore_check_constraints = OFF");
       }
     });
-    states.push(store.v2Task(malformed.taskId)!);
+    states.push(store.knownV2Task(malformed.taskId)!);
     const inactive = seed(store, "plan");
     store.workflowWrite((db) =>
       db
@@ -1051,7 +1051,7 @@ for (const limit of [true, false]) {
         );
         automaticResumeSnapshot(label, {
           before,
-          task: store.v2Task(before.taskId),
+          task: store.knownV2Task(before.taskId),
           events: since(store, before, after).map(({ kind, data }) => ({
             kind,
             data,
@@ -1108,7 +1108,7 @@ for (const limit of [true, false]) {
         } else {
           assert.equal(apply(), null);
           assert.equal(apply(), null);
-          assert.deepEqual(store.v2Task(before.taskId), before);
+          assert.deepEqual(store.knownV2Task(before.taskId), before);
           assert.deepEqual(
             since(store, before, after).map(({ kind, data }) => ({
               kind,
@@ -1143,18 +1143,18 @@ test("automatic resume parity: terminal withdrawal request", () => {
     );
   if (legacy || automaticResumeReference) {
     assert.throws(request, { code: "invalid-params" });
-    assert.deepEqual(store.v2Task(state.taskId), state);
+    assert.deepEqual(store.knownV2Task(state.taskId), state);
     assert.deepEqual(since(store, state, after), []);
   } else {
     assert.equal(request(), null);
-    assert.deepEqual(store.v2Task(state.taskId), state);
+    assert.deepEqual(store.knownV2Task(state.taskId), state);
     assert.deepEqual(
       since(store, state, after).map(({ kind }) => kind),
       ["task.hold-command-rejected"],
     );
   }
   automaticResumeSnapshot("terminal withdrawal request", {
-    task: store.v2Task(state.taskId),
+    task: store.knownV2Task(state.taskId),
     rejected: since(store, state, after).map(({ kind, data }) => ({
       kind,
       data,
@@ -1285,13 +1285,13 @@ test(
         ),
     );
     store.recoverV2GoalDiscards();
-    assert.deepEqual(store.v2Task(protectedTask.taskId), protectedTask);
+    assert.deepEqual(store.knownV2Task(protectedTask.taskId), protectedTask);
     assert.equal(
       store.v2Task(otherTask.taskId)?.holdReason,
       "withdraw-pending",
     );
     store.recoverV2GoalDiscards();
-    assert.deepEqual(store.v2Task(protectedTask.taskId), protectedTask);
+    assert.deepEqual(store.knownV2Task(protectedTask.taskId), protectedTask);
     assert.equal(
       journal(store, protectedTask).filter(
         ({ kind }) => kind === "task.hold-command-rejected",
@@ -1398,16 +1398,16 @@ for (const request of [
       "discarding",
     );
     store.recoverV2GoalDiscards();
-    assert.deepEqual(store.v2Task(before.taskId), before);
+    assert.deepEqual(store.knownV2Task(before.taskId), before);
 
     store.workflowWrite((_db, audit) =>
       recordV2MergeResult(audit, before.taskId, intent, { state: "abandoned" }),
     );
-    assert.deepEqual(store.v2Task(before.taskId), before);
+    assert.deepEqual(store.knownV2Task(before.taskId), before);
     const after = journal(store, before)[0]!.id;
     store.recoverV2GoalDiscards();
 
-    const task = store.v2Task(before.taskId);
+    const task = store.knownV2Task(before.taskId);
     assert.partialDeepStrictEqual(task, {
       stage: before.stage,
       holdReason: "withdraw-pending",

@@ -94,7 +94,7 @@ export function taskStageMeans(completed: readonly StageTimes[]): StageMeans {
 }
 
 export function taskEstimate(
-  stage: ReturnType<typeof taskStage>,
+  stage: ReturnType<typeof taskStage> | undefined,
   elapsedInStage: number,
   means: StageMeans,
 ): Estimate {
@@ -106,7 +106,7 @@ export function taskEstimate(
   )
     return estimate(null);
   const remaining = timedStages
-    .slice(timedStages.indexOf(stage))
+    .slice(stage === undefined ? -1 : timedStages.indexOf(stage))
     .map((key) => means[key]);
   const [current, ...later] = remaining;
   if (current == null || later.some((duration) => duration === null))

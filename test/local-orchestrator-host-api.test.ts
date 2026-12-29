@@ -1278,7 +1278,7 @@ test("Concierge gets the screened Investigator diagnosis as Task evidence", asyn
   const task = store.proposeTask({ ...taskContent, goalId }, { kind: "host" });
   assert.equal(task.status, "registered");
   const { taskId } = task;
-  const state = store.v2Task(taskId)!;
+  const state = store.knownV2Task(taskId)!;
   store.transitionV2Task(taskId, state.revision, {
     stage: state.stage,
     reason: "recommended-human",
@@ -1351,7 +1351,7 @@ test("Concierge gets the screened Investigator diagnosis as Task evidence", asyn
     "operator-ui",
   );
   assert.equal(store.v2TaskOperatorView(taskId)?.diagnosis, undefined);
-  const resumed = store.v2Task(taskId)!;
+  const resumed = store.knownV2Task(taskId)!;
   store.transitionV2Task(taskId, resumed.revision, {
     stage: resumed.stage,
     reason: "actor-failed",

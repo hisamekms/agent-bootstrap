@@ -27,7 +27,8 @@ export interface FeedbackBundleInput {
     readonly notes?: string;
     readonly criterionOverride?: true;
   };
-  readonly advisoryChecks?: readonly (FailedCheckSummary & {
+  readonly advisoryChecks?: readonly (Omit<FailedCheckSummary, "exitCode"> & {
+    readonly exitCode: unknown;
     readonly status: string;
   })[];
   readonly pendingAdvisoryChecks?: readonly string[];

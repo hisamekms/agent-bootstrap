@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import {
   maxTaskRepairs,
   repairActionLimit as modelRepairActionLimit,
@@ -17,7 +18,11 @@ import type { CredentialScanner } from "./credential-scan.ts";
 import { currentV2Diagnosis } from "./investigator-store.ts";
 import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
-import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
+import type {
+  RecordedRecoveryWait,
+  V2Task,
+  WorkflowAudit,
+} from "./workflow-store.ts";
 
 // 保存値は repairAction() で生成された列挙の型ガードを通してから渡す。
 export function repairActionLimit(action: RepairAction) {
@@ -270,8 +275,10 @@ export function repairDraftForHold(
     // A repeat-hold carries the original diagnosis's execution, across resume.
     const diagnosis = currentV2Diagnosis(db, state);
     if (
-      diagnosis?.decision.reason === "repeat-hold" &&
+      storedObject(diagnosis?.decision)?.reason === "repeat-hold" &&
+      diagnosis &&
       diagnosis.revision === state.revision - 1 &&
+      typeof diagnosis.executionId === "string" &&
       diagnosis.executionId
     )
       row = find.get(state.taskId, null, diagnosis.executionId);
@@ -368,7 +375,8 @@ export function listRepairDrafts(
 export function recordRepair(
   audit: WorkflowAudit,
   state: V2Task,
-  cause: RepairCause,
+  // Interrupted runs leave their saved cause in the audit record.
+  cause: unknown,
   change: RepairState,
   executionId?: string,
 ) {
@@ -464,7 +472,7 @@ export function settleRepairOnTransition(
   previous: V2Task,
   next: V2Task,
   reason: string,
-  stop?: StopReason,
+  stop?: StopReason | RecordedRecoveryWait["stop"],
 ) {
   const repair = latestRepair(db, next.taskId);
   if (

@@ -1,3 +1,5 @@
+import { approvalText } from "./check-approval.ts";
+import { storedObject } from "./stored-json.ts";
 import {
   conductorResult,
   recordConductorBoundary,
@@ -128,6 +130,7 @@ import {
   v2RecoveryWait,
   v2ExecutorCheckpoint,
   v2HoldCommandRejected,
+  knownV2Task,
   v2Task,
   v2SlotReleased,
   type V2Task,
@@ -203,6 +206,7 @@ function currentInvestigatorSource(db: Connection, state: V2Task) {
   const current = v2Task(db, state.taskId);
   if (
     current?.revision !== state.revision ||
+    current.stage === undefined ||
     current.stage !== state.stage ||
     current.holdReason !== state.holdReason ||
     !investigatorHoldReplaceable(current.holdReason ?? "") ||
@@ -375,6 +379,7 @@ function finishWorkplaceRepair(
     );
     if (
       current?.revision !== revision ||
+      current.stage === undefined ||
       repair?.status !== "repairing" ||
       repair.action !== workplaceAction ||
       repair.executionId !== executionId
@@ -608,7 +613,7 @@ export async function tickInvestigator(
       return finishWorkplaceRepair(store, restart, false, execution);
     const writeOutcome = investigatorOutcomeWriter(store, restart, execution);
     const ready = writeOutcome((db, audit) => {
-      const current = v2Task(db, restart.taskId);
+      const current = knownV2Task(db, restart.taskId);
       const repair = latestRepair(db, restart.taskId);
       if (
         !current ||
@@ -648,7 +653,7 @@ export async function tickInvestigator(
       if (finishWorkplaceRepair(store, pendingRestart, !!pendingRestart.ready))
         return true;
     } else {
-      const state = store.v2Task(pendingRestart.taskId);
+      const state = store.knownV2Task(pendingRestart.taskId);
       if (
         state &&
         (await dispatch(
@@ -685,7 +690,7 @@ export async function tickInvestigator(
       .all()
       .flatMap(({ taskId }) => {
         if (taskBusy?.(taskId)) return [];
-        const state = v2Task(db, taskId);
+        const state = knownV2Task(db, taskId);
         if (!state) {
           unreadableStages.push(taskId);
           return [];
@@ -765,7 +770,8 @@ export async function tickInvestigator(
             (!snapshot &&
               investigatorAttachmentExhausted(db, taskId, budget)) ||
             (held.prior[0]?.revision === state.revision - 1 &&
-              held.prior[0].decision?.reason === state.holdReason) ||
+              storedObject(held.prior[0].decision)?.reason ===
+                state.holdReason) ||
             (previous && !reviewConcern))
         )
           return [];
@@ -802,12 +808,13 @@ export async function tickInvestigator(
             : undefined;
         const failedRepairAction = failedRepair?.action;
         const repair =
-          run?.repair ??
-          (eligible && isRepairableStage(state.stage)
+          !run && eligible && isRepairableStage(state.stage)
             ? (hostCause ??
               (failedRepairAction ? failedRepair?.cause : undefined) ??
-              repairClass(previous?.diagnosis?.class ?? null))
-            : undefined);
+              repairClass(
+                approvalText(storedObject(previous?.diagnosis)?.class) ?? null,
+              ))
+            : undefined;
         return [
           {
             state,
@@ -834,6 +841,7 @@ export async function tickInvestigator(
                 : snapshot.attempts.filter(
                     ({ kind, cause }) =>
                       kind === "investigator-stage-retry" &&
+                      validInvestigatorCause(cause) &&
                       cause.stage === state.stage &&
                       (cause.stage !== "ai-review" ||
                         cause.target !== "review-concern"),
@@ -846,7 +854,7 @@ export async function tickInvestigator(
   );
   if (unreadableStages.length)
     store.workflowWrite((db, audit) => {
-      for (const taskId of unreadableStages) v2Task(db, taskId, audit);
+      for (const taskId of unreadableStages) knownV2Task(db, taskId, audit);
     });
   let handedOff = false;
   for (const { state, evidence, invalidRepairRecord } of rejected) {
@@ -1074,7 +1082,9 @@ export async function tickInvestigator(
     let workplaceRestart:
       Parameters<typeof finishWorkplaceRepair>[1] | undefined;
     const finish = (
-      launch: Pick<InvestigatorRun, "executionId" | "cause" | "repair">,
+      launch: Pick<InvestigatorRun, "executionId" | "cause"> & {
+        repair?: unknown;
+      },
       result: DiagnosisResult | "failed",
       elapsedMs: number,
       failure?: string,
@@ -2011,7 +2021,7 @@ async function replan(
     if (fromScope) {
       const scopeExecutionId = pending.scope?.executionId;
       const evidence =
-        scopeExecutionId &&
+        typeof scopeExecutionId === "string" &&
         store.workflowRead((db) =>
           scopeRequestForExecution(db, state.taskId, scopeExecutionId),
         );

@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { automaticRetryAttempt } from "../src/generated/domain/Workflow.ts";
 import { MAX_REVISIONS } from "../src/integration-journal.ts";
-import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
+import {
+  decideTaskFlowChange,
+  stages,
+  type Stage,
+} from "../src/local-orchestrator/conductor.ts";
 import {
   executorQuestion,
   saveExecutorQuestion,
@@ -16,9 +20,16 @@ import {
 } from "../src/local-orchestrator/host-outage-probe.ts";
 import { ContractError } from "../src/local-orchestrator/model.ts";
 import {
+  taskHostCheckAction,
   taskQuestionAction,
   taskReviewAction,
 } from "../src/local-orchestrator/operator-api.ts";
+import {
+  operatorGoal,
+  operatorNow,
+  operatorTask,
+  operatorTaskList,
+} from "../src/local-orchestrator/operator-read.ts";
 import {
   DEFAULT_MAX_STOP_DEADLINE_MS,
   safeTime,
@@ -35,6 +46,7 @@ import {
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
   corruptStageCollisions,
+  corruptTaskStageName,
   savedTaskStage,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -1111,25 +1123,91 @@ test(
   },
 );
 
-test("an unknown stored stage does not enter TaskFlow or take its sibling's slot", () => {
-  using fixture = orchestratorFixture("unknown-stage-");
-  const { store } = fixture;
-  const [taskId, siblingId] = registerTasks(store);
-  corrupt(store, taskId, "stage = 'future-stage'");
-  const before = savedTaskStage(store, taskId);
-  assert.equal(before?.stage, "future-stage");
-  assert.equal(store.v2Task(taskId), null);
-  assert.throws(() => store.resumeV2Task(taskId, before.revision, "cli"), {
-    code: "invalid-params",
+for (const [assignment, stage] of [
+  ["'future-stage'", "future-stage"],
+  ["7", 7],
+]) {
+  test(`unknown stage ${assignment} stays visible and outside TaskFlow`, async () => {
+    using fixture = orchestratorFixture("unknown-stage-");
+    const { store } = fixture;
+    const [taskId, siblingId] = registerTasks(store);
+    if (typeof stage === "number") {
+      // TEXT affinity would turn 7 into "7" before it reaches the reader.
+      store.workflowWrite((db) => {
+        const columns = db
+          .query<{ name: string }>("PRAGMA main.table_info(task_stages)")
+          .all();
+        const select = columns.map(({ name }) =>
+          name === "stage" ? "+stage AS stage" : name,
+        );
+        db.exec(
+          `CREATE TEMP TABLE task_stages AS SELECT ${select.join(", ")} FROM main.task_stages`,
+        );
+      });
+    }
+    const task = corrupt(
+      store,
+      taskId,
+      `stage = ${assignment}, hold_reason = 'host-check-required'`,
+    );
+    const before = savedTaskStage(store, taskId)!;
+    assert.equal(before.stage, stage);
+    assert.ok("storedStage" in task);
+    assert.equal(task.storedStage, stage);
+    assert.equal(
+      decideTaskFlowChange({ ...task, stage: before.stage }, () =>
+        assert.fail("entered TaskFlow"),
+      ),
+      null,
+    );
+    assert.equal(store.v2TaskOperatorView(taskId)?.stage, stage);
+    const goal = operatorGoal(store, task.goalId);
+    assert.ok(goal);
+    for (const summary of [
+      operatorTask(store, taskId),
+      operatorTaskList(store, task.goalId)?.find(({ id }) => id === taskId),
+      goal.tasks.find(({ id }) => id === taskId),
+    ]) {
+      assert.ok(summary);
+      assert.equal(summary.workflowStage, stage);
+      assert.equal(summary.status, undefined);
+      assert.equal(summary.stage, undefined);
+    }
+    const now = operatorNow({ store, target: "fixture" });
+    assert.equal(now.yourTurn.count, 1);
+    assert.equal(
+      now.goals.entries[0]?.tasks.find(({ id }) => id === taskId)?.state,
+      "human",
+    );
+    assert.deepEqual(
+      await taskHostCheckAction(
+        store,
+        {
+          taskId,
+          revision: before.revision,
+          decision: "reject",
+          approvalDigest: "a".repeat(64),
+          acknowledgeExposure: false,
+        },
+        {},
+      ),
+      { error: { code: "invalid-transition" } },
+    );
+    assert.throws(() => store.resumeV2Task(taskId, before.revision, "cli"), {
+      code: "invalid-params",
+    });
+    assert.deepEqual(
+      store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data,
+      {
+        revision: before.revision,
+        request: { actor: "operator", origin: "cli", route: "resume" },
+      },
+    );
+    store.holdSuspendedV2Tasks("publish-disabled");
+    assert.deepEqual(savedTaskStage(store, taskId), before);
+    assert.equal(store.v2Task(siblingId)?.holdReason, "publish-disabled");
   });
-  assert.deepEqual(store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data, {
-    revision: before.revision,
-    request: { actor: "operator", origin: "cli", route: "resume" },
-  });
-  store.holdSuspendedV2Tasks("publish-disabled");
-  assert.deepEqual(savedTaskStage(store, taskId), before);
-  assert.equal(store.v2Task(siblingId)?.holdReason, "publish-disabled");
-});
+}
 
 test(
   "a valid change cannot repair and release an unreadable stored hold",
@@ -1204,6 +1282,7 @@ test(
     const { store } = fixture;
     const [taskId] = registerTasks(store);
     const task = corrupt(store, taskId, "collisions = -1");
+    if (task.stage === undefined) assert.fail("expected known stage");
     assert.equal(
       store.reserveConductorExecution(randomUUID(), { work: "stage", task }),
       undefined,
@@ -1263,7 +1342,7 @@ test(
     const [taskId] = registerTasks(store);
     const execution = store.reserveConductorExecution(randomUUID(), {
       work: "stage",
-      task: store.v2Task(taskId)!,
+      task: store.knownV2Task(taskId)!,
     });
     assert.ok(execution);
     try {
@@ -1314,3 +1393,73 @@ test(
     );
   },
 );
+
+test("a Check stays running when its Task stage becomes unknown at the same revision", () => {
+  using f = orchestratorFixture("stage-record-running-check-");
+  const { store } = f;
+  const [taskId] = registerTasks(store);
+  const state = store.transitionV2Task(
+    taskId,
+    store.knownV2Task(taskId)!.revision,
+    {
+      stage: "check",
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      reason: "fixture",
+    },
+  );
+  assert.ok(state);
+  const runId = store.beginCheckRun({
+    taskId,
+    name: "verification",
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+    commit: candidate,
+  });
+  corruptTaskStageName(store, taskId);
+  assert.partialDeepStrictEqual(store.v2Task(taskId), {
+    revision: state.revision,
+    storedStage: "future-stage",
+  });
+  const before = store.listEvents({ subjectId: taskId, limit: 20 });
+  const checkRun = () =>
+    store.workflowRead((db) =>
+      db.query("SELECT status FROM check_runs WHERE id = ?").get(runId),
+    );
+
+  store.interruptStaleConductorCheck(state, runId);
+  assert.deepEqual(checkRun(), { status: "running" });
+  assert.deepEqual(store.listEvents({ subjectId: taskId, limit: 20 }), before);
+
+  store.interruptStaleConductorCheck(state, runId, true);
+  assert.deepEqual(checkRun(), { status: "interrupted" });
+});
+
+test("a missing stage row preserves the v2 execution transition errors", () => {
+  using f = orchestratorFixture("stage-record-missing-");
+  const { store } = f;
+  const [taskId] = registerTasks(store);
+  store.workflowWrite((db) =>
+    db
+      .query(
+        "CREATE TEMP TABLE task_stages AS SELECT * FROM main.task_stages WHERE task_id <> ?",
+      )
+      .run(taskId),
+  );
+  assert.equal(store.v2Task(taskId), null);
+  for (const [mode, code] of [
+    ["task", "invalid-transition"],
+    ["observation", "workflow-v2"],
+  ] as const)
+    assert.throws(
+      () =>
+        store.createExecution({
+          actor: "Executor",
+          mode,
+          requestedBy: { kind: "host" },
+          taskId,
+        }),
+      { code },
+    );
+});

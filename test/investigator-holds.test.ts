@@ -740,6 +740,7 @@ function seedInterruptedInvestigation(
   f: Fixture,
   state: V2Task,
   attachment = false,
+  repair?: string,
 ) {
   f.store.workflowWrite((db, audit) =>
     audit.append("task.investigator-started", "task", state.taskId, {
@@ -747,9 +748,39 @@ function seedInterruptedInvestigation(
       executionId: "interrupted-investigation",
       cause: heldDiagnosisContext(db, state, now).cause,
       attachment,
+      ...(repair !== undefined && { repair }),
     }),
   );
 }
+
+test("an interrupted Investigator run audits its saved unknown repair", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "env-missing");
+  seedInterruptedInvestigation(f, state, false, "future-repair");
+  const before = observations(f);
+
+  assert.equal(await investigatorTick(f, {}), true);
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+      },
+    },
+    {
+      kind: "task.repair-state",
+      data: {
+        revision: state.revision,
+        executionId: "interrupted-investigation",
+        cause: "future-repair",
+        status: "failed",
+        reason: "investigator-interrupted",
+      },
+    },
+  ]);
+});
 
 function addInvestigatorTask(f: Fixture, name: string) {
   const original = f.store.getTask(f.taskId)!;
@@ -1478,7 +1509,10 @@ test("investigator refuses to diagnose an unknown stored stage", async () => {
   });
   const held = savedTaskStage(f.store, f.taskId);
   assert.equal(held?.stage, "unknown-stage");
-  assert.equal(f.store.v2Task(f.taskId), null);
+  assert.partialDeepStrictEqual(f.store.v2Task(f.taskId), {
+    storedStage: "unknown-stage",
+  });
+  assert.equal(f.store.knownV2Task(f.taskId), null);
   let calls = 0;
   assert.equal(
     await investigatorTick(f, {

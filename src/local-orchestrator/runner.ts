@@ -1,3 +1,4 @@
+import { storedStrings } from "./stored-json.ts";
 import { ConfigError } from "../config/messages.ts";
 import { goalIsActive } from "./goal-status.ts";
 import { recordConductorBoundary } from "./conductor-execution.ts";
@@ -66,6 +67,7 @@ import { unsafeInputSymlinkNext } from "../workspace-tree.ts";
 import {
   builtInCredentialMatch,
   builtInCredentialScanner,
+  CredentialScanIncomplete,
   credentialHoldReason,
   type CredentialScanner,
 } from "./credential-scan.ts";
@@ -710,7 +712,7 @@ function plannerRequestJson(
   rest.activeTasksTruncated = true;
   const shown = activeTasks.map((task) => ({
     ...task,
-    predictedPaths: [] as string[],
+    predictedPaths: new Array<unknown>(),
   }));
   let room =
     MICROSANDBOX_LIMITS.fileBytes -
@@ -1883,6 +1885,8 @@ export class ActorRunner {
     const withheldTaskIds: string[] = [];
     for (const task of activeTasks) {
       try {
+        if (!storedStrings(task.predictedPaths))
+          throw new CredentialScanIncomplete();
         await scan(task.title, ...task.predictedPaths);
         screenedTasks.push(task);
       } catch (error) {

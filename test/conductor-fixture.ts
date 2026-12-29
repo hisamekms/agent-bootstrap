@@ -213,7 +213,7 @@ export function fixture(options: Options = {}) {
     }
     const state = () => store.nextStartableV2Task();
     const taskId = state()!.taskId;
-    const stage = () => store.v2Task(taskId)!;
+    const stage = () => store.knownV2Task(taskId)!;
     const journals = new Map<string, IntegrationEvent[]>();
     const journalKey = (
       activeStore: typeof store,
@@ -473,7 +473,7 @@ export function fixture(options: Options = {}) {
                 options.workerObservation?.(run, observed);
                 const question = questionTurns.shift();
                 if (question) {
-                  const state = store.v2Task(task.id)!;
+                  const state = store.knownV2Task(task.id)!;
                   store.workflowWrite((db, audit) => {
                     saveExecutorCheckpoint(db, audit, state, base, null, run);
                     saveExecutorQuestion(db, audit, state, question, run);
