@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import {
   ProjectDeclarationReadError,
   readDeclarationAtCommit,
@@ -159,6 +160,22 @@ export interface CheckApprovalBinding {
   readonly head: string;
   readonly checkDefinitionVersion: string;
   readonly reviewRuleVersion: string;
+}
+
+export function parseCheckApprovalBinding(
+  value: unknown,
+): CheckApprovalBinding | null {
+  const saved = storedObject(value);
+  if (!saved) return null;
+  const { base, head, checkDefinitionVersion, reviewRuleVersion } = saved;
+  if (
+    typeof base !== "string" ||
+    typeof head !== "string" ||
+    typeof checkDefinitionVersion !== "string" ||
+    typeof reviewRuleVersion !== "string"
+  )
+    return null;
+  return { base, head, checkDefinitionVersion, reviewRuleVersion };
 }
 
 export function matchesCheckApprovalBinding(

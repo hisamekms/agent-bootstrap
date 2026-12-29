@@ -1,4 +1,3 @@
-import { v2TaskReviewActions } from "./v2-task-action-rules.ts";
 import {
   isRetiredWorkflowCommand,
   requireWorkflowV2,
@@ -124,6 +123,8 @@ import {
   writeVerificationConfig,
   type VerificationConfig,
 } from "./verification.ts";
+
+import { v2TaskReviewActions } from "./v2-task-action-rules.ts";
 
 export interface CliIo {
   json?(serialized: string): void;

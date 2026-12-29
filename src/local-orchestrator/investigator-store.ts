@@ -5,8 +5,8 @@ import {
   assessRecoveryBudget,
   classifyStop,
   EMPTY_RECOVERY_SNAPSHOT,
-  isRecoverableHold,
-  recoveryAttemptKinds,
+  isRecoverableCode,
+  parseRecoverySnapshot,
   safeTime,
   type RecoveryCause,
   type StopReason,
@@ -16,22 +16,27 @@ import {
 import {
   investigatorAnswerSchema,
   validInvestigatorCause,
-  type Diagnosis,
+  isRepairActionName,
   type DiagnosisDecision,
 } from "./investigator.ts";
 import { matchesAnswer } from "./policy-answer-schema.ts";
-import type { RepairCause } from "./repair-store.ts";
+import { isRepairCause, type RepairCause } from "./repair-store.ts";
 import type { Connection } from "./store.ts";
 import { storedV2RecoverySnapshot, type V2Task } from "./workflow-store.ts";
 import { isReviewerDiagnosticNote } from "../reviewed-integration.ts";
 import { reviewConcernText } from "./reviewer-answer.ts";
+import {
+  storedJsonObject,
+  storedObject,
+  storedStrings,
+} from "./stored-json.ts";
 import type { ScopeRequestEvidence } from "./scope-request.ts";
 
 export function scopeRequestForExecution(
   db: Connection,
   taskId: string,
   executionId: string,
-) {
+): ScopeRequestEvidence | undefined {
   const row = db
     .query<{ data: string }>(
       `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
@@ -39,7 +44,15 @@ export function scopeRequestForExecution(
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(taskId, executionId);
-  return row ? (JSON.parse(row.data) as ScopeRequestEvidence) : undefined;
+  const saved = row && storedJsonObject(row.data);
+  if (!saved) return;
+  const { paths, reasonDigest, reasonBytes } = saved;
+  if (
+    storedStrings(paths) &&
+    typeof reasonDigest === "string" &&
+    typeof reasonBytes === "number"
+  )
+    return { ...saved, paths, reasonDigest, reasonBytes };
 }
 
 export function scopeRoute(db: Connection, state: V2Task) {
@@ -50,12 +63,15 @@ export function scopeRoute(db: Connection, state: V2Task) {
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.revision);
-  return row
-    ? (JSON.parse(row.data) as {
-        executionId: string;
-        action: "reply" | "replan" | "human";
-      })
-    : undefined;
+  const saved = row && storedJsonObject(row.data);
+  if (!saved) return;
+  const { executionId, action } = saved;
+  if (action === "reply" || action === "replan" || action === "human")
+    return {
+      ...saved,
+      executionId: typeof executionId === "string" ? executionId : undefined,
+      action,
+    };
 }
 
 export function repeatsReplacedScopeRequest(
@@ -98,14 +114,18 @@ export type InvestigatorRun = {
   repair?: RepairCause;
 };
 
-type RecordedDiagnosis = Omit<
-  InvestigatorRun,
-  "at" | "attachment" | "executionId"
-> & {
-  executionId: string | null;
-  diagnosis?: Diagnosis;
-  decision: { action: DiagnosisDecision["action"]; reason: string };
-};
+function diagnosisAction(
+  value: unknown,
+): DiagnosisDecision["action"] | undefined {
+  if (
+    value === "human" ||
+    value === "executor-fix" ||
+    value === "replan" ||
+    value === "use-resume-policy" ||
+    isRepairActionName(value)
+  )
+    return value;
+}
 
 function recordedDiagnoses(db: Connection, taskId: string) {
   return db
@@ -117,34 +137,68 @@ function recordedDiagnoses(db: Connection, taskId: string) {
       AND e.kind = 'task.investigator-finished' ORDER BY e.rowid DESC`,
     )
     .all(taskId)
-    .map(({ data, diagnosis }) => ({
-      ...(JSON.parse(data) as RecordedDiagnosis),
-      ...(diagnosis && { diagnosis: JSON.parse(diagnosis) as Diagnosis }),
-    }));
+    .map(({ data, diagnosis }) => {
+      const saved = storedJsonObject(data);
+      const decision = storedObject(saved?.decision);
+      const action = diagnosisAction(decision?.action);
+      const reason =
+        typeof decision?.reason === "string" ? decision.reason : undefined;
+      const answer: unknown = diagnosis
+        ? JSON.parse(diagnosis)
+        : saved?.diagnosis;
+      const revision = safeTime(saved?.revision);
+      const executionId = saved?.executionId;
+      const cause = validInvestigatorCause(saved?.cause)
+        ? saved.cause
+        : undefined;
+      const repair = isRepairCause(saved?.repair) ? saved.repair : undefined;
+      const parsedDiagnosis = matchesAnswer(investigatorAnswerSchema, answer)
+        ? answer
+        : undefined;
+      const record = {
+        revision,
+        executionId:
+          executionId === null || typeof executionId === "string"
+            ? executionId
+            : undefined,
+        cause,
+        repair,
+        diagnosis: parsedDiagnosis,
+        decision: { ...decision, action, reason },
+      };
+      return {
+        record,
+        valid:
+          revision !== undefined &&
+          revision >= 0 &&
+          (executionId === null ||
+            (typeof executionId === "string" && executionId !== "")) &&
+          cause !== undefined &&
+          action !== undefined &&
+          reason !== undefined &&
+          (answer === undefined || parsedDiagnosis !== undefined),
+      };
+    });
 }
 
+type RecordedDiagnosis = ReturnType<typeof recordedDiagnoses>[number]["record"];
+
 export function v2Diagnosis(db: Connection, taskId: string) {
-  return recordedDiagnoses(db, taskId)[0];
+  const record = recordedDiagnoses(db, taskId)[0]?.record;
+  if (!record) return;
+  const { action, reason } = record.decision;
+  if (action !== undefined && reason !== undefined)
+    return { ...record, decision: { ...record.decision, action, reason } };
 }
 
 export function v2DiagnosisForReplan(db: Connection, taskId: string) {
   // 原因がない旧記録も閲覧時の証拠になるが、自動再計画の根拠には使わない。
-  const record = v2Diagnosis(db, taskId);
-  return record && validRecordedDiagnosis(record) ? record : undefined;
-}
-
-function validRecordedDiagnosis(record: RecordedDiagnosis) {
-  return (
-    safeTime(record.revision) !== undefined &&
-    record.revision >= 0 &&
-    (record.executionId === null ||
-      (typeof record.executionId === "string" && record.executionId !== "")) &&
-    validInvestigatorCause(record.cause) &&
-    typeof record.decision?.reason === "string" &&
-    typeof record.decision?.action === "string" &&
-    (record.diagnosis === undefined ||
-      matchesAnswer(investigatorAnswerSchema, record.diagnosis))
-  );
+  const latest = recordedDiagnoses(db, taskId)[0];
+  if (!latest?.valid) return;
+  const { record } = latest;
+  const { cause, revision, executionId } = record;
+  if (cause && revision !== undefined && executionId !== undefined)
+    return { ...record, cause, revision, executionId };
 }
 
 export function currentV2Diagnosis(db: Connection, state: V2Task) {
@@ -163,11 +217,8 @@ export function currentV2Diagnosis(db: Connection, state: V2Task) {
     return v2Diagnosis(db, state.taskId);
 }
 
-export function v2InvestigatorRun(
-  db: Connection,
-  state: V2Task,
-): InvestigatorRun | undefined {
-  const row = db
+function investigatorRunRow(db: Connection, state: V2Task) {
+  return db
     .query<{ at: string; data: string }>(
       `SELECT at, data FROM events
       WHERE subject_kind = 'task' AND subject_id = ?1
@@ -180,11 +231,42 @@ export function v2InvestigatorRun(
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.revision);
-  if (row)
-    return {
-      ...(JSON.parse(row.data) as Omit<InvestigatorRun, "at">),
-      at: row.at,
-    };
+}
+
+/** The display only needs the start time and attachment flag, including on old runs. */
+export function v2InvestigatorRunView(db: Connection, state: V2Task) {
+  const row = investigatorRunRow(db, state);
+  if (!row) return;
+  const saved = storedJsonObject(row.data);
+  return { at: row.at, attachment: saved?.attachment === true };
+}
+
+export function v2InvestigatorRun(
+  db: Connection,
+  state: V2Task,
+): InvestigatorRun | null | undefined {
+  const row = investigatorRunRow(db, state);
+  if (!row) return;
+  const saved = storedJsonObject(row.data);
+  if (!saved) return null;
+  const { revision, executionId, cause, attachment, repair } = saved;
+  if (
+    typeof revision !== "number" ||
+    typeof executionId !== "string" ||
+    executionId === "" ||
+    !validInvestigatorCause(cause) ||
+    typeof attachment !== "boolean" ||
+    (repair !== undefined && !isRepairCause(repair))
+  )
+    return null;
+  return {
+    at: row.at,
+    revision,
+    executionId,
+    cause,
+    attachment,
+    ...(repair !== undefined && { repair }),
+  };
 }
 
 export function consecutiveDiagnosisReplans(db: Connection, goalId: string) {
@@ -219,7 +301,7 @@ export function diagnosisOrigin(db: Connection, state: V2Task) {
     )
     .get(state.taskId);
   if (!row) return undefined;
-  const { cause } = JSON.parse(row.history) as { cause?: unknown };
+  const cause = storedJsonObject(row.history)?.cause;
   if (
     !matchesAnswer(
       investigatorAnswerSchema.properties.class,
@@ -259,7 +341,8 @@ export function investigatorOriginalHold(
 export function investigatorOriginalHoldDetails(
   db: Connection,
   state: V2Task,
-  readDiagnosis = () => currentV2Diagnosis(db, state),
+  readDiagnosis: () => RecordedDiagnosis | undefined = () =>
+    currentV2Diagnosis(db, state),
 ): { code: string; at?: string } | undefined {
   if (!state.holdReason) return undefined;
   const holdAt = db.query<{
@@ -290,7 +373,7 @@ export function investigatorOriginalHoldDetails(
   // Older records did not store the original hold on the transition.
   const diagnosis = readDiagnosis();
   if (
-    !diagnosis ||
+    diagnosis?.revision === undefined ||
     diagnosis.revision !== state.revision - 1 ||
     current?.reason !== diagnosis.decision.reason
   )
@@ -354,30 +437,39 @@ export function v2PriorReviewConcern(db: Connection, state: V2Task) {
     );
 }
 
-function validRecordedStop(stop: unknown, hold: string | null, now: number) {
-  if (!stop || typeof stop !== "object") return false;
-  const { code, kind, diagnosable } = stop as Record<string, unknown>;
-  if (typeof code !== "string") return false;
+type RecordedStop =
+  | Pick<Extract<StopReason, { kind: "recoverable" }>, "kind" | "code">
+  | StopReason;
+
+function parseRecordedStop(
+  value: unknown,
+  hold: string | null,
+  now: number,
+): RecordedStop | null {
+  const stop = storedObject(value);
+  if (!stop) return null;
+  const { code, kind, diagnosable } = stop;
+  if (typeof code !== "string") return null;
   // 回復待ちの期限と証拠は専用のガードで扱う。
   if (kind === "recoverable")
-    return (
-      isRecoverableHold(code) &&
+    return isRecoverableCode(code) &&
       classifyStop({ code: hold }, now).code === normalizeStopCode(code)
-    );
+      ? { kind, code }
+      : null;
   if (kind === "scope-recovery") {
-    if (code !== hold) return false;
-    if (code === "needs-scope") return true;
+    if (code !== hold) return null;
+    if (code === "needs-scope") return { kind, code };
   }
   // conductor-error などでは、保留コードと停止理由のコードが異なる。
   const observed = classifyStop({ code }, now);
-  return (
-    kind === observed.kind &&
+  return kind === observed.kind &&
     observed.code === normalizeStopCode(code) &&
     (kind !== "human-only" ||
       (observed.kind === "human-only" &&
         (diagnosable === undefined || typeof diagnosable === "boolean") &&
         (diagnosable === true) === (observed.diagnosable === true)))
-  );
+    ? observed
+    : null;
 }
 
 export function investigatorRecoverySnapshot(
@@ -386,27 +478,8 @@ export function investigatorRecoverySnapshot(
 ): TaskRecoverySnapshot | null {
   const stored = storedV2RecoverySnapshot(db, taskId);
   if (stored === undefined) return EMPTY_RECOVERY_SNAPSHOT;
-  if (!stored || typeof stored !== "object") return null;
-  const snapshot = stored as Record<string, unknown>;
-  // 壁時計を保存していた旧記録は、従来どおり能動回復時間を 0 として読む。
-  const elapsedMs =
-    snapshot.elapsedMs === undefined ? 0 : safeTime(snapshot.elapsedMs);
-  const attempts = snapshot.attempts;
-  if (
-    elapsedMs === undefined ||
-    elapsedMs < 0 ||
-    !Array.isArray(attempts) ||
-    !attempts.every((attempt: unknown) => {
-      if (!attempt || typeof attempt !== "object") return false;
-      const { kind, cause } = attempt as Record<string, unknown>;
-      return (
-        recoveryAttemptKinds.some((known) => known === kind) &&
-        validInvestigatorCause(cause)
-      );
-    })
-  )
-    return null;
-  return { attempts, elapsedMs };
+  const snapshot = parseRecoverySnapshot(stored);
+  return snapshot;
 }
 
 export function investigatorAttachmentExhausted(
@@ -415,8 +488,8 @@ export function investigatorAttachmentExhausted(
   budget: TaskRecoveryBudget,
 ) {
   const stored = storedV2RecoverySnapshot(db, taskId);
-  if (!stored || typeof stored !== "object") return false;
-  const { attempts, elapsedMs } = stored as Record<string, unknown>;
+  if (!stored) return false;
+  const { attempts, elapsedMs } = stored;
   if (!Array.isArray(attempts)) return false;
   // 添付の要否だけは、内訳が壊れていても保存された試行の件数で判定する。
   return !!assessRecoveryBudget(budget, {
@@ -437,16 +510,11 @@ export function heldDiagnosisContext(
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.revision);
-  const savedStop = row
-    ? (JSON.parse(row.data) as { stop?: StopReason }).stop
-    : undefined;
-  const malformedStop =
-    savedStop !== undefined &&
-    !validRecordedStop(savedStop, state.holdReason, now);
+  const savedStop = row ? storedJsonObject(row.data)?.stop : undefined;
+  const parsedStop = parseRecordedStop(savedStop, state.holdReason, now);
+  const malformedStop = savedStop !== undefined && parsedStop === null;
   // 壊れた stop は振り分け対象かどうかの判断にも使わない。
-  const stop =
-    (malformedStop ? undefined : savedStop) ??
-    classifyStop({ code: state.holdReason }, now);
+  const stop = parsedStop ?? classifyStop({ code: state.holdReason }, now);
   const checks = db
     .query<{
       id: string;
@@ -491,11 +559,12 @@ export function heldDiagnosisContext(
       failed?.result ?? actorEvidence?.evidence ?? null,
     ]),
   };
-  const prior = recordedDiagnoses(db, state.taskId);
+  const history = recordedDiagnoses(db, state.taskId);
+  const prior = history.map(({ record }) => record);
   const malformedRoutingRecord =
     malformedStop ||
     !validInvestigatorCause(cause) ||
-    prior.some((record) => !validRecordedDiagnosis(record));
+    history.some(({ valid }) => !valid);
   return { stop, cause, checks, prior, malformedRoutingRecord };
 }
 

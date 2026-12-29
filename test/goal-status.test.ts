@@ -502,7 +502,13 @@ test("不正な Goal の拒否をその場で記録し、未選択行も監査�
   store.workflowWrite((db, audit) =>
     finalizeV2GoalDiscard(db, audit, discard.id),
   );
-  assert.equal(store.getGoal(discard.id)?.status, "paused");
+  assert.equal(store.getGoal(discard.id)?.status, "Unknown");
+  assert.deepEqual(
+    store.workflowRead((db) =>
+      db.query("SELECT status FROM goals WHERE id = ?").get(discard.id),
+    ),
+    { status: "paused" },
+  );
   assert.equal(rejected(discard.id), 1);
   assert.equal(rejected(passive.id), 0);
   store.auditInvalidGoalStatuses();

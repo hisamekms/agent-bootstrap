@@ -83,7 +83,7 @@ const repairCauses: readonly RepairCause[] = [
   "ab-code",
 ];
 
-function isRepairCause(value: unknown): value is RepairCause {
+export function isRepairCause(value: unknown): value is RepairCause {
   return repairCauses.some((entry) => entry === value);
 }
 

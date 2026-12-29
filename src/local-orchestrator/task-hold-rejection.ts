@@ -62,8 +62,10 @@ export function auditRejectedTaskHold(
     revision,
     stage,
     holdReason,
-  }: Pick<V2Task, "taskId" | "revision"> &
-    Partial<Pick<V2Task, "stage" | "holdReason">>,
+  }: Pick<V2Task, "taskId" | "revision"> & {
+    stage?: string;
+    holdReason?: string | null;
+  },
   request?: TaskHoldRejectionRequest,
 ) {
   // 人と Planner の操作は経路ごとに記録する。ホストの自動処理は revision ごとに一度。

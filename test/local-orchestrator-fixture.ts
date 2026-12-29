@@ -113,6 +113,16 @@ export function corruptGoalStatus(store: OrchestratorStore, goalId: string) {
 }
 
 // 保存済みの待ち・予約・承認との revision の照合は通る破損行を作る。
+export function savedTaskStage(store: OrchestratorStore, taskId: string) {
+  return store.workflowRead((db) =>
+    db
+      .query<{ stage: string; revision: number }>(
+        "SELECT stage, revision FROM task_stages WHERE task_id = ?",
+      )
+      .get(taskId),
+  );
+}
+
 export function corruptStageCollisions(
   store: OrchestratorStore,
   taskId: string,

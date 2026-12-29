@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import {
   stopCodesByKind,
   stopKindOfCode,
@@ -5,6 +6,7 @@ import {
 } from "../generated/domain/stop-codes.ts";
 import {
   capStopDeadline,
+  checkInvestigatorCause,
   evaluateStopResume,
   normalizeStopCode,
   recoverableStopDecision,
@@ -24,6 +26,18 @@ export interface RecoveryCause {
   readonly target: string;
   /** Fingerprint of the relevant evidence, computed or verified by the host. */
   readonly evidence: string;
+}
+
+export function parseRecoveryCause(value: unknown): RecoveryCause | undefined {
+  const cause = storedObject(value);
+  if (!cause) return;
+  const { stage, target, evidence } = cause;
+  if (
+    typeof stage === "string" &&
+    typeof target === "string" &&
+    typeof evidence === "string"
+  )
+    return { ...cause, stage, target, evidence };
 }
 
 export function sameRecoveryCause(a: RecoveryCause, b: RecoveryCause): boolean {
@@ -86,6 +100,46 @@ export const EMPTY_RECOVERY_SNAPSHOT: TaskRecoverySnapshot = {
   attempts: [],
 };
 
+export function parseRecoverySnapshot(
+  value: Record<string, unknown> | null,
+): TaskRecoverySnapshot | null {
+  if (!value) return null;
+  // 旧記録の壁時計は能動回復時間として使えない。
+  const elapsedMs =
+    value.elapsedMs === undefined ? 0 : safeTime(value.elapsedMs);
+  if (
+    elapsedMs === undefined ||
+    elapsedMs < 0 ||
+    !Array.isArray(value.attempts)
+  )
+    return null;
+  const entries: unknown[] = value.attempts;
+  const attempts: RecoveryAttempt[] = [];
+  for (const entry of entries) {
+    const attempt = storedObject(entry);
+    if (!attempt) return null;
+    const { stageRun, waitMs } = attempt;
+    const kind = recoveryAttemptKinds.find((kind) => kind === attempt.kind);
+    const cause = parseRecoveryCause(attempt.cause);
+    if (
+      !kind ||
+      !cause ||
+      checkInvestigatorCause(cause).length ||
+      (stageRun !== undefined && typeof stageRun !== "string") ||
+      (waitMs !== undefined && typeof waitMs !== "number")
+    )
+      return null;
+    attempts.push({
+      ...attempt,
+      kind,
+      cause,
+      ...(stageRun !== undefined && { stageRun }),
+      ...(waitMs !== undefined && { waitMs }),
+    });
+  }
+  return { attempts, elapsedMs };
+}
+
 const exhaustionNames = {
   None: null,
   Attempts: "attempts",
@@ -94,7 +148,7 @@ const exhaustionNames = {
 
 export function assessRecoveryBudget(
   budget: TaskRecoveryBudget,
-  snapshot: TaskRecoverySnapshot,
+  snapshot: { attempts: readonly unknown[]; elapsedMs: number },
 ) {
   const { attempts, elapsedMs } = snapshot;
   if (
@@ -187,6 +241,10 @@ type TimedRecoveryCode =
   "rate-limited" | "rate-limit" | "transient-stage-retry";
 
 type RecoverableCode = TimedRecoveryCode | "host-network-outage";
+
+export function isRecoverableCode(value: unknown): value is RecoverableCode {
+  return typeof value === "string" && isRecoverableHold(value);
+}
 
 export function isRecoverableHold(hold: string | null): boolean {
   return (

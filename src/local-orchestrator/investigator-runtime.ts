@@ -671,6 +671,7 @@ export async function tickInvestigator(
       reviewSources: string[];
     };
   }[] = [];
+  const unreadableStages: string[] = [];
   const candidates = store.workflowRead((db) =>
     db
       .query<{ taskId: string }>(
@@ -685,7 +686,10 @@ export async function tickInvestigator(
       .flatMap(({ taskId }) => {
         if (taskBusy?.(taskId)) return [];
         const state = v2Task(db, taskId);
-        if (!state) return [];
+        if (!state) {
+          unreadableStages.push(taskId);
+          return [];
+        }
         if (!validStoredV2TaskStage(state)) {
           rejected.push({ state });
           return [];
@@ -714,7 +718,7 @@ export async function tickInvestigator(
           !reviewConcernRecoveryPending(state.updatedAt, now());
         const hostCause = hostRepairCause(state.holdReason);
         if (
-          !run &&
+          run === undefined &&
           !reviewConcernExpired &&
           ((!investigate && !replanning && !reviewConcern) ||
             goalNoteBoundaryHold(db, state.goalId) ||
@@ -734,7 +738,7 @@ export async function tickInvestigator(
         if (
           !replanning &&
           (held.prior[0]?.revision === state.revision ||
-            (!run &&
+            (run === undefined &&
               !reviewConcernExpired &&
               !reviewConcern?.repeated &&
               !eligible &&
@@ -753,7 +757,7 @@ export async function tickInvestigator(
         // 添付が不要な保留には、古い記録を理由にした振り分け拒否を残さない。
         if (
           !replanning &&
-          !run &&
+          run === undefined &&
           !reviewConcernExpired &&
           !reviewConcern?.repeated &&
           attachment &&
@@ -776,11 +780,7 @@ export async function tickInvestigator(
           held.malformedRoutingRecord ||
           replacedTaskDiagnosis === null ||
           !snapshot ||
-          (run &&
-            (!validInvestigatorCause(run.cause) ||
-              typeof run.executionId !== "string" ||
-              run.executionId === "" ||
-              typeof run.attachment !== "boolean"))
+          run === null
         ) {
           rejected.push({
             state,
@@ -844,6 +844,10 @@ export async function tickInvestigator(
         ];
       }),
   );
+  if (unreadableStages.length)
+    store.workflowWrite((db, audit) => {
+      for (const taskId of unreadableStages) v2Task(db, taskId, audit);
+    });
   let handedOff = false;
   for (const { state, evidence, invalidRepairRecord } of rejected) {
     let boundary: string | undefined;
@@ -923,7 +927,7 @@ export async function tickInvestigator(
           if (
             v2Task(db, state.taskId)?.revision !== state.revision ||
             store.v2GoalDiscardRequested(state.goalId) ||
-            v2InvestigatorRun(db, state) ||
+            v2InvestigatorRun(db, state) !== undefined ||
             hasLiveWork(db, state.taskId)
           )
             return false;
@@ -1543,7 +1547,7 @@ export async function tickInvestigator(
       !!writeOutcome((db, audit) => {
         if (
           v2Task(db, state.taskId)?.revision !== state.revision ||
-          v2InvestigatorRun(db, state) ||
+          v2InvestigatorRun(db, state) !== undefined ||
           store.v2GoalDiscardRequested(state.goalId) ||
           hasLiveWork(db, state.taskId)
         )
@@ -1590,7 +1594,7 @@ export async function tickInvestigator(
       return !!writeOutcome((db, audit) => {
         if (
           v2Task(db, state.taskId)?.revision !== state.revision ||
-          v2InvestigatorRun(db, state) ||
+          v2InvestigatorRun(db, state) !== undefined ||
           store.hostCheckJob() ||
           goalWaiting(store, state.goalId) ||
           goalNoteBoundaryHold(db, state.goalId) ||
@@ -1656,7 +1660,7 @@ export async function tickInvestigator(
         writeOutcome((db, audit) => {
           if (
             !currentV2TaskForWrite(db, audit, state) ||
-            v2InvestigatorRun(db, state) ||
+            v2InvestigatorRun(db, state) !== undefined ||
             store.hostCheckJob() ||
             goalWaiting(store, state.goalId) ||
             goalNoteBoundaryHold(db, state.goalId) ||
@@ -2005,14 +2009,11 @@ async function replan(
     let scopeRequest:
       Awaited<ReturnType<typeof screenedScopeRequest>> | undefined;
     if (fromScope) {
+      const scopeExecutionId = pending.scope?.executionId;
       const evidence =
-        pending.scope &&
+        scopeExecutionId &&
         store.workflowRead((db) =>
-          scopeRequestForExecution(
-            db,
-            state.taskId,
-            pending.scope!.executionId,
-          ),
+          scopeRequestForExecution(db, state.taskId, scopeExecutionId),
         );
       if (!evidence || !options.readScopeNote) return fail("scan-incomplete");
       const read = options.readScopeNote;

@@ -164,6 +164,7 @@ import {
 import {
   corruptGoalStatus,
   corruptStageCollisions,
+  savedTaskStage,
   openTestStore,
   orchestratorFixture,
   reopenAfterSchedulerStop,
@@ -14660,14 +14661,15 @@ test("Investigator rejects an unknown stored stage and repairs another Task in t
       db.exec("PRAGMA ignore_check_constraints = OFF");
     }
   });
-  const held = f.stage();
-  assert.equal(held.stage, "unknown-stage");
+  const held = savedTaskStage(f.store, f.taskId);
+  assert.equal(held?.stage, "unknown-stage");
+  assert.equal(f.store.v2Task(f.taskId), null);
 
   assert.equal(await f.conductor().tick(), true);
   assert.deepEqual(investigated, [sibling]);
   assert.equal(f.store.v2Task(sibling)?.holdReason, null);
   assert.equal(routing(f, sibling)?.action, "retry-stage");
-  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(savedTaskStage(f.store, f.taskId), held);
   assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
     {
       revision: held.revision,

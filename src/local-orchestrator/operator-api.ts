@@ -18,17 +18,6 @@ import {
   type DecisionStreak,
 } from "./decision-history.ts";
 import { decisionAskCardSchema } from "./decision-ask-card.ts";
-export const operatorTaskReviewActions = [
-  "approve",
-  "revise",
-  "rebuild",
-  "withdraw",
-  "resume",
-  "accept-merged",
-  "close-as-withdrawn",
-  "approve-checks",
-  "reject-checks",
-] as const;
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -146,6 +135,18 @@ import {
 } from "./workplace-environment.ts";
 import type { createWorkplaceUpdateControl } from "./workplace-update-control.ts";
 import type { V2HostCheckRequest } from "./v2-host-check-store.ts";
+
+export const operatorTaskReviewActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "resume",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+] as const;
 
 export interface InboxReminderObservation {
   ids: ReadonlySet<string>;

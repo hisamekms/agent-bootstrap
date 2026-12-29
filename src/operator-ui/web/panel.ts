@@ -6696,6 +6696,7 @@ function goalScope(goal: GoalDetail) {
 }
 
 const goalDependencyStatuses = {
+  Unknown: "状態不明",
   done: "完了",
   active: "進行中",
   cancelled: "取り消し済み",

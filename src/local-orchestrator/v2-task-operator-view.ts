@@ -7,7 +7,7 @@ import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
 import type {
   currentV2Diagnosis,
-  v2InvestigatorRun,
+  v2InvestigatorRunView,
 } from "./investigator-store.ts";
 import type {
   V2Task,
@@ -34,7 +34,7 @@ type OperatorViewFacts<Hold extends string> = {
   repairInProgress?: boolean;
   recoveryUsage: ReturnType<typeof v2RecordedRecoveryUsage>;
   question: ReturnType<typeof executorQuestion>;
-  investigator: ReturnType<typeof v2InvestigatorRun>;
+  investigator: ReturnType<typeof v2InvestigatorRunView>;
   diagnosis: ReturnType<typeof currentV2Diagnosis>;
   originalHoldReason: string | undefined;
   carryPending: boolean;

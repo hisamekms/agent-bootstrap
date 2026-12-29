@@ -39,7 +39,10 @@ import {
   fixture,
   type Options,
 } from "./conductor-fixture.ts";
-import { corruptStageCollisions } from "./local-orchestrator-fixture.ts";
+import {
+  corruptStageCollisions,
+  savedTaskStage,
+} from "./local-orchestrator-fixture.ts";
 
 type Fixture = ReturnType<typeof fixture>;
 type Setup = (fixture: Fixture, state: V2Task) => void;
@@ -1473,8 +1476,9 @@ test("investigator refuses to diagnose an unknown stored stage", async () => {
       db.exec("PRAGMA ignore_check_constraints = OFF");
     }
   });
-  const held = f.stage();
-  assert.equal(held.stage, "unknown-stage");
+  const held = savedTaskStage(f.store, f.taskId);
+  assert.equal(held?.stage, "unknown-stage");
+  assert.equal(f.store.v2Task(f.taskId), null);
   let calls = 0;
   assert.equal(
     await investigatorTick(f, {
@@ -1492,7 +1496,7 @@ test("investigator refuses to diagnose an unknown stored stage", async () => {
     { request: { actor: "host", route: "stage-record" } },
   );
   assert.ok(!events.some(({ kind }) => kind.startsWith("task.repair-")));
-  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(savedTaskStage(f.store, f.taskId), held);
 });
 
 test("investigator routing storage rejection: a corrupted recovery record rolls back the outcome", async () => {

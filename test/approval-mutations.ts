@@ -133,31 +133,26 @@ const wiring = [
   {
     label: "store uses unvalidated gate evidence",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: `gates:
-      validSkipped &&
-      Array.isArray(gates) &&
-      gates.every((gate) => typeof gate === "string")
-        ? gates
-        : [],`,
+    before: "gates: validSkipped && storedStrings(gates) ? gates : [],",
     after: "gates: gates ?? [],",
   },
   {
     label: "store accepts an approval rejected by the model",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: "return rejected === undefined ? approval : null;",
-    after: "return approval;",
+    before: "return rejected === undefined &&\n    base !== undefined &&",
+    after: "return base !== undefined &&",
   },
   {
     label: "store accepts an invalidation as a human approval",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: 'if (row.kind === "task.approval-invalidated") delete data.action;',
+    before: 'row.kind !== "task.approval-invalidated" &&',
     after: "",
   },
   {
     label: "clean rebase remembers human review from the filtered decision",
     path: "src/local-orchestrator/workflow-store.ts",
     before:
-      "const saved = JSON.parse(row.data);\n  return (\n    saved?.action",
+      "const saved = storedJsonObject(row.data);\n  return (\n    saved?.action",
     after: `const saved = v2LatestReviewDecision(db, state.taskId)?.data;
   return (
     saved?.action`,

@@ -3,11 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { automaticRetryAttempt } from "../src/generated/domain/Workflow.ts";
 import { MAX_REVISIONS } from "../src/integration-journal.ts";
-import {
-  decideTaskFlowChange,
-  stages,
-  type Stage,
-} from "../src/local-orchestrator/conductor.ts";
+import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
 import {
   executorQuestion,
   saveExecutorQuestion,
@@ -39,6 +35,7 @@ import {
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
   corruptStageCollisions,
+  savedTaskStage,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
 
@@ -750,14 +747,18 @@ for (const [assignment, route] of [
       using fixture = orchestratorFixture("stage-record-discard-request-");
       const { store } = fixture;
       const [taskId, siblingId] = registerTasks(store);
+      const { goalId } = store.v2Task(taskId)!;
       const state = corrupt(store, taskId, assignment);
-      const { ref } = store.getGoal(state.goalId)!;
+      const saved = savedTaskStage(store, taskId);
+      const { ref } = store.getGoal(goalId)!;
+      assert.equal(store.v2GoalDiscardTaskCount(goalId), 2);
       assert.equal(
-        store.discardV2Goal(state.goalId, ref, "operator-ui").status,
+        store.discardV2Goal(goalId, ref, "operator-ui").status,
         "discarding",
       );
-      assert.equal(store.v2GoalDiscardRequested(state.goalId), true);
+      assert.equal(store.v2GoalDiscardRequested(goalId), true);
       assert.deepEqual(store.v2Task(taskId), state);
+      assert.deepEqual(savedTaskStage(store, taskId), saved);
       assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
       assert.partialDeepStrictEqual(
         store.listEvents({ subjectId: taskId, limit: 1 })[0],
@@ -1114,14 +1115,19 @@ test("an unknown stored stage does not enter TaskFlow or take its sibling's slot
   using fixture = orchestratorFixture("unknown-stage-");
   const { store } = fixture;
   const [taskId, siblingId] = registerTasks(store);
-  const before = corrupt(store, taskId, "stage = 'future-stage'");
-
-  assert.equal(
-    decideTaskFlowChange(before, () => assert.fail("entered TaskFlow")),
-    null,
-  );
+  corrupt(store, taskId, "stage = 'future-stage'");
+  const before = savedTaskStage(store, taskId);
+  assert.equal(before?.stage, "future-stage");
+  assert.equal(store.v2Task(taskId), null);
+  assert.throws(() => store.resumeV2Task(taskId, before.revision, "cli"), {
+    code: "invalid-params",
+  });
+  assert.deepEqual(store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data, {
+    revision: before.revision,
+    request: { actor: "operator", origin: "cli", route: "resume" },
+  });
   store.holdSuspendedV2Tasks("publish-disabled");
-  assert.deepEqual(store.v2Task(taskId), before);
+  assert.deepEqual(savedTaskStage(store, taskId), before);
   assert.equal(store.v2Task(siblingId)?.holdReason, "publish-disabled");
 });
 

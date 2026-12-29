@@ -146,7 +146,9 @@ type PriorHolds =
     };
 
 export interface DiagnosisState {
-  readonly stop?: StopReason;
+  readonly stop?:
+    | StopReason
+    | Pick<Extract<StopReason, { kind: "recoverable" }>, "kind" | "code">;
   readonly taskBudgetExhausted: boolean;
   readonly roundTrips: number;
   readonly roundTripLimit: number;
@@ -213,7 +215,7 @@ export function nextConsecutiveReplans(
   return nextDiagnosisReplanCount(count, event === "merged");
 }
 
-function routingStop(stop: StopReason | undefined): InvestigatorStop {
+function routingStop(stop: DiagnosisState["stop"]): InvestigatorStop {
   switch (stop?.kind) {
     case "boundary-violation":
       return { kind: "Boundary" };
