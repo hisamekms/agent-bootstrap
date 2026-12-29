@@ -1,6 +1,7 @@
 import {
   maxTaskRepairs,
   repairActionLimit as modelRepairActionLimit,
+  repairSettlement,
   repairableTaskStage,
 } from "../generated/domain/Workflow.ts";
 import {
@@ -375,67 +376,51 @@ export function settleRepairOnTransition(
   const hold = next.holdReason
     ? (stop ?? classifyStop({ code: next.holdReason }, Date.parse(audit.at)))
     : undefined;
-  const staysWithConductor =
-    hold?.kind === "recoverable" ||
-    (hold?.kind === "human-only" && hold.diagnosable);
-  let outcome: Extract<RepairState, { status: "fixed" | "failed" }> | undefined;
-  if (
-    reason === "operator-resume" ||
-    next.stage === "withdrawn" ||
-    next.holdReason === "withdraw-pending"
-  ) {
-    outcome = { status: "failed", reason: "repair-superseded" };
-  } else if (
-    repair.status === "repairing" &&
-    repair.action !== "restart-workplace-component" &&
-    hold?.kind === "human-only" &&
-    hold.diagnosable
-  ) {
-    outcome = {
-      status: "failed",
-      action: repair.action,
-      reason: "repair-action-failed",
-    };
-  } else if (
-    repair.status === "repairing" &&
-    next.stage !== previous.stage &&
-    !next.holdReason
-  ) {
-    const progressed =
-      (previous.stage === "plan" && next.stage === "implement") ||
-      (previous.stage === "implement" && next.stage === "check") ||
-      (previous.stage === "check" && next.stage === "ai-review") ||
-      (previous.stage === "ai-review" &&
-        ["human-review", "merge-queue"].includes(next.stage)) ||
-      next.stage === "done";
-    outcome = progressed
+  const repairing = repair.status === "repairing";
+  const restartWorkplace =
+    repairing && repair.action === "restart-workplace-component";
+  const settlement = repairSettlement({
+    status: repairing ? "Repairing" : "Investigating",
+    restartWorkplace,
+    operatorResume: reason === "operator-resume",
+    previousStage: previous.stage,
+    nextStage: next.stage,
+    hold: !hold
+      ? "NoHold"
+      : hold.kind === "recoverable"
+        ? "Recoverable"
+        : hold.kind === "human-only" && hold.diagnosable
+          ? "Diagnosable"
+          : "LeavesConductor",
+    withdrawPending: next.holdReason === "withdraw-pending",
+  });
+  if (settlement === "Unsettled") return;
+
+  const outcome: Extract<RepairState, { status: "fixed" | "failed" }> =
+    settlement === "Fixed"
       ? { status: "fixed" }
-      : { status: "failed", reason: "repair-superseded" };
-  } else if (
-    repair.status === "investigating" ||
-    (hold && !staysWithConductor)
-  ) {
-    outcome = { status: "failed", reason: "repair-superseded" };
-  }
-  if (outcome) {
-    if (
-      repair.status === "repairing" &&
-      repair.action !== "restart-workplace-component" &&
-      repair.executionId
-    )
-      recordRepairActionOutcome(
-        audit,
-        next.taskId,
-        repair.executionId,
-        repair.action,
-        outcome.status === "fixed"
-          ? "fixed"
-          : outcome.reason === "repair-action-failed"
-            ? "failed"
-            : "superseded",
-      );
-    recordRepair(audit, next, repair.cause, outcome, repair.executionId);
-  }
+      : settlement === "ActionFailed"
+        ? {
+            status: "failed",
+            reason: "repair-action-failed",
+            // ActionFailed is only possible while repairing.
+            // The repairing check also narrows the type of repair.
+            ...(repairing && { action: repair.action }),
+          }
+        : { status: "failed", reason: "repair-superseded" };
+  if (repairing && !restartWorkplace && repair.executionId)
+    recordRepairActionOutcome(
+      audit,
+      next.taskId,
+      repair.executionId,
+      repair.action,
+      settlement === "Fixed"
+        ? "fixed"
+        : settlement === "ActionFailed"
+          ? "failed"
+          : "superseded",
+    );
+  recordRepair(audit, next, repair.cause, outcome, repair.executionId);
 }
 
 // Reporting is derived from the same audited state the scheduler uses.

@@ -16,7 +16,10 @@ import {
   auditRejectedTaskHold,
   recordRejectedTaskHold,
 } from "../src/local-orchestrator/task-hold-rejection.ts";
-import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
+import {
+  classifyStop,
+  type StopReason,
+} from "../src/local-orchestrator/stop-reasons.ts";
 import {
   finishV2HostCheck,
   interruptV2HostCheck,
@@ -184,6 +187,268 @@ function exhaustedRestart(f: Fixture, state: V2Task, started = true) {
       audit.append("task.repair-action-started", "task", state.taskId, {
         executionId,
       });
+  });
+}
+
+type SettlementCase = {
+  label: string;
+  from?: V2Task["stage"];
+  to?: V2Task["stage"];
+  hold?: string;
+  stop?: StopReason;
+  reason?: string;
+  repair?: "investigating" | "restart-workplace-component";
+  withoutExecutionId?: true;
+  expected: "fixed" | "action-failed" | "superseded" | "unsettled";
+};
+
+const outageStop = {
+  kind: "recoverable",
+  code: "host-network-outage",
+  condition: { kind: "condition", outageEventId: "fixture-outage" },
+  deadlineMs: now + 60_000,
+} satisfies StopReason;
+
+const settlementCases: SettlementCase[] = [
+  {
+    label: "the Workplace restart keeps a diagnosable hold unsettled",
+    hold: "env-missing",
+    repair: "restart-workplace-component",
+    expected: "unsettled",
+  },
+  {
+    label:
+      "the Workplace restart keeps a diagnosable hold unsettled despite stage progress",
+    to: "ai-review",
+    hold: "env-missing",
+    repair: "restart-workplace-component",
+    expected: "unsettled",
+  },
+  {
+    label:
+      "a settled Workplace restart leaves its action audit to the restart handler",
+    to: "ai-review",
+    repair: "restart-workplace-component",
+    expected: "fixed",
+  },
+  {
+    label: "withdrawn takes precedence over a diagnosable hold",
+    to: "withdrawn",
+    hold: "env-missing",
+    expected: "superseded",
+  },
+  {
+    // Exercise the withdrawal code independently of the supplied stop details.
+    label: "withdraw-pending takes precedence over a supplied recoverable stop",
+    hold: "withdraw-pending",
+    stop: outageStop,
+    expected: "superseded",
+  },
+  {
+    label: "operator-resume takes precedence over stage progress",
+    to: "ai-review",
+    reason: "operator-resume",
+    expected: "superseded",
+  },
+  {
+    label: "stage progress supersedes an investigation",
+    to: "ai-review",
+    repair: "investigating",
+    expected: "superseded",
+  },
+  {
+    label:
+      "a transition without a stage or hold change supersedes an investigation",
+    repair: "investigating",
+    expected: "superseded",
+  },
+  {
+    label: "a diagnosable hold supersedes an investigation",
+    hold: "env-missing",
+    repair: "investigating",
+    expected: "superseded",
+  },
+  {
+    label: "a recoverable hold supersedes an investigation",
+    hold: outageStop.code,
+    stop: outageStop,
+    repair: "investigating",
+    expected: "superseded",
+  },
+  {
+    label: "a diagnosable hold fails an ordinary repair action",
+    hold: "env-missing",
+    expected: "action-failed",
+  },
+  {
+    label:
+      "a diagnosable hold fails an ordinary repair action despite stage progress",
+    to: "ai-review",
+    hold: "env-missing",
+    expected: "action-failed",
+  },
+  {
+    label: "a repair without an execution ID records only its repair state",
+    hold: "env-missing",
+    withoutExecutionId: true,
+    expected: "action-failed",
+  },
+  {
+    label: "a recoverable hold keeps a repair unsettled despite stage progress",
+    to: "ai-review",
+    hold: outageStop.code,
+    stop: outageStop,
+    expected: "unsettled",
+  },
+  {
+    label: "an unheld repair at the same stage stays unsettled",
+    expected: "unsettled",
+  },
+  ...["auth-required", "credential-leak", "task-budget"].map(
+    (hold): SettlementCase => ({
+      label: `${hold} takes the repair out of Conductor's hands`,
+      hold,
+      expected: "superseded",
+    }),
+  ),
+  {
+    label: "scope-replan supersedes a repair despite stage progress",
+    to: "ai-review",
+    hold: "scope-replan",
+    expected: "superseded",
+  },
+  {
+    label: "needs-scope fails a repair despite stage progress",
+    to: "ai-review",
+    hold: "needs-scope",
+    expected: "action-failed",
+  },
+  {
+    label: "needs-scope fails a repair without stage progress",
+    hold: "needs-scope",
+    expected: "action-failed",
+  },
+  ...(
+    [
+      ["plan", "implement"],
+      ["implement", "check"],
+      ["check", "ai-review"],
+      ["ai-review", "human-review"],
+      ["ai-review", "merge-queue"],
+    ] as const
+  ).map(([from, to]): SettlementCase => ({
+    label: `${from} to ${to} fixes a repair`,
+    from,
+    to,
+    expected: "fixed",
+  })),
+  ...(
+    [
+      "plan",
+      "implement",
+      "check",
+      "ai-review",
+      "human-review",
+      "merge-queue",
+    ] as const
+  ).map((from): SettlementCase => ({
+    label: `done from ${from} fixes a repair`,
+    from,
+    to: "done",
+    expected: "fixed",
+  })),
+  ...(
+    [
+      ["check", "implement"],
+      ["ai-review", "check"],
+      ["human-review", "ai-review"],
+      ["check", "merge-queue"],
+    ] as const
+  ).map(([from, to]): SettlementCase => ({
+    label: `${from} to ${to} supersedes a repair`,
+    from,
+    to,
+    expected: "superseded",
+  })),
+];
+
+for (const scenario of settlementCases) {
+  test(`Repair settlement: ${scenario.label}`, () => {
+    using f = fixture();
+    const before = task(f, scenario.from ?? "check", null);
+    const action =
+      scenario.repair === "restart-workplace-component"
+        ? scenario.repair
+        : "retry-stage";
+    const executionId = scenario.withoutExecutionId
+      ? undefined
+      : "fixture-repair";
+    f.store.workflowWrite((_db, audit) =>
+      recordRepair(
+        audit,
+        before,
+        "environment",
+        scenario.repair === "investigating"
+          ? { status: "investigating" }
+          : { status: "repairing", action },
+        executionId,
+      ),
+    );
+    const prior = observations(f);
+    const stage = scenario.to ?? before.stage;
+    const hold = scenario.hold ?? null;
+    assert.doesNotThrow(() =>
+      task(f, stage, hold, {
+        reason: scenario.reason ?? "fixture-transition",
+        stop: scenario.stop,
+      }),
+    );
+    const next = f.stage();
+    assert.equal(next.revision, before.revision + 1);
+    assert.equal(next.stage, stage);
+    assert.equal(next.holdReason, hold);
+    const repairEvents = observations(f)
+      .slice(prior.length)
+      .filter(({ kind }) => kind.startsWith("task.repair-"));
+    if (scenario.expected === "unsettled") {
+      assert.deepEqual(repairEvents, []);
+      return;
+    }
+    const outcomes = {
+      fixed: { status: "fixed" },
+      "action-failed": {
+        status: "failed",
+        reason: "repair-action-failed",
+        action,
+      },
+      superseded: { status: "failed", reason: "repair-superseded" },
+    };
+    assert.deepEqual(repairEvents, [
+      ...(scenario.repair === undefined && executionId
+        ? [
+            {
+              kind: "task.repair-action-finished",
+              data: {
+                action,
+                executionId,
+                status:
+                  scenario.expected === "action-failed"
+                    ? "failed"
+                    : scenario.expected,
+              },
+            },
+          ]
+        : []),
+      {
+        kind: "task.repair-state",
+        data: {
+          revision: next.revision,
+          cause: "environment",
+          ...(executionId && { executionId }),
+          ...outcomes[scenario.expected],
+        },
+      },
+    ]);
   });
 }
 

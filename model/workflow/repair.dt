@@ -18,4 +18,52 @@ context Workflow {
 
   // 修復の結果を自動で実行に戻せるよう、修復はホストが走らせる段階に限る。
   function repairableTaskStage(stage: String): Bool { runnableTaskStage(stage) }
+
+  // 保存値との完全一致で判定する。done への遷移は元の段階を問わない。
+  // 下に挙げた遷移と done への遷移以外の段階変更は、すべて進行に含めない。
+  // 例は逆戻り、飛び越し（check → merge-queue、plan → check）、
+  // human-review からの前進（human-review → merge-queue）、未知の段階への遷移。
+  function repairStageProgressed(previous: String, next: String): Bool {
+    (previous == "plan" && next == "implement") ||
+    (previous == "implement" && next == "check") ||
+    (previous == "check" && next == "ai-review") ||
+    (previous == "ai-review" && (next == "human-review" || next == "merge-queue")) ||
+    next == "done"
+  }
+
+  enum ActiveRepairStatus { Repairing Investigating }
+  // 診断できない human-only、境界違反、予算切れ、scope-recovery（scope-replan）などは LeavesConductor に含まれる。
+  // 保留コード needs-scope は Diagnosable に含まれる。
+  enum RepairSettlementHold { NoHold Recoverable Diagnosable LeavesConductor }
+  enum RepairSettlement { Unsettled Fixed Superseded ActionFailed }
+
+  value RepairSettlementInput {
+    status: ActiveRepairStatus
+    restartWorkplace: Bool
+    operatorResume: Bool
+    previousStage: String
+    nextStage: String
+    hold: RepairSettlementHold
+    withdrawPending: Bool
+  }
+
+  // TypeScript は修復中だけ restartWorkplace を、取り下げ待ちの保留があるときだけ
+  // withdrawPending を立てる。Investigating と restartWorkplace、NoHold と withdrawPending は同時に来ない。
+  // 人による再開と、自動または人による取り下げを優先する。調査中の遷移は、段階も保留も変わらない場合を含め、常に Superseded。
+  // 保留なしで修復中の段階が進めば Fixed、進行に当たらない段階変更なら Superseded。
+  // 修復中（再起動以外）で Diagnosable の保留が付けば、段階が進んでも、変わらなくても、逆戻りでも ActionFailed。
+  // LeavesConductor の保留つきなら Superseded。
+  // Workplace の再起動は finishWorkplaceRepair が自分で結果を記録するため、ActionFailed から外す。
+  // Unsettled は修復中の次の三つの場合。Recoverable、再起動かつ Diagnosable、
+  // または段階が変わらず保留もない場合。
+  function repairSettlement(input: RepairSettlementInput): RepairSettlement {
+    input.operatorResume || input.nextStage == "withdrawn" || input.withdrawPending ? RepairSettlement.Superseded :
+    input.status == ActiveRepairStatus.Repairing && !input.restartWorkplace &&
+      input.hold == RepairSettlementHold.Diagnosable ? RepairSettlement.ActionFailed :
+    input.status == ActiveRepairStatus.Repairing && input.nextStage != input.previousStage &&
+      input.hold == RepairSettlementHold.NoHold ?
+        (repairStageProgressed(input.previousStage, input.nextStage) ? RepairSettlement.Fixed : RepairSettlement.Superseded) :
+    input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.LeavesConductor ? RepairSettlement.Superseded :
+    RepairSettlement.Unsettled
+  }
 }
