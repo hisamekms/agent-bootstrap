@@ -856,10 +856,10 @@ if (import.meta.main) {
     `実テストのみで検出した修復の決着の変異: モデル ${detectedSettlementRules}/${settlementRules.length}、配線 ${detectedSettlementWiring}/${settlementWiring.length}`,
   );
   console.log(
-    `等価テストで検出した修復原因・人の前提条件の変異: ${detectedRepairCauseRules}/${repairCauseRules.length}`,
+    `独立テストで検出した修復原因・人の前提条件の変異: ${detectedRepairCauseRules}/${repairCauseRules.length}`,
   );
   console.log(
-    `独立テストで検出した対応表ラッパーの変異: ${detectedRepairCauseWiring}/3`,
+    `独立テストで検出した対応表ラッパーの変異: ${detectedRepairCauseWiring}/${wiring.filter(([path, , , , pattern]) => path === store && pattern === repairCauseTest).length}`,
   );
   assert.equal(detected, mutations.length);
 } else {

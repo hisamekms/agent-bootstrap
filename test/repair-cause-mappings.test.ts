@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { repairClasses } from "../src/local-orchestrator/investigator.ts";
 import {
   hostRepairCause,
   humanRepairPrerequisite,
@@ -25,6 +26,8 @@ test("repair causes and prerequisites match declared mappings", () => {
   ];
   for (const [input, expected] of rows)
     assert.equal(hostRepairCause(input), expected, input);
+  for (const cause of repairClasses)
+    assert.equal(hostRepairCause(cause), cause, cause);
   for (const input of [
     "unknown",
     "",
@@ -37,6 +40,7 @@ test("repair causes and prerequisites match declared mappings", () => {
     "Stalled",
     "None",
     "AuthRequired",
+    "ab-code",
   ] as const) {
     assert.equal(
       hostRepairCause(input as string | null),
