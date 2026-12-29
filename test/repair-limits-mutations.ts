@@ -155,6 +155,13 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
     malformedRepairTest + " with broken recovery",
   ],
   [
+    runtime,
+    "tickInvestigator",
+    "lastRepair.revision === state.revision",
+    "true",
+    "Investigator ignores the action and cause of an older repair failure",
+  ],
+  [
     store,
     "repairInProgress",
     '${validRepairRecord("e.data")}',
@@ -259,6 +266,13 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
     "attempts !== null && ",
     "",
     priorRepairTest,
+  ],
+  [
+    store,
+    "validRepairRecord",
+    "instr(CAST(${data} AS BLOB), x'00') = 0 AND ",
+    "",
+    malformedRepairTest + " latest NUL",
   ],
   [
     store,

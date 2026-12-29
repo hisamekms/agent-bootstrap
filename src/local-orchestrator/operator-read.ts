@@ -2402,7 +2402,7 @@ export function operatorTask(
       },
     }),
     events: store
-      .listEvents({ subjectId: id, limit: 10 })
+      .listEvents({ subjectId: id, limit: 10, omitMalformedRepairStates: true })
       .map(({ kind, at }) => ({ kind, at })),
   };
 }

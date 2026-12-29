@@ -108,12 +108,12 @@ export function hostRepairCause(hold: string | null) {
   return hold ? (knownRepairCauses.get(hold) ?? repairClass(hold)) : undefined;
 }
 
-const repairStatuses = [
-  "investigating",
-  "repairing",
-  "fixed",
-  "failed",
-] as const;
+const repairStatuses = Object.keys({
+  investigating: true,
+  repairing: true,
+  fixed: true,
+  failed: true,
+} satisfies Record<RepairState["status"], true>);
 
 function validRepairRecord(data: string) {
   const value = (field: string) => `json_extract(${data}, '$.${field}')`;
@@ -123,7 +123,8 @@ function validRepairRecord(data: string) {
   // Match the JavaScript safe-integer range, including integral JSON reals.
   // Reject duplicate keys so SQLite and JSON.parse read the same fields.
   // Legacy failed records could omit the cause.
-  return `CASE WHEN json_valid(${data}) THEN coalesce((
+  // SQLite can accept the JSON prefix before a raw NUL.
+  return `CASE WHEN instr(CAST(${data} AS BLOB), x'00') = 0 AND json_valid(${data}) THEN coalesce((
     json_type(${data}) = 'object'
     AND NOT EXISTS (SELECT 1 FROM json_each(${data}) GROUP BY key HAVING count(*) > 1)
     AND ${type("revision")} IN ('integer', 'real')
@@ -380,9 +381,17 @@ export function recordRepair(
 // SQL validates the record before this projection. Pick the fields explicitly
 // so additional stored keys cannot become part of a repair or its display.
 function parseRepairRecord(data: string): RepairRecord | null {
-  const { revision, status, cause, action, reason, executionId } = JSON.parse(
-    data,
-  ) as Record<string, unknown>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const { revision, status, cause, action, reason, executionId } =
+    parsed as Record<string, unknown>;
   if (typeof revision !== "number") return null;
   const record = {
     revision,

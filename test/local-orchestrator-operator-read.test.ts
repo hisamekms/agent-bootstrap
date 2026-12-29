@@ -168,6 +168,46 @@ function setup(
   return { approve, goalId, task };
 }
 
+for (const [label, data] of [
+  ["invalid JSON", "{"],
+  ["NUL suffix", '{"revision":0,"status":"fixed","cause":"infrastructure"}\0x'],
+] as const) {
+  test(`operatorTask skips a repair-state event with ${label}`, () => {
+    using fixture = orchestratorFixture("lo-task-repair-detail-");
+    const { store } = fixture;
+    const { task } = setup(store);
+    const taskId = task("Task with unreadable repair history");
+    store.workflowWrite((db, audit) => {
+      audit.append("task.repair-state", "task", taskId, {
+        revision: 0,
+        status: "fixed",
+        cause: "infrastructure",
+      });
+      if (label === "invalid JSON")
+        db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+           VALUES (?, ?, 'task.repair-state', 'task', ?, ?)`,
+        ).run(randomUUID(), audit.at, taskId, data);
+      } finally {
+        if (label === "invalid JSON")
+          db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+
+    const detail = operatorTask(store, taskId);
+    assert.equal(detail?.id, taskId);
+    assert.equal(
+      detail?.events.filter(({ kind }) => kind === "task.repair-state").length,
+      1,
+    );
+    assert.throws(() => store.listEvents({ subjectId: taskId, limit: 10 }), {
+      code: "read-failed",
+    });
+  });
+}
+
 const nowFixtureTime = (day: number, minute = 0) =>
   new Date(Date.UTC(2026, 9, day, 12, minute)).toISOString();
 

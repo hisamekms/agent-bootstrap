@@ -17806,8 +17806,16 @@ ${result.tail}`,
     }
   }
 
-  listEvents(options: { subjectId?: string; limit: number }) {
-    const input = fields(options, ["subjectId", "limit"]);
+  listEvents(options: {
+    subjectId?: string;
+    limit: number;
+    omitMalformedRepairStates?: true;
+  }) {
+    const input = fields(options, [
+      "subjectId",
+      "limit",
+      "omitMalformedRepairStates",
+    ]);
     const subjectId = Object.hasOwn(input, "subjectId")
       ? identifier(input.subjectId)
       : null;
@@ -17823,9 +17831,21 @@ ${result.tail}`,
           .all(
             ...(resolvedSubject === null ? [limit] : [resolvedSubject, limit]),
           )
-          .map(({ data, ...row }) => {
-            const eventData: unknown = JSON.parse(data);
-            return freeze({ ...row, data: eventData });
+          .flatMap(({ data, ...row }) => {
+            let eventData: unknown;
+            try {
+              eventData = JSON.parse(data);
+            } catch (error) {
+              if (
+                input.omitMalformedRepairStates === true &&
+                row.kind === "task.repair-state" &&
+                row.subjectKind === "task" &&
+                error instanceof SyntaxError
+              )
+                return [];
+              throw error;
+            }
+            return [freeze({ ...row, data: eventData })];
           }),
       );
     });

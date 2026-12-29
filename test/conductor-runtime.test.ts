@@ -13941,13 +13941,7 @@ for (const action of ["unknown", "constructor", "__proto__", 0, null]) {
 const storedRepairFailures: {
   label: string;
   stored: Record<string, string>;
-  previousRevision?: true;
 }[] = [
-  {
-    label: "an older revision",
-    stored: { action: "retry-stage", cause: "infrastructure" },
-    previousRevision: true,
-  },
   { label: "no action", stored: { cause: "infrastructure" } },
   {
     label: "a valid action",
@@ -13955,7 +13949,7 @@ const storedRepairFailures: {
   },
   { label: "no cause", stored: { action: "retry-stage" } },
 ];
-for (const { label, stored, previousRevision } of storedRepairFailures) {
+for (const { label, stored } of storedRepairFailures) {
   test(`Investigator repairs a Task with stored repair failure for ${label}`, async () => {
     const investigated: string[] = [];
     using f = fixture({
@@ -13969,7 +13963,7 @@ for (const { label, stored, previousRevision } of storedRepairFailures) {
     const held = holdForDiagnosis(f);
     f.store.workflowWrite((_db, audit) =>
       audit.append("task.repair-state", "task", f.taskId, {
-        revision: held.revision - (previousRevision ? 1 : 0),
+        revision: held.revision,
         status: "failed",
         reason: "repair-action-failed",
         ...stored,
@@ -13983,6 +13977,38 @@ for (const { label, stored, previousRevision } of storedRepairFailures) {
     assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), []);
   });
 }
+
+test("Investigator ignores the action and cause of an older repair failure", async () => {
+  const investigated: unknown[] = [];
+  using f = fixture({
+    investigator: {
+      async investigate({ repair }) {
+        investigated.push(repair);
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  const held = holdForDiagnosis(f);
+  const prior = { ...held, revision: held.revision - 1 };
+  f.store.workflowWrite((_db, audit) => {
+    for (const executionId of ["prior-resume-1", "prior-resume-2"])
+      audit.append("task.repair-action-authorized", "task", f.taskId, {
+        revision: prior.revision,
+        executionId,
+        action: "resume-task",
+      });
+    recordRepair(audit, prior, "environment", {
+      status: "failed",
+      reason: "repair-action-failed",
+      action: "resume-task",
+    });
+  });
+
+  assert.equal(await f.conductor().tick(), true);
+  assert.deepEqual(investigated, [undefined]);
+  assert.equal(f.stage().holdReason, null);
+  assert.equal(routing(f)?.action, "retry-stage");
+});
 
 function insertMalformedRepair(
   f: InvestigatorFixture,
@@ -14001,6 +14027,13 @@ function insertMalformedRepair(
     }
   });
 }
+
+const nulRepair = (revision: number) =>
+  JSON.stringify({
+    revision,
+    status: "investigating",
+    cause: "infrastructure",
+  }) + "\0x";
 
 const malformedRepairCases: {
   label: string;
@@ -14022,6 +14055,13 @@ const malformedRepairCases: {
       }),
   })),
   { label: "JSON", data: () => "{" },
+  { label: "latest NUL", data: nulRepair },
+  {
+    label: "prior NUL",
+    data: (revision) => nulRepair(revision - 1),
+    prior: "first",
+    latest: "investigating",
+  },
   { label: "null", data: () => "null" },
   { label: "array", data: () => "[]" },
   { label: "string", data: () => '"x"' },
@@ -14205,6 +14245,10 @@ for (const {
       .find(({ id }) => id === f.goalId)
       ?.tasks.find(({ id }) => id === f.taskId);
     assert.equal(task?.state, "human");
+    assert.equal(
+      view?.repairs.find(({ taskId }) => taskId === f.taskId)?.status,
+      "withheld",
+    );
     assert.notEqual(
       task && "note" in task ? task.note : undefined,
       "自動回復中",
