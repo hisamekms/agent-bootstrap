@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import {
   maxTaskRepairs,
   repairStageProgressed,
@@ -9,6 +10,7 @@ import { stages, type Stage } from "../src/local-orchestrator/conductor.ts";
 import { repairActions } from "../src/local-orchestrator/investigator.ts";
 import {
   isRepairableStage,
+  latestRepair,
   repairAction,
   repairActionLimit,
   settleRepairOnTransition,
@@ -67,6 +69,33 @@ test("repair limits and stages match 4ec3385e", () => {
   );
 });
 
+// 各入力のイベントは比較中に変わらない。実際の SQL で一度読んだ行を、
+// その入力の新旧判定で共有する。
+function snapshotForTask(db: Connection, taskId: string): Connection {
+  const queries = new Map<string, ReturnType<Connection["query"]>>();
+  return {
+    exec: db.exec.bind(db),
+    transaction: db.transaction.bind(db),
+    close: db.close.bind(db),
+    query<Row>(sql: string): ReturnType<typeof db.query<Row>> {
+      if (!queries.has(sql)) {
+        const statement = db.query(sql);
+        const row = statement.get(taskId);
+        queries.set(sql, {
+          get(...values) {
+            assert.deepEqual(values, [taskId]);
+            return row;
+          },
+          all: statement.all.bind(statement),
+          iterate: statement.iterate.bind(statement),
+          run: statement.run.bind(statement),
+        });
+      }
+      return queries.get(sql)! as ReturnType<typeof db.query<Row>>;
+    },
+  };
+}
+
 test("repair settlement matches f9dcd1aa", () => {
   const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     Database: new (path: string) => Connection;
@@ -80,15 +109,34 @@ test("repair settlement matches f9dcd1aa", () => {
       "INSERT INTO events VALUES ('task', ?, 'task.repair-state', ?)",
     );
     const seed = { revision: 4, cause: "infrastructure", executionId: "run" };
-    const repairs = [
-      undefined,
+    // latestRepair が null を返す 6 入力は、f9dcd1aa との意図的な差
+    // （#499 で壊れた記録を決着させなくした）なので旧新の比較対象外。
+    // この 6 入力で確かめるのは決着記録が 0 件であることだけ。
+    // 旧新の等価比較は残る 23 入力・428,582 件で行う。
+    const corruptRepairs = [
       "{",
       "null",
-      JSON.stringify({ ...seed, status: "fixed" }),
       JSON.stringify({ ...seed, status: "failed" }),
       JSON.stringify({ ...seed, status: "unknown" }),
       JSON.stringify({ ...seed, status: "repairing", action: "constructor" }),
       JSON.stringify({ ...seed, status: "repairing" }),
+    ];
+    const repairs = [
+      undefined,
+      ...corruptRepairs,
+      JSON.stringify({ ...seed, status: "fixed" }),
+      JSON.stringify({
+        ...seed,
+        status: "repairing",
+        action: "release-slot",
+        executionId: "slot-run",
+      }),
+      JSON.stringify({
+        ...seed,
+        status: "repairing",
+        action: "restart-workplace-component",
+        executionId: undefined,
+      }),
       JSON.stringify({
         ...seed,
         status: "repairing",
@@ -137,6 +185,7 @@ test("repair settlement matches f9dcd1aa", () => {
       "withdraw-pending",
       "credential-leak",
       "needs-scope",
+      "scope-replan",
       "task-budget",
       "unknown-hold",
       "rate-limit",
@@ -151,6 +200,9 @@ test("repair settlement matches f9dcd1aa", () => {
       },
       { kind: "human-only", code: "host-error", diagnosable: true },
       { kind: "human-only", code: "auth-required" },
+      { kind: "scope-recovery", code: "needs-scope" },
+      { kind: "boundary-violation", code: "credential-leak" },
+      { kind: "budget-exhausted", code: "task-budget" },
     ];
     const transitions = stageInputs.flatMap((previousStage) =>
       stageInputs.flatMap((nextStage) =>
@@ -168,6 +220,7 @@ test("repair settlement matches f9dcd1aa", () => {
       ),
     );
     function events(
+      snapshot: Connection,
       settle: typeof settleRepairOnTransition,
       previous: V2Task,
       next: V2Task,
@@ -176,7 +229,7 @@ test("repair settlement matches f9dcd1aa", () => {
     ) {
       const appended: Parameters<WorkflowAudit["append"]>[] = [];
       settle(
-        db,
+        snapshot,
         {
           at,
           append(...event) {
@@ -191,9 +244,15 @@ test("repair settlement matches f9dcd1aa", () => {
       );
       return appended;
     }
+    let unreadable = 0;
+    let compared = 0;
     for (const [index, repair] of repairs.entries()) {
       const taskId = `task-${index}`;
       if (repair !== undefined) insert.run(taskId, repair);
+      const snapshot = snapshotForTask(db, taskId);
+      const corrupt = latestRepair(snapshot, taskId) === null;
+      assert.equal(corrupt, corruptRepairs.includes(repair ?? ""));
+      if (corrupt) unreadable++;
       for (const transition of transitions) {
         const { previousStage, nextStage, holdReason, reason, stop } =
           transition;
@@ -204,17 +263,38 @@ test("repair settlement matches f9dcd1aa", () => {
           holdReason,
           revision: previous.revision + 1,
         };
-        assert.deepEqual(
-          events(settleRepairOnTransition, previous, next, reason, stop),
-          events(previousSettlement, previous, next, reason, stop),
-          JSON.stringify({ repair, ...transition }),
+        const current = events(
+          snapshot,
+          settleRepairOnTransition,
+          previous,
+          next,
+          reason,
+          stop,
         );
+        const expected = events(
+          snapshot,
+          previousSettlement,
+          previous,
+          next,
+          reason,
+          stop,
+        );
+        if (!corrupt) compared++;
+        if (!isDeepStrictEqual(current, expected))
+          assert.deepStrictEqual(
+            current,
+            expected,
+            JSON.stringify({ repair, ...transition }),
+          );
+        if (corrupt) assert.equal(current.length, 0);
       }
     }
+    assert.equal(unreadable, 6);
+    assert.equal(compared, 428_582);
     for (const stage of stageInputs)
       assert.equal(repairStageProgressed(stage, "done"), true, stage);
     console.log(
-      `修復の決着の旧新比較 ${repairs.length * transitions.length} 件、差分 0 件`,
+      `修復の決着の旧新比較 ${compared} 件、差分 0 件（${repairs.length - unreadable} 入力）、null ${unreadable} 入力・${unreadable * transitions.length} 件は 0 件を確認`,
     );
   } finally {
     db.close();

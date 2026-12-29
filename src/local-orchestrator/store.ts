@@ -76,6 +76,7 @@ import {
 import {
   listRepairDrafts,
   repairDraftForHold,
+  repairHoldRejected,
   repairInProgress,
   repairOwnsHold,
   type RepairDraftQuery,
@@ -1627,6 +1628,11 @@ type EventRow = {
   executionId: string | null;
   data: string;
 };
+type Event = Omit<EventRow, "data"> & { data: unknown };
+type CorruptRepairEvent = Pick<
+  EventRow,
+  "kind" | "at" | "subjectKind" | "subjectId"
+> & { corrupt: true };
 
 const proposalColumns =
   "id, kind, content_json AS contentJson, digest, source_json AS sourceJson, status, created_at AS createdAt, decided_at AS decidedAt";
@@ -1671,12 +1677,11 @@ const executionAgentColumns = ["harness", "model"]
   )
   .join(", ");
 const eventColumns =
-  "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId, data";
+  "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId";
 
 // A v2 hold the host or the Investigator is still working on.
-const v2AutomaticHold = (
-  s: string,
-) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
+const v2AutomaticHold = (s: string) => `(NOT ${repairHoldRejected(s)} AND (
+     ${s}.hold_reason IN ('investigator-replan', 'scope-replan')
   OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern'
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
@@ -1690,9 +1695,10 @@ const v2AutomaticHold = (
         AND NOT EXISTS (SELECT 1 FROM events finished
           WHERE finished.subject_kind = 'task' AND finished.subject_id = ${s}.task_id
             AND finished.kind = 'task.investigator-finished'
-            AND json_extract(finished.data, '$.revision') = ${s}.revision)))`;
+            AND json_extract(finished.data, '$.revision') = ${s}.revision))))`;
 const v2AiHold = (s: string) =>
-  `(${s}.hold_reason = 'repair-failed' OR ${v2AutomaticHold(s)})`;
+  `((${s}.hold_reason = 'repair-failed' AND NOT ${repairHoldRejected(s)})
+    OR ${v2AutomaticHold(s)})`;
 
 // The action count and inbox share the same resolution and budget predicates.
 const laterTaskStatus = `EXISTS (
@@ -17258,11 +17264,11 @@ ${result.tail}`,
                 | "holdReason"
                 | "updatedAt"
                 | "prNumber"
-              >
+              > & { repairRejected: number }
             >(
               `SELECT s.task_id AS taskId, s.revision, s.stage,
                  s.hold_reason AS holdReason, s.updated_at AS updatedAt,
-                 s.pr_number AS prNumber
+                 s.pr_number AS prNumber, ${repairHoldRejected("s")} AS repairRejected
                FROM task_stages s
                JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
                JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
@@ -17277,7 +17283,18 @@ ${result.tail}`,
                 holdReason,
                 updatedAt,
                 prNumber,
+                repairRejected,
               }) => {
+                if (holdReason && repairRejected)
+                  return [
+                    {
+                      taskId,
+                      revision,
+                      kind: "task-v2-held",
+                      at: updatedAt,
+                      reason: holdReason,
+                    },
+                  ];
                 try {
                   const workflow = this.#v2TaskOperatorView(
                     taskId,
@@ -17794,7 +17811,29 @@ ${result.tail}`,
     }
   }
 
-  listEvents(options: { subjectId?: string; limit: number }) {
+  listTaskEventHeaders(taskId: string, limit: number) {
+    identifier(taskId);
+    integer(limit, 1, 1000);
+    return this.#read(() =>
+      freeze(
+        this.#db
+          .query<Pick<EventRow, "kind" | "at">>(
+            "SELECT kind, at FROM events WHERE subject_id = ? ORDER BY rowid DESC LIMIT ?",
+          )
+          .all(this.#taskId(taskId), limit),
+      ),
+    );
+  }
+
+  listEvents(options: { subjectId?: string; limit: number }): readonly Event[];
+  listEvents(
+    options: { subjectId?: string; limit: number },
+    mode: "diagnostic",
+  ): readonly (Event | CorruptRepairEvent)[];
+  listEvents(
+    options: { subjectId?: string; limit: number },
+    mode?: "diagnostic",
+  ): readonly (Event | CorruptRepairEvent)[] {
     const input = fields(options, ["subjectId", "limit"]);
     const subjectId = Object.hasOwn(input, "subjectId")
       ? identifier(input.subjectId)
@@ -17806,13 +17845,31 @@ ${result.tail}`,
       return freeze(
         this.#db
           .query<EventRow>(
-            `SELECT ${eventColumns} FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
+            `SELECT ${eventColumns}, data FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
           )
           .all(
             ...(resolvedSubject === null ? [limit] : [resolvedSubject, limit]),
           )
           .map(({ data, ...row }) => {
-            const eventData: unknown = JSON.parse(data);
+            let eventData: unknown;
+            try {
+              eventData = JSON.parse(data);
+            } catch (error) {
+              const { kind, at, subjectKind, subjectId } = row;
+              if (
+                mode !== "diagnostic" ||
+                kind !== "task.repair-state" ||
+                !(error instanceof SyntaxError)
+              )
+                throw error;
+              return freeze({
+                kind,
+                at,
+                subjectKind,
+                subjectId,
+                corrupt: true as const,
+              });
+            }
             return freeze({ ...row, data: eventData });
           }),
       );

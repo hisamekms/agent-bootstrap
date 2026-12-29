@@ -2610,18 +2610,18 @@ export function v2BaseFenced(
   return !!db
     .query(
       `SELECT 1 FROM events e
-     WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+     WHERE CASE WHEN e.kind = 'task.publish-result' THEN
+       json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
        AND json_extract(e.data, '$.destination.base') = ?2
-       AND e.kind = 'task.publish-result'
        AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
-       AND json_extract(e.data, '$.mergeBase') = ?3
+       AND json_extract(e.data, '$.mergeBase') = ?3 END
      UNION ALL
      SELECT 1 FROM events e ${latestMergeResult}
-     WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+     WHERE CASE WHEN e.kind = 'task.publish-authorized' THEN
+       json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
        AND json_extract(e.data, '$.destination.base') = ?2
-       AND e.kind = 'task.publish-authorized'
        AND json_extract(e.data, '$.step') = 'merge'
-       AND json_extract(e.data, '$.base') = ?3
+       AND json_extract(e.data, '$.base') = ?3 END
        AND e.subject_id IS NOT ?4
        AND ${unresolvedMergeResult}
        AND EXISTS (
@@ -2649,11 +2649,11 @@ export function v2CollisionRebuildPending(
   const event = db
     .query<{ kind: string }>(
       `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?1
-        AND json_extract(data, '$.journalAttempt') = ?2 AND (
+        AND CASE WHEN (
           (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
           kind = 'task.collision-rebuild-carried' OR
           (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
-        )
+        ) THEN json_extract(data, '$.journalAttempt') = ?2 END
         ORDER BY rowid DESC LIMIT 1`,
     )
     .get(state.taskId, state.journalAttempt);

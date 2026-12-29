@@ -1212,7 +1212,7 @@ async function execute(
       return 0;
     case "events": {
       const { kind: _kind, ...options } = command;
-      await writeCheckedJson(store.listEvents(options));
+      await writeCheckedJson(store.listEvents(options, "diagnostic"));
       return 0;
     }
   }

@@ -102,9 +102,11 @@ export function wasPrContentOnOlderHead(
 ) {
   const ready = db
     .query(
-      `SELECT 1 FROM events WHERE subject_id = ?1 AND kind = 'task.publish-ready'
-      AND json_extract(data, '$.number') = ?2
-      AND json_extract(data, '$.head') = ?3
+      `SELECT 1 FROM events WHERE subject_id = ?1
+      AND CASE WHEN kind = 'task.publish-ready' THEN
+        json_extract(data, '$.number') = ?2
+        AND json_extract(data, '$.head') = ?3
+      END
     LIMIT 1`,
     )
     .get(taskId, pr.number, pr.head);
@@ -112,15 +114,17 @@ export function wasPrContentOnOlderHead(
   const match = db
     .query(
       `SELECT 1 FROM events WHERE subject_id = ?1
-      AND json_extract(data, '$.number') = ?2
-      AND json_extract(data, '$.head') != ?3
-      AND (
-        (kind = 'task.pr-content-observed' AND json_extract(data, '$.digest') = ?4)
-        OR (kind = 'task.publish-ready' AND json_extract(data, '$.prContentDigest') = ?4)
-        OR (kind = 'task.publish-result'
-          AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
-          AND json_extract(data, '$.content') = ?4)
-      )
+      AND CASE WHEN kind IN ('task.pr-content-observed', 'task.publish-ready', 'task.publish-result') THEN
+        json_extract(data, '$.number') = ?2
+        AND json_extract(data, '$.head') != ?3
+        AND (
+          (kind = 'task.pr-content-observed' AND json_extract(data, '$.digest') = ?4)
+          OR (kind = 'task.publish-ready' AND json_extract(data, '$.prContentDigest') = ?4)
+          OR (kind = 'task.publish-result'
+            AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
+            AND json_extract(data, '$.content') = ?4)
+        )
+      END
     LIMIT 1`,
     )
     .get(taskId, pr.number, pr.head, digest);
@@ -130,10 +134,12 @@ export function wasPrContentOnOlderHead(
     .query<{ title: string; body: string }>(
       `SELECT json_extract(data, '$.title') AS title,
         json_extract(data, '$.body') AS body
-      FROM events WHERE subject_id = ?1 AND kind = 'task.pr-content-observed'
-        AND json_extract(data, '$.number') = ?2
-        AND json_extract(data, '$.head') != ?3
-        AND instr(json_extract(data, '$.body'), char(13)) > 0`,
+      FROM events WHERE subject_id = ?1
+        AND CASE WHEN kind = 'task.pr-content-observed' THEN
+          json_extract(data, '$.number') = ?2
+          AND json_extract(data, '$.head') != ?3
+          AND instr(json_extract(data, '$.body'), char(13)) > 0
+        END`,
     )
     .all(taskId, pr.number, pr.head)
     .some(
