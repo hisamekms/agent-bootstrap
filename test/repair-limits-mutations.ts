@@ -16,6 +16,7 @@ const model = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/repair-store.ts";
 const runtime = "src/local-orchestrator/investigator-runtime.ts";
 const orchestrator = "src/local-orchestrator/store.ts";
+const workflowStore = "src/local-orchestrator/workflow-store.ts";
 const taskLimitTest =
   "Repair allows repeated failures up to a durable per-Task limit";
 const retryLimitTest = "Repair enforces the retry-stage action limit";
@@ -443,6 +444,49 @@ wiring.push(
   ),
 );
 
+wiring.push(
+  [
+    "src/local-orchestrator/conductor-execution.ts",
+    "interruptConductorVmWait",
+    `AND CASE WHEN kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
+                              'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')
+         THEN json_extract(data, '$.executionId') = ? END`,
+    `AND json_extract(data, '$.executionId') = ?
+       AND kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
+                    'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')`,
+    "Conductor restart recovers a VM wait with malformed repair-state history",
+  ],
+  [
+    workflowStore,
+    "v2CollisionRebuildPending",
+    `AND CASE WHEN (
+          (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
+          kind = 'task.collision-rebuild-carried' OR
+          (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
+        ) THEN json_extract(data, '$.journalAttempt') = ?2 END`,
+    `AND json_extract(data, '$.journalAttempt') = ?2 AND (
+          (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'rebuild') OR
+          kind = 'task.collision-rebuild-carried' OR
+          (kind = 'task.base-updated' AND json_extract(data, '$.rebuild') = 1)
+        )`,
+    "operator can resume after repair-state rejection",
+  ],
+  [
+    orchestrator,
+    "listEvents",
+    'row.kind === "task.repair-state" &&',
+    "",
+    "listEvents opt-in handles malformed events for non-repair kind",
+  ],
+  [
+    orchestrator,
+    "listEvents",
+    'row.subjectKind === "task" &&',
+    "",
+    "listEvents opt-in handles malformed events for non-task subject",
+  ],
+);
+
 const mutations = [
   ...rules.map(([name, before, after, pattern]) => ({
     name,
@@ -472,6 +516,7 @@ function run(pattern: string, label: string, index?: number) {
       pattern,
       "test/investigator-holds.test.ts",
       "test/conductor-runtime.test.ts",
+      "test/local-orchestrator-operator-read.test.ts",
     ],
     {
       env: { ...process.env, AB_REPAIR_LIMITS_MUTATION: index?.toString() },

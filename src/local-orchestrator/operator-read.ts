@@ -2401,9 +2401,7 @@ export function operatorTask(
         ...(rejectedPaths && { rejectedPaths }),
       },
     }),
-    events: store
-      .listEvents({ subjectId: id, limit: 10, omitMalformedRepairStates: true })
-      .map(({ kind, at }) => ({ kind, at })),
+    events: store.listTaskEventHeaders(id, 10),
   };
 }
 

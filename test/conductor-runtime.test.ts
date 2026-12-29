@@ -96,6 +96,7 @@ import {
   recordGoalWorkflow,
   saveExecutorCheckpoint,
   transitionV2Task,
+  v2BaseFenced,
   v2CollisionRebuildPending,
 } from "../src/local-orchestrator/workflow-store.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
@@ -14034,6 +14035,141 @@ const nulRepair = (revision: number) =>
     status: "investigating",
     cause: "infrastructure",
   }) + "\0x";
+
+test("Conductor restart recovers a VM wait with malformed repair-state history", async () => {
+  using f = fixture({});
+  const sibling = secondInvestigatorTask(f);
+  const previous = f.store.reserveConductorExecution(randomUUID(), {
+    work: "stage",
+    task: f.stage(),
+  });
+  assert.ok(previous);
+  const wait = {
+    executionId: previous.id,
+    waitId: randomUUID(),
+    phase: "job",
+    reason: "cpu-budget",
+    waitedMs: 800,
+    overtakes: 0,
+  };
+  try {
+    f.store.runConductorExecution(previous, () =>
+      f.store.conductorWrite((_db, audit) =>
+        audit.append("conductor.vm-slot-waiting", "task", f.taskId, wait),
+      ),
+    );
+    // The damaged row must be newer than the matching VM wait.
+    insertMalformedRepair(f, f.taskId, "{");
+  } finally {
+    reservedConductorExecutions.delete(previous.id);
+  }
+
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  const siblingState = store.v2Task(sibling)!;
+  try {
+    await assert.doesNotReject(() =>
+      store.recoverConductorExecutions(async (pid) => pid === process.pid),
+    );
+  } finally {
+    assert.doesNotThrow(() => {
+      const changed = store.transitionV2Task(sibling, siblingState.revision, {
+        stage: siblingState.stage,
+        reason: "host-error",
+        holdReason: "host-error",
+      });
+      assert.equal(changed?.revision, siblingState.revision + 1);
+    });
+  }
+  assert.deepEqual(recoveryEvents(f, "conductor.vm-slot-wait-ended"), [
+    { ...wait, outcome: "runtime-restarted" },
+  ]);
+  const finished = recoveryEvents(f, "conductor.execution-finished");
+  assert.equal(finished.length, 1);
+  assert.partialDeepStrictEqual(finished[0], {
+    executionId: previous.id,
+    outcome: "interrupted",
+    reason: "runtime-restarted",
+  });
+});
+
+test("merge fence ignores malformed repair-state events", () => {
+  using f = fixture({});
+  insertMalformedRepair(f, f.taskId, "{");
+  const base = "a".repeat(40);
+  const destination = {
+    repository: "example/project",
+    base: "main",
+    remote: "origin",
+    branch: "work",
+  };
+  const fenced = () =>
+    f.store.workflowWrite((db) => v2BaseFenced(db, destination, base));
+  assert.doesNotThrow(() => assert.equal(fenced(), false));
+
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.publish-authorized", "task", f.taskId, {
+      operationId: randomUUID(),
+      step: "merge",
+      destination,
+      base,
+    }),
+  );
+  assert.equal(fenced(), true);
+});
+
+for (const [label, corrupt] of [
+  ["JSON", () => "{"],
+  ["NUL", nulRepair],
+] as const) {
+  for (const action of ["resume", "withdraw"] as const) {
+    test(`operator can ${action} after repair-state rejection (${label})`, async () => {
+      using f = fixture({
+        goalConcurrency: 2,
+        investigator: {
+          async investigate({ taskId }) {
+            assert.notEqual(taskId, f.taskId);
+            return diagnose("retry-stage", "infrastructure");
+          },
+        },
+      });
+      const held = holdForDiagnosis(f);
+      insertMalformedRepair(f, f.taskId, corrupt(held.revision));
+      const conductor = f.conductor();
+      await conductor.tick();
+      assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+      assert.equal(recoveryEvents(f, "task.hold-command-rejected").length, 1);
+
+      const sibling = secondInvestigatorTask(f);
+      const operate = () =>
+        action === "resume"
+          ? f.store.resumeV2Task(f.taskId, held.revision, "operator-ui")
+          : f.store.operatorV2TaskAction(
+              f.taskId,
+              held.revision,
+              action,
+              "operator-ui",
+            );
+      let changed: ReturnType<typeof operate> | undefined;
+      try {
+        changed = operate();
+      } finally {
+        assert.doesNotThrow(() => {
+          holdForDiagnosis(f, "host-error", sibling);
+        });
+        await assert.doesNotReject(async () => {
+          assert.equal(await conductor.tick(), true);
+        });
+        assert.equal(routing(f, sibling)?.action, "retry-stage");
+      }
+      assert.equal(changed?.stage, held.stage);
+      assert.equal(
+        changed?.holdReason,
+        action === "resume" ? null : "withdraw-pending",
+      );
+    });
+  }
+}
 
 const malformedRepairCases: {
   label: string;

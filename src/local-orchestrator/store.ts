@@ -17806,6 +17806,20 @@ ${result.tail}`,
     }
   }
 
+  listTaskEventHeaders(taskId: string, limit: number) {
+    identifier(taskId);
+    integer(limit, 1, 1000);
+    return this.#read(() =>
+      freeze(
+        this.#db
+          .query<Pick<EventRow, "kind" | "at">>(
+            "SELECT kind, at FROM events WHERE subject_id = ? ORDER BY rowid DESC LIMIT ?",
+          )
+          .all(this.#taskId(taskId), limit),
+      ),
+    );
+  }
+
   listEvents(options: {
     subjectId?: string;
     limit: number;
