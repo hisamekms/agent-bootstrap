@@ -341,7 +341,7 @@ export const operatorOutputs = {
   },
   events: {
     usage: "events [--subject <id>] [--limit <1-1000>]",
-    json: "Array of event records. Automatic repair stops a Task when it has an older corrupt repair record; raise `--limit` if no corrupt row appears. A `task.repair-state` row for a Task that fails automatic repair validation includes `corrupt: true` and its event `id`. Its `data` is included when it can be parsed as JSON. Rows that cannot be parsed as JSON omit `data`, `sessionId`, and `executionId`.",
+    json: "Array of event records. If a Task has any corrupt repair record, automatic repair is skipped and the Task is handed to a person, including when its latest repair record is corrupt. The corrupt record may be older than the displayed rows; raise `--limit` if none appears. A `task.repair-state` row for a Task that fails automatic repair validation includes `corrupt: true` and its event `id`. If a Task's `task.repair-state` row cannot be parsed as JSON, its `data`, `sessionId`, and `executionId` are omitted. If any other row cannot be parsed as JSON, the command fails with exit code 1.",
     next: "Inspect a related execution with show-execution <executionId>.",
   },
   "show-execution": {

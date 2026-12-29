@@ -1053,6 +1053,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
   ]);
   assert.equal(goalUnreadable.code, 1);
   assert.equal(goalUnreadable.stdout, "");
+  assert.equal(goalUnreadable.stderr, "Local orchestrator command failed.\n");
   assert.throws(() => state.store.listEvents({ limit: 10 }, "diagnostic"), {
     code: "read-failed",
   });
