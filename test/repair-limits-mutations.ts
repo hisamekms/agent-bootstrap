@@ -17,6 +17,9 @@ const store = "src/local-orchestrator/repair-store.ts";
 const runtime = "src/local-orchestrator/investigator-runtime.ts";
 const orchestrator = "src/local-orchestrator/store.ts";
 const workflowStore = "src/local-orchestrator/workflow-store.ts";
+const v2Actions = "src/local-orchestrator/v2-task-action-rules.ts";
+const operatorApi = "src/local-orchestrator/operator-api.ts";
+const cli = "src/local-orchestrator/cli.ts";
 const taskLimitTest =
   "Repair allows repeated failures up to a durable per-Task limit";
 const retryLimitTest = "Repair enforces the retry-stage action limit";
@@ -330,9 +333,9 @@ const wiring: WiringMutation[] = [
   ],
   [
     "src/local-orchestrator/investigator.ts",
-    "repairActionKinds",
-    '"retry-stage": "RetryStage",\n  "resume-task": "ResumeTask",',
-    '"retry-stage": "ResumeTask",\n  "resume-task": "RetryStage",',
+    "repairActionNames",
+    'RetryStage: "retry-stage",\n  ResumeTask: "resume-task",',
+    'RetryStage: "resume-task",\n  ResumeTask: "retry-stage",',
     retryLimitTest,
   ],
   [
@@ -762,6 +765,13 @@ wiring.push(
   [
     orchestrator,
     "listEvents",
+    'row.subjectKind !== "task" ||',
+    "",
+    "events shows headers for corrupt repair-state rows",
+  ],
+  [
+    orchestrator,
+    "listEvents",
     `CASE WHEN kind = 'task.repair-state' AND subject_kind = 'task'
               THEN NOT (\${validRepairRecord("data")}) END`,
     `NOT (\${validRepairRecord("data")})`,
@@ -787,6 +797,34 @@ wiring.push(
     "                id,",
     "",
     "events shows headers for corrupt repair-state rows",
+  ],
+  [
+    cli,
+    "parseCommand",
+    "oneOf(args[1], v2TaskReviewActions)",
+    'oneOf(args[1], [...v2TaskReviewActions, "resume"])',
+    "task-review parser rejects resume",
+  ],
+  [
+    operatorApi,
+    "operatorTaskReviewActions",
+    '"resume",',
+    "",
+    "task review entry points keep their allowlists fixed",
+  ],
+  [
+    orchestrator,
+    "operatorV2TaskAction",
+    "oneOf(action, storeTaskReviewActions);",
+    "void action;",
+    "store rejects unknown actions before accessing task state",
+  ],
+  [
+    v2Actions,
+    "v2TaskReviewActions",
+    '"reject-checks",',
+    '"reject-check",',
+    "task review entry points keep their allowlists fixed",
   ],
 );
 
@@ -824,6 +862,7 @@ function run(pattern: string, label: string, index?: number) {
       "test/local-orchestrator-operator-read.test.ts",
       "test/local-orchestrator-cli.test.ts",
       "test/task-publish.test.ts",
+      "test/enum-table-direction.test.ts",
     ],
     {
       env: { ...process.env, AB_REPAIR_LIMITS_MUTATION: index?.toString() },

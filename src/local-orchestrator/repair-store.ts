@@ -12,6 +12,7 @@ import {
   repairClasses,
   repairActions,
   repairActionKinds,
+  isRepairActionName,
   type RepairAction,
   type RepairClass,
   type RepairDraft,
@@ -22,7 +23,7 @@ import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
 
-// 保存値は repairAction() で検証してから渡す。未宣言値では生成された match が例外を投げる。
+// 保存値は repairAction() で生成された列挙の型ガードを通してから渡す。
 export function repairActionLimit(action: RepairAction) {
   return modelRepairActionLimit(repairActionKinds[action]);
 }
@@ -36,7 +37,7 @@ const repairActionLabels: Record<RepairAction, string> = {
 };
 
 export function repairAction(value: unknown) {
-  return repairActions.find((action) => action === value);
+  return isRepairActionName(value) ? value : undefined;
 }
 
 export function repairActionUsage(

@@ -3,6 +3,7 @@ import {
   checkHoldCode,
   checkRequestCommitMatches,
   isTaskAction,
+  isTaskActionStage,
   plannerOverturnDecision,
   resumableTaskActionHold,
   runningTaskActionHostCheck,
@@ -17,46 +18,71 @@ import {
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
+import type { Stage } from "./conductor.ts";
 import type {
   V2CheckApprovalRequest,
   V2Task,
   v2LatestReviewDecision,
 } from "./workflow-store.ts";
 
-const modelActions = {
-  approve: "Approve",
-  revise: "Revise",
-  rebuild: "Rebuild",
-  withdraw: "Withdraw",
-  resume: "Resume",
-  "accept-merged": "AcceptMerged",
-  "close-as-withdrawn": "CloseAsWithdrawn",
-  "approve-checks": "ApproveChecks",
-  "reject-checks": "RejectChecks",
-} as const satisfies Record<string, TaskAction>;
+export const taskActionNames = {
+  Approve: "approve",
+  Revise: "revise",
+  Rebuild: "rebuild",
+  Withdraw: "withdraw",
+  Resume: "resume",
+  AcceptMerged: "accept-merged",
+  CloseAsWithdrawn: "close-as-withdrawn",
+  ApproveChecks: "approve-checks",
+  RejectChecks: "reject-checks",
+} as const satisfies Record<TaskAction, string>;
 
-export type V2TaskAction = keyof typeof modelActions;
+export type V2TaskAction = (typeof taskActionNames)[TaskAction];
+const modelActions = Object.fromEntries(
+  Object.entries(taskActionNames).map(([action, name]) => [name, action]),
+) as Record<V2TaskAction, TaskAction>;
+export const v2TaskReviewActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+] as const satisfies readonly Exclude<V2TaskAction, "resume">[];
 
-function modelTaskAction(action: V2TaskAction) {
-  const value = typeof action === "string" ? modelActions[action] : undefined;
+export function modelTaskAction(action: unknown): TaskAction | undefined {
+  if (typeof action !== "string" || !Object.hasOwn(modelActions, action))
+    return undefined;
+  const value = modelActions[action as V2TaskAction];
   return isTaskAction(value) ? value : undefined;
 }
 
-const modelStages = {
-  plan: "Plan",
-  implement: "Implement",
-  check: "Check",
-  "ai-review": "AiReview",
-  "human-review": "HumanReview",
-  "merge-queue": "MergeQueue",
-  done: "Done",
-  withdrawn: "Withdrawn",
-} as const satisfies Record<V2Task["stage"], TaskActionStage>;
+export const taskStageNames = {
+  Plan: "plan",
+  Implement: "implement",
+  Check: "check",
+  AiReview: "ai-review",
+  HumanReview: "human-review",
+  MergeQueue: "merge-queue",
+  Done: "done",
+  Withdrawn: "withdrawn",
+} as const satisfies Record<Exclude<TaskActionStage, "Unknown">, Stage>;
+const modelStages = Object.fromEntries(
+  Object.entries(taskStageNames).map(([stage, name]) => [name, stage]),
+) as Record<string, TaskActionStage>;
 
-function modelTaskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
-  return typeof stage === "string" && Object.hasOwn(modelStages, stage)
-    ? modelStages[stage]
-    : "Unknown";
+export function modelTaskStage(stage: unknown): TaskActionStage | undefined {
+  if (stage === "unknown") return "Unknown";
+  if (typeof stage !== "string" || !Object.hasOwn(modelStages, stage))
+    return undefined;
+  const value = modelStages[stage];
+  return isTaskActionStage(value) ? value : undefined;
+}
+
+function taskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
+  return modelTaskStage(stage) ?? "Unknown";
 }
 
 type StageAndHold = Pick<V2Task, "stage" | "holdReason">;
@@ -71,7 +97,7 @@ function modelTaskHold(hold: unknown): TaskActionHold {
 
 function modelTaskState(state: StageAndHold | null): TaskActionState {
   return {
-    stage: modelTaskStage(state?.stage),
+    stage: taskStage(state?.stage),
     hold: modelTaskHold(state?.holdReason),
   };
 }
@@ -173,7 +199,7 @@ export function v2TaskCheckRequestMatches(
   const head = request?.head;
   const base = request?.base;
   return taskCheckRequestMatches(
-    modelTaskStage(state.stage),
+    taskStage(state.stage),
     configured,
     checkRequestCommitMatches(
       typeof head === "string" ? head : undefined,

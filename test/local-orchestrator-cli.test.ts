@@ -1053,6 +1053,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
   ]);
   assert.equal(goalUnreadable.code, 1);
   assert.equal(goalUnreadable.stdout, "");
+  assert.equal(goalUnreadable.stderr, "Local orchestrator command failed.\n");
   assert.throws(() => state.store.listEvents({ limit: 10 }, "diagnostic"), {
     code: "read-failed",
   });
@@ -1857,6 +1858,14 @@ test("task-review rebuild parses and confirms the collision recovery revision", 
     collisions: 3,
     journalAttempt: held.journalAttempt + 1,
   });
+});
+
+test("task-review parser rejects resume", async () => {
+  using state = orchestratorFixture("lo-cli-task-review-resume-");
+  const result = await cli(state, ["task-review", "G1-1", "resume"]);
+  assert.equal(result.code, 2);
+  assert.match(result.stderr, /task-review/);
+  assert.deepEqual(result.questions, []);
 });
 
 test("Task merge authorization requires a terminal", async () => {
