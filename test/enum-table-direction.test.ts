@@ -33,32 +33,35 @@ const expectedReviewActions = [
   "approve-checks",
   "reject-checks",
 ];
+const expectedTaskActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "resume",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+];
 
 test("task review entry points keep their allowlists fixed", () => {
   assert.deepStrictEqual(v2TaskReviewActions, expectedReviewActions);
-  assert.deepStrictEqual(operatorTaskReviewActions, expectedReviewActions);
-  assert.deepStrictEqual(storeTaskReviewActions, expectedReviewActions);
-  assert.deepStrictEqual(Object.values(taskActionNames), [
-    "approve",
-    "revise",
-    "rebuild",
-    "withdraw",
-    "resume",
-    "accept-merged",
-    "close-as-withdrawn",
-    "approve-checks",
-    "reject-checks",
-  ]);
+  assert.deepStrictEqual(operatorTaskReviewActions, expectedTaskActions);
+  assert.deepStrictEqual(storeTaskReviewActions, expectedTaskActions);
+  assert.deepStrictEqual(Object.values(taskActionNames), expectedTaskActions);
 });
 
-test("store rejects resume before accessing task state", () => {
+test("store rejects unknown actions before accessing task state", () => {
   const store = Object.create(OrchestratorStore.prototype) as OrchestratorStore;
   assert.throws(
     () =>
       store.operatorV2TaskAction(
         "T1",
         1,
-        "resume" as Parameters<OrchestratorStore["operatorV2TaskAction"]>[2],
+        "not-an-action" as Parameters<
+          OrchestratorStore["operatorV2TaskAction"]
+        >[2],
         "cli",
       ),
     ContractError,
@@ -99,7 +102,14 @@ test("task action names round trip for every generated value", () => {
     assert.equal(modelTaskAction(name), action);
     assert.equal(taskActionNames[action as keyof typeof taskActionNames], name);
   }
-  for (const value of ["unknown", "", null]) {
+  for (const value of [
+    "unknown",
+    "",
+    null,
+    "__proto__",
+    "constructor",
+    "toString",
+  ]) {
     assert.equal(modelTaskAction(value), undefined);
   }
 });

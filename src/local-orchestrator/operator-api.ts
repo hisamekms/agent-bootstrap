@@ -23,6 +23,7 @@ export const operatorTaskReviewActions = [
   "revise",
   "rebuild",
   "withdraw",
+  "resume",
   "accept-merged",
   "close-as-withdrawn",
   "approve-checks",

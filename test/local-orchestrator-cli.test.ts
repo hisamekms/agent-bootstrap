@@ -1859,6 +1859,14 @@ test("task-review rebuild parses and confirms the collision recovery revision", 
   });
 });
 
+test("task-review parser rejects resume", async () => {
+  using state = orchestratorFixture("lo-cli-task-review-resume-");
+  const result = await cli(state, ["task-review", "G1-1", "resume"]);
+  assert.equal(result.code, 2);
+  assert.match(result.stderr, /task-review/);
+  assert.deepEqual(result.questions, []);
+});
+
 test("Task merge authorization requires a terminal", async () => {
   using fixture = orchestratorFixture("lo-cli-task-merge-");
   for (const args of [

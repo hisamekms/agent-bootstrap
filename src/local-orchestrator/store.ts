@@ -271,6 +271,7 @@ export const storeTaskReviewActions = [
   "revise",
   "rebuild",
   "withdraw",
+  "resume",
   "accept-merged",
   "close-as-withdrawn",
   "approve-checks",

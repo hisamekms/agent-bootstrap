@@ -79,29 +79,6 @@ export interface ConductorDecision {
   roundTripDelta: 0 | 1;
 }
 
-const fromModelStage = {
-  Plan: "plan",
-  Implement: "implement",
-  Check: "check",
-  AiReview: "ai-review",
-  HumanReview: "human-review",
-  MergeQueue: "merge-queue",
-  Done: "done",
-  Withdrawn: "withdrawn",
-} as const satisfies Record<Workflow.TaskFlow["state"], Stage>;
-
-type Assert<T extends true> = T;
-type EveryConductorStageHasModelValue = Assert<
-  Exclude<
-    Stage,
-    (typeof fromModelStage)[Workflow.TaskFlow["state"]]
-  > extends never
-    ? true
-    : false
->;
-const everyConductorStageHasModelValue: EveryConductorStageHasModelValue = true;
-void everyConductorStageHasModelValue;
-
 const toModelStage = {
   plan: "Plan",
   implement: "Implement",
@@ -112,6 +89,17 @@ const toModelStage = {
   done: "Done",
   withdrawn: "Withdrawn",
 } as const satisfies Record<Stage, Workflow.TaskFlow["state"]>;
+
+const fromModelStage = {
+  Plan: "plan",
+  Implement: "implement",
+  Check: "check",
+  AiReview: "ai-review",
+  HumanReview: "human-review",
+  MergeQueue: "merge-queue",
+  Done: "done",
+  Withdrawn: "withdrawn",
+} as const satisfies Record<Workflow.TaskFlow["state"], Stage>;
 
 const commands = Workflow.anyStateTaskFlowCommands(taskFlowCommands);
 export { commands as taskFlowFromAnyState };
