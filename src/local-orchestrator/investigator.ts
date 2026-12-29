@@ -20,6 +20,7 @@ import {
   investigatorReplacementMatches,
   investigatorRouteReason,
   investigatorStageRetryLimit,
+  isRepairAction,
   makeInvestigatorRoutingId,
   nextDiagnosisReplanCount,
   nextInvestigatorStageRetryCount,
@@ -38,15 +39,24 @@ export const repairClasses = [
   "infrastructure",
 ] as const;
 export type RepairClass = (typeof repairClasses)[number];
-export const repairActionKinds = {
-  "retry-stage": "RetryStage",
-  "resume-task": "ResumeTask",
-  "restart-task-vm": "RestartTaskVm",
-  "release-slot": "ReleaseSlot",
-  "restart-workplace-component": "RestartWorkplaceComponent",
-} as const satisfies Record<string, ModelRepairAction>;
-export type RepairAction = keyof typeof repairActionKinds;
+export const repairActionNames = {
+  RetryStage: "retry-stage",
+  ResumeTask: "resume-task",
+  RestartTaskVm: "restart-task-vm",
+  ReleaseSlot: "release-slot",
+  RestartWorkplaceComponent: "restart-workplace-component",
+} as const satisfies Record<ModelRepairAction, string>;
+export type RepairAction = (typeof repairActionNames)[ModelRepairAction];
+export const repairActionKinds = Object.fromEntries(
+  Object.entries(repairActionNames).map(([action, name]) => [name, action]),
+) as Record<RepairAction, ModelRepairAction>;
 export const repairActions = Object.keys(repairActionKinds) as RepairAction[];
+
+export function isRepairActionName(value: unknown): value is RepairAction {
+  if (typeof value !== "string" || !Object.hasOwn(repairActionKinds, value))
+    return false;
+  return isRepairAction(repairActionKinds[value as RepairAction]);
+}
 
 const repairDraftSchema = {
   ...objectField({

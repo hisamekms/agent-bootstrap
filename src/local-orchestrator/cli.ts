@@ -1,3 +1,4 @@
+import { v2TaskReviewActions } from "./v2-task-action-rules.ts";
 import {
   isRetiredWorkflowCommand,
   requireWorkflowV2,
@@ -187,15 +188,7 @@ type Command =
   | {
       kind: "task-review";
       id: string;
-      action:
-        | "approve"
-        | "revise"
-        | "rebuild"
-        | "withdraw"
-        | "accept-merged"
-        | "close-as-withdrawn"
-        | "approve-checks"
-        | "reject-checks";
+      action: (typeof v2TaskReviewActions)[number];
       noteFile?: string;
       merge?: "squash" | "merge" | "rebase";
     }
@@ -333,16 +326,7 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         };
       break;
     case "task-review": {
-      const action = oneOf(args[1], [
-        "approve",
-        "revise",
-        "rebuild",
-        "withdraw",
-        "accept-merged",
-        "close-as-withdrawn",
-        "approve-checks",
-        "reject-checks",
-      ] as const);
+      const action = oneOf(args[1], v2TaskReviewActions);
       if (action === "approve" && args.length === 4 && args[2] === "--merge")
         return {
           kind,

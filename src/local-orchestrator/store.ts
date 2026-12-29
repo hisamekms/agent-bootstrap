@@ -265,6 +265,18 @@ import {
   v2TaskCheckRequestMatches,
   type V2TaskAction,
 } from "./v2-task-action-rules.ts";
+
+export const storeTaskReviewActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "resume",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+] as const;
 import {
   classifyScopeGrowth,
   scopeStop,
@@ -4778,17 +4790,7 @@ ${text}`,
     if (merge !== undefined && !isTaskMergeMethod(merge))
       throw new OrchestratorStoreError("merge-method-unsupported");
     if (merge !== undefined && action !== "approve") throw new ContractError();
-    oneOf(action, [
-      "approve",
-      "revise",
-      "rebuild",
-      "withdraw",
-      "resume",
-      "accept-merged",
-      "close-as-withdrawn",
-      "approve-checks",
-      "reject-checks",
-    ] as const);
+    oneOf(action, storeTaskReviewActions);
     if (action === "revise") {
       const instruction = validateRetryNote(note);
       if (!instruction) throw new OrchestratorStoreError("retry-note-invalid");
