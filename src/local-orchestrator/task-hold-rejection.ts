@@ -20,6 +20,7 @@ export type TaskHoldRejectionRequest =
         | "advisory-boundary"
         | "journal-attempt-limit"
         | "investigator-routing"
+        | "repair-action-record"
         | "operator-withdraw"
         | "goal-discard";
     }

@@ -1919,6 +1919,23 @@ export function validateInvestigatorRoutingTransition(t: InvestigatorRoutingTran
     return result();
 }
 
+/** @see model/workflow/repair.dt:6 */
+export type RepairAction = 'RetryStage' | 'ResumeTask' | 'RestartTaskVm' | 'ReleaseSlot' | 'RestartWorkplaceComponent';
+
+/**
+ * Names of RepairAction values in declaration order.
+ * @see model/workflow/repair.dt:6
+ */
+export const RepairActionValues = ['RetryStage', 'ResumeTask', 'RestartTaskVm', 'ReleaseSlot', 'RestartWorkplaceComponent'] as const satisfies readonly RepairAction[];
+
+/**
+ * Whether the value is an exact RepairAction name.
+ * @see model/workflow/repair.dt:6
+ */
+export function isRepairAction(value: unknown): value is RepairAction {
+    return RepairActionValues.some((name) => name === value);
+}
+
 /** @see model/workflow/stop-reasons.dt:2 */
 export type HumanOnlyStopCode = 'ApprovalInputsUnavailable' | 'ApprovalStale' | 'MergeBlocked' | 'MergeUnconfirmed' | 'MergeRejected' | 'MergeMethodNotAllowed' | 'RemoteChecksFailed' | 'RemoteMergeQueue' | 'PrRetargeted' | 'AuthRequired' | 'AuthenticationFailed' | 'AutoMergeEnabled' | 'CheckConfigInvalid' | 'CodexAuth' | 'ConfigInvalid' | 'CredentialsDetached' | 'EnvUnconfigured' | 'EnvUpdateDisabled' | 'EnvironmentResolveConfigChanged' | 'EnvironmentResolveInterrupted' | 'ForeignHead' | 'GoalDependencyInvalid' | 'GoalTextTooLarge' | 'GoalWaiting' | 'HostCheckEnvMissing' | 'HostCheckInputsUnavailable' | 'HostCheckRequired' | 'HostCheckFault' | 'HostCheckInterrupted' | 'ExecutorQuestion' | 'QuestionSessionUnavailable' | 'HumanReview' | 'HumanReviewDiffUnavailable' | 'HumanReviewRequired' | 'InstructionLayerInvalid' | 'InstructionLayerTooLarge' | 'InstructionLayerUnreadable' | 'MergedUnbound' | 'MissingGoalNote' | 'NoGates' | 'GatesSkipped' | 'PlannerInputTooLarge' | 'PlannerOverturnPending' | 'PrClosed' | 'PublishCloseUnconfirmed' | 'PublishCommentUnsupported' | 'PublishDisabled' | 'PublishFailed' | 'PublishInvalidTitle' | 'PublishNotReady' | 'PublishPollFailed' | 'PublishPrFailed' | 'PublishPushFailed' | 'PublishRemoteHeadChanged' | 'PublishUnavailable' | 'RecoveryDeadlinePassed' | 'RemoteHeadMismatch' | 'ScopeChange' | 'SecretTestRequired' | 'SiwcMissing' | 'SiwcRejected' | 'SiwcUnavailable' | 'Specification' | 'ToolchainProfile' | 'UnexpectedPrState' | 'UsageLimit' | 'VerificationConfigChanged' | 'VerificationUnconfigured' | 'WithdrawPending' | 'WorkerPathRulesTooLarge' | 'WorkflowV1Configured' | 'InvestigatorHuman' | 'InvestigatorReplan' | 'RepairFailed';
 
@@ -16021,6 +16038,30 @@ export function investigatorRouteReason(stop: InvestigatorStop, answer: Investig
 }
 
 /**
+ * @returns 4
+ * @see model/workflow/repair.dt:3
+ */
+export function maxTaskRepairs(): number {
+    return 4;
+}
+
+/**
+ * @returns match (action) { RetryStage => maxTaskRepairs(), ResumeTask => 2, RestartTaskVm => 2, ReleaseSlot => 2, RestartWorkplaceComponent => 2 }
+ * @see model/workflow/repair.dt:9
+ */
+export function repairActionLimit(action: RepairAction): number {
+    return (() => { const $36 = action as RepairAction; switch ($36) { case 'RetryStage': return maxTaskRepairs(); case 'ResumeTask': return 2; case 'RestartTaskVm': return 2; case 'ReleaseSlot': return 2; case 'RestartWorkplaceComponent': return 2; default: return $unexpectedMatch('Workflow.RepairAction', $36); } })();
+}
+
+/**
+ * @returns runnableTaskStage(stage)
+ * @see model/workflow/repair.dt:20
+ */
+export function repairableTaskStage(stage: string): boolean {
+    return runnableTaskStage(stage);
+}
+
+/**
  * @returns StopKind.BoundaryViolation
  * @see model/workflow/stop-reasons.dt:185
  */
@@ -16073,7 +16114,7 @@ export function recoveryDeadlinePassed(nowMs: number | undefined, deadlineMs: nu
  * @see model/workflow/stop-reasons.dt:219
  */
 export function recoveryDeadlineStatus(nowMs: number | undefined, deadline: RecoveryDeadline): RecoveryDeadlineStatus {
-    return (() => { const $36 = deadline; return $36?.kind === 'Missing' ? 'Missing' : $36?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $36.deadlineMs) ? 'Expired' : 'Open') : $36?.kind === 'Invalid' ? 'Expired' : $unexpectedMatch('Workflow.RecoveryDeadline', $36, 'kind'); })();
+    return (() => { const $37 = deadline; return $37?.kind === 'Missing' ? 'Missing' : $37?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $37.deadlineMs) ? 'Expired' : 'Open') : $37?.kind === 'Invalid' ? 'Expired' : $unexpectedMatch('Workflow.RecoveryDeadline', $37, 'kind'); })();
 }
 
 /**
@@ -16081,7 +16122,7 @@ export function recoveryDeadlineStatus(nowMs: number | undefined, deadline: Reco
  * @see model/workflow/stop-reasons.dt:227
  */
 export function recoverableStopDecision(code: string, family: RecoveryCodeFamily, nowMs: number | undefined, deadline: RecoveryDeadline, hasHostResponse: boolean, retryAtMs: number | undefined, hasOutageEvent: boolean): RecoverableStopDecision {
-    return (() => { const $37 = deadline; return $37?.kind === 'Missing' ? 'UnverifiedResume' : $37?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $37.deadlineMs) ? 'DeadlineExpired' : (() => { const $38 = family as RecoveryCodeFamily; switch ($38) { case 'Timed': return (((hasHostResponse && (retryAtMs != null)) && ((code === 'transient-stage-retry') || (((nowMs != null) && (nowMs < retryAtMs)) && (retryAtMs < $37.deadlineMs)))) ? 'Recoverable' : 'UnverifiedResume'); case 'Outage': return (hasOutageEvent ? 'Recoverable' : 'UnverifiedResume'); case 'Other': return 'UnverifiedResume'; default: return $unexpectedMatch('Workflow.RecoveryCodeFamily', $38); } })()) : $37?.kind === 'Invalid' ? 'DeadlineExpired' : $unexpectedMatch('Workflow.RecoveryDeadline', $37, 'kind'); })();
+    return (() => { const $38 = deadline; return $38?.kind === 'Missing' ? 'UnverifiedResume' : $38?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $38.deadlineMs) ? 'DeadlineExpired' : (() => { const $39 = family as RecoveryCodeFamily; switch ($39) { case 'Timed': return (((hasHostResponse && (retryAtMs != null)) && ((code === 'transient-stage-retry') || (((nowMs != null) && (nowMs < retryAtMs)) && (retryAtMs < $38.deadlineMs)))) ? 'Recoverable' : 'UnverifiedResume'); case 'Outage': return (hasOutageEvent ? 'Recoverable' : 'UnverifiedResume'); case 'Other': return 'UnverifiedResume'; default: return $unexpectedMatch('Workflow.RecoveryCodeFamily', $39); } })()) : $38?.kind === 'Invalid' ? 'DeadlineExpired' : $unexpectedMatch('Workflow.RecoveryDeadline', $38, 'kind'); })();
 }
 
 /**
@@ -16121,7 +16162,7 @@ export function stopDeadlineLimitMs(): number {
  * @see model/workflow/task-actions.dt:29
  */
 export function taskActionHoldMatches(hold: TaskActionHold, expectedCode: string): boolean {
-    return (() => { const $39 = hold; return $39?.kind === 'Held' ? ($39.code === expectedCode) : $39?.kind === 'NoHold' ? false : $39?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $39, 'kind'); })();
+    return (() => { const $40 = hold; return $40?.kind === 'Held' ? ($40.code === expectedCode) : $40?.kind === 'NoHold' ? false : $40?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $40, 'kind'); })();
 }
 
 /**
@@ -16145,7 +16186,7 @@ export function runningTaskActionHostCheck(running: boolean, workflowPresent: bo
  * @see model/workflow/task-actions.dt:41
  */
 export function taskActionBlockedByGoalDiscard(action: TaskAction): boolean {
-    return (() => { const $40 = action as TaskAction; switch ($40) { case 'Withdraw': case 'Resume': case 'AcceptMerged': case 'CloseAsWithdrawn': return false; case 'Approve': case 'Revise': case 'Rebuild': case 'ApproveChecks': case 'RejectChecks': return true; default: return $unexpectedMatch('Workflow.TaskAction', $40); } })();
+    return (() => { const $41 = action as TaskAction; switch ($41) { case 'Withdraw': case 'Resume': case 'AcceptMerged': case 'CloseAsWithdrawn': return false; case 'Approve': case 'Revise': case 'Rebuild': case 'ApproveChecks': case 'RejectChecks': return true; default: return $unexpectedMatch('Workflow.TaskAction', $41); } })();
 }
 
 /**
@@ -16153,7 +16194,7 @@ export function taskActionBlockedByGoalDiscard(action: TaskAction): boolean {
  * @see model/workflow/task-actions.dt:48
  */
 export function taskActionStateDecision(action: TaskAction, state: TaskActionState, revisionMatches: boolean, goalDiscarding: boolean, hostCheckPresent: boolean): TaskActionResult {
-    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((state.hold.kind === 'Invalid') || !(revisionMatches)) || (() => { const $41 = state.stage as TaskActionStage; switch ($41) { case 'Done': case 'Withdrawn': case 'Unknown': return true; case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'HumanReview': case 'MergeQueue': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $41); } })()) || ((action === 'Rebuild') && (!(taskActionHoldMatches(state.hold, 'collision-limit')) || (state.stage === 'Plan')))) || taskActionHoldMatches(state.hold, 'withdraw-pending')) || (taskActionHoldMatches(state.hold, 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
+    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((state.hold.kind === 'Invalid') || !(revisionMatches)) || (() => { const $42 = state.stage as TaskActionStage; switch ($42) { case 'Done': case 'Withdrawn': case 'Unknown': return true; case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'HumanReview': case 'MergeQueue': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $42); } })()) || ((action === 'Rebuild') && (!(taskActionHoldMatches(state.hold, 'collision-limit')) || (state.stage === 'Plan')))) || taskActionHoldMatches(state.hold, 'withdraw-pending')) || (taskActionHoldMatches(state.hold, 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
 }
 
 /**
@@ -16185,7 +16226,7 @@ export function taskHoldAllowsOperatorResume(code: string, checking: boolean, pl
  * @see model/workflow/task-actions.dt:81
  */
 export function resumableTaskActionHold(state: TaskActionState, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (validTaskActionState(state) && (() => { const $42 = state.hold; return $42?.kind === 'Held' ? taskHoldAllowsOperatorResume($42.code, (state.stage === 'Check'), plannerOverturnBoundaryHeld) : $42?.kind === 'NoHold' ? false : $42?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $42, 'kind'); })());
+    return (validTaskActionState(state) && (() => { const $43 = state.hold; return $43?.kind === 'Held' ? taskHoldAllowsOperatorResume($43.code, (state.stage === 'Check'), plannerOverturnBoundaryHeld) : $43?.kind === 'NoHold' ? false : $43?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $43, 'kind'); })());
 }
 
 /**
@@ -16193,7 +16234,7 @@ export function resumableTaskActionHold(state: TaskActionState, plannerOverturnB
  * @see model/workflow/task-actions.dt:89
  */
 export function taskActionReviewReady(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean): boolean {
-    return (((state.hold.kind === 'NoHold') && hasPr) && (() => { const $43 = state.stage as TaskActionStage; switch ($43) { case 'HumanReview': return publishReady; case 'MergeQueue': return (((action === 'Revise') && (latestReviewKind === 'rule')) && !(unresolvedMerge)); case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'Done': case 'Withdrawn': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $43); } })());
+    return (((state.hold.kind === 'NoHold') && hasPr) && (() => { const $44 = state.stage as TaskActionStage; switch ($44) { case 'HumanReview': return publishReady; case 'MergeQueue': return (((action === 'Revise') && (latestReviewKind === 'rule')) && !(unresolvedMerge)); case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'Done': case 'Withdrawn': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $44); } })());
 }
 
 /**
@@ -16201,7 +16242,7 @@ export function taskActionReviewReady(action: TaskAction, state: TaskActionState
  * @see model/workflow/task-actions.dt:98
  */
 export function taskActionResolvesMerge(action: TaskAction): boolean {
-    return (() => { const $44 = action as TaskAction; switch ($44) { case 'AcceptMerged': case 'CloseAsWithdrawn': return true; case 'Approve': case 'Revise': case 'Rebuild': case 'Withdraw': case 'Resume': case 'ApproveChecks': case 'RejectChecks': return false; default: return $unexpectedMatch('Workflow.TaskAction', $44); } })();
+    return (() => { const $45 = action as TaskAction; switch ($45) { case 'AcceptMerged': case 'CloseAsWithdrawn': return true; case 'Approve': case 'Revise': case 'Rebuild': case 'Withdraw': case 'Resume': case 'ApproveChecks': case 'RejectChecks': return false; default: return $unexpectedMatch('Workflow.TaskAction', $45); } })();
 }
 
 /**
@@ -16209,7 +16250,7 @@ export function taskActionResolvesMerge(action: TaskAction): boolean {
  * @see model/workflow/task-actions.dt:105
  */
 export function taskActionAllowed(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean, checkRequestMatches: boolean, checkConfigurationCurrent: boolean, heldMergeObserved: boolean, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (((validTaskActionState(state) && (() => { const $45 = action as TaskAction; switch ($45) { case 'Approve': case 'Revise': return taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge); case 'ApproveChecks': return (checkRequestMatches && checkConfigurationCurrent); case 'RejectChecks': return checkRequestMatches; case 'Resume': return resumableTaskActionHold(state, plannerOverturnBoundaryHeld); case 'Rebuild': case 'Withdraw': case 'AcceptMerged': case 'CloseAsWithdrawn': return true; default: return $unexpectedMatch('Workflow.TaskAction', $45); } })()) && (taskActionResolvesMerge(action) === taskActionHoldMatches(state.hold, 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
+    return (((validTaskActionState(state) && (() => { const $46 = action as TaskAction; switch ($46) { case 'Approve': case 'Revise': return taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge); case 'ApproveChecks': return (checkRequestMatches && checkConfigurationCurrent); case 'RejectChecks': return checkRequestMatches; case 'Resume': return resumableTaskActionHold(state, plannerOverturnBoundaryHeld); case 'Rebuild': case 'Withdraw': case 'AcceptMerged': case 'CloseAsWithdrawn': return true; default: return $unexpectedMatch('Workflow.TaskAction', $46); } })()) && (taskActionResolvesMerge(action) === taskActionHoldMatches(state.hold, 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
 }
 
 /**
@@ -16289,7 +16330,7 @@ export function automaticRecoveryHoldMatches(hold: string, wait: AutomaticRecove
  * @see model/workflow/task-flow.dt:61
  */
 export function automaticWaitIsDue(wait: AutomaticRecoveryWait, nowMs: number | undefined): boolean {
-    return ((((nowMs != null) && (nowMs >= wait.startedAtMs)) && (nowMs < wait.deadlineMs)) && (() => { const $46 = wait.condition; return $46?.kind === 'Timed' ? (!($46.hostResponseId === '') && (nowMs >= $46.retryAtMs)) : $46?.kind === 'Outage' ? (!($46.outageEventId === '') && $46.recovered) : $unexpectedMatch('Workflow.AutomaticRecoveryCondition', $46, 'kind'); })());
+    return ((((nowMs != null) && (nowMs >= wait.startedAtMs)) && (nowMs < wait.deadlineMs)) && (() => { const $47 = wait.condition; return $47?.kind === 'Timed' ? (!($47.hostResponseId === '') && (nowMs >= $47.retryAtMs)) : $47?.kind === 'Outage' ? (!($47.outageEventId === '') && $47.recovered) : $unexpectedMatch('Workflow.AutomaticRecoveryCondition', $47, 'kind'); })());
 }
 
 /**
@@ -16393,7 +16434,7 @@ export function investigatorReplanFailureHold(hold: string, reason: string): str
  * @see model/workflow/task-flow.dt:650
  */
 export function blockedHostCheckHold(block: HostCheckBlock): string {
-    return (() => { const $47 = block as HostCheckBlock; switch ($47) { case 'Interrupted': return 'host-check-interrupted'; case 'Tampered': return 'host-check-tampered'; case 'Fault': return 'host-check-fault'; default: return $unexpectedMatch('Workflow.HostCheckBlock', $47); } })();
+    return (() => { const $48 = block as HostCheckBlock; switch ($48) { case 'Interrupted': return 'host-check-interrupted'; case 'Tampered': return 'host-check-tampered'; case 'Fault': return 'host-check-fault'; default: return $unexpectedMatch('Workflow.HostCheckBlock', $48); } })();
 }
 
 /**
@@ -16681,7 +16722,7 @@ export function interruptionLimitReached(interruptedInRound: number, lastReasonI
  * @see model/workflow/task-flow.dt:776
  */
 export function collisionRebuildPending(implementing: boolean, latest: CollisionRebuildEvidence): boolean {
-    return (implementing && (() => { const $48 = latest as CollisionRebuildEvidence; switch ($48) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; default: return $unexpectedMatch('Workflow.CollisionRebuildEvidence', $48); } })());
+    return (implementing && (() => { const $49 = latest as CollisionRebuildEvidence; switch ($49) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; default: return $unexpectedMatch('Workflow.CollisionRebuildEvidence', $49); } })());
 }
 /** Aggregates of Workflow. */
 export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;

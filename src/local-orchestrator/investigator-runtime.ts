@@ -88,17 +88,17 @@ import { parsePlannerAnswer } from "./planner-answer.ts";
 import { strictSources } from "./proposal-screening.ts";
 import { executorQuestion } from "./executor-question.ts";
 import {
+  hasRepairAttemptsRemaining,
   hostRepairCause,
   humanRepairPrerequisite,
+  isRepairCause,
+  isRepairableStage,
   latestRepair,
-  MAX_TASK_REPAIRS,
   recordRepair,
   recordRepairActionOutcome,
   repairAction,
-  repairActionLimits,
+  repairActionLimit,
   repairActionUsage,
-  repairableStages,
-  repairAttempts,
   repairClass,
 } from "./repair-store.ts";
 import {
@@ -167,7 +167,6 @@ const hostRetryReasons = new Set([
   "host-recovery-resumed",
   "recovery-resumed",
 ]);
-const retryableStages = repairableStages;
 
 function goalWaiting(store: OrchestratorStore, goalId: string) {
   return store
@@ -385,7 +384,7 @@ function finishWorkplaceRepair(
     const exhausted =
       !fixed &&
       repairActionUsage(db, taskId, workplaceAction).attempts >=
-        repairActionLimits[workplaceAction];
+        repairActionLimit(workplaceAction);
     const change = exhausted
       ? requireInvestigatorHold(db, current, (flow) =>
           taskFlowFromAnyState.holdInvestigatorRepairFailure(flow, {
@@ -665,6 +664,7 @@ export async function tickInvestigator(
   if (!canStart()) return false;
   const rejected: {
     state: V2Task;
+    invalidRepairRecord?: true;
     evidence?: Pick<
       ReturnType<typeof heldDiagnosisContext>,
       "cause" | "checks"
@@ -791,17 +791,37 @@ export async function tickInvestigator(
           return [];
         }
         const lastRepair = latestRepair(db, taskId);
-        const failedRepairCause =
+        if (lastRepair?.status === "malformed") {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
+        const failedRepair =
           lastRepair?.status === "failed" &&
-          lastRepair.action &&
           lastRepair.revision === state.revision
-            ? lastRepair.cause
+            ? lastRepair
             : undefined;
+        const hasFailedRepairAction =
+          failedRepair && Object.hasOwn(failedRepair, "action");
+        const failedRepairAction = hasFailedRepairAction
+          ? repairAction(failedRepair.action)
+          : undefined;
+        if (hasFailedRepairAction && !failedRepairAction) {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
+        if (
+          failedRepair &&
+          Object.hasOwn(failedRepair, "cause") &&
+          !isRepairCause(failedRepair.cause)
+        ) {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
         const repair =
           run?.repair ??
-          (eligible && retryableStages.has(state.stage)
+          (eligible && isRepairableStage(state.stage)
             ? (hostCause ??
-              failedRepairCause ??
+              (failedRepairAction ? failedRepair?.cause : undefined) ??
               repairClass(previous?.diagnosis?.class ?? null))
             : undefined);
         return [
@@ -817,11 +837,12 @@ export async function tickInvestigator(
               reviewConcern,
               reviewConcernExpired,
               repair,
+              failedRepairAction,
               previous,
               replacedTaskDiagnosis,
               mayReplaceTask:
                 state.prNumber === null &&
-                retryableStages.has(state.stage) &&
+                isRepairableStage(state.stage) &&
                 !!goalPlanner &&
                 plannerCreatedTask(db, state.taskId),
               stageRetries: reviewConcern
@@ -840,7 +861,7 @@ export async function tickInvestigator(
       }),
   );
   let handedOff = false;
-  for (const { state, evidence } of rejected) {
+  for (const { state, evidence, invalidRepairRecord } of rejected) {
     let boundary: string | undefined;
     // 振り分けを拒否する前にも、ホストで証拠を走査して保護の保留を優先する。
     if (evidence) {
@@ -867,6 +888,11 @@ export async function tickInvestigator(
       if (current?.revision !== state.revision || taskBusy?.(state.taskId))
         return;
       if (!validateStoredV2TaskStage(db, audit, current)) return false;
+      if (invalidRepairRecord)
+        return recordRejectedTaskHold(db, audit, current, {
+          actor: "host",
+          route: "repair-action-record",
+        });
       if (boundary && evidence) {
         if (
           store.hostCheckJob() ||
@@ -1155,7 +1181,7 @@ export async function tickInvestigator(
           !boundary &&
           diagnosis?.class !== "task-content" &&
           !(reviewConcern && (retryReview || diagnosis?.class === "unknown")) &&
-          retryableStages.has(state.stage)
+          isRepairableStage(state.stage)
             ? (launch.repair ?? detectedRepair)
             : undefined;
         if (retryReview)
@@ -1169,7 +1195,7 @@ export async function tickInvestigator(
         const atRepairLimit =
           !!repair &&
           !launch.repair &&
-          repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS;
+          !hasRepairAttemptsRemaining(db, state.taskId);
         if (repair && !launch.repair && !atRepairLimit)
           recordRepair(
             audit,
@@ -1199,7 +1225,7 @@ export async function tickInvestigator(
           ) {
             if (
               repairActionUsage(db, state.taskId, proposedRepair).attempts >=
-              repairActionLimits[proposedRepair]
+              repairActionLimit(proposedRepair)
             )
               decision = { action: "human", reason: "repair-action-limit" };
             else if (
@@ -1240,7 +1266,7 @@ export async function tickInvestigator(
           decision.action === "executor-fix" &&
           (!state.workSessionId ||
             !state.baseMainCommit ||
-            !retryableStages.has(state.stage))
+            !isRepairableStage(state.stage))
         )
           decision = {
             action: "human",
@@ -1248,7 +1274,7 @@ export async function tickInvestigator(
           };
         if (
           decision.action === "retry-stage" &&
-          !retryableStages.has(state.stage)
+          !isRepairableStage(state.stage)
         )
           decision = { action: "human", reason: "stage-not-retryable" };
         if (
@@ -1552,31 +1578,27 @@ export async function tickInvestigator(
     if (!store.prepareGoalHandoffs(state.goalId, execution))
       return handOffReviewConcern("goal-handoff-unavailable");
     const preparedNote = store.getGoalNote(state.goalId);
+    const action = context.failedRepairAction;
     const exhaustedAction =
       context.repair &&
-      store.workflowRead((db) => {
-        const repair = latestRepair(db, state.taskId);
-        if (
-          repair?.status !== "failed" ||
-          !repair.action ||
-          repair.revision !== state.revision ||
-          repair.action === workplaceAction
-        )
-          return undefined;
-        if (
-          repairActionUsage(db, state.taskId, repair.action).attempts >=
-          repairActionLimits[repair.action]
-        )
-          return repair.action;
-      });
+      action &&
+      action !== workplaceAction &&
+      store.workflowRead(
+        (db) =>
+          repairActionUsage(db, state.taskId, action).attempts >=
+          repairActionLimit(action),
+      )
+        ? action
+        : undefined;
     const blockedRepair = !context.repair
       ? null
       : exhaustedAction && exhaustedAction !== "retry-stage"
         ? "repair-action-limit"
         : !preparedNote
           ? "missing-goal-note"
-          : store.workflowRead((db) => repairAttempts(db, state.taskId)) >=
-              MAX_TASK_REPAIRS
+          : !store.workflowRead((db) =>
+                hasRepairAttemptsRemaining(db, state.taskId),
+              )
             ? "repair-attempt-limit"
             : null;
     if (context.repair && blockedRepair) {
@@ -1656,8 +1678,7 @@ export async function tickInvestigator(
             goalNoteBoundaryHold(db, state.goalId) ||
             store.v2GoalDiscardRequested(state.goalId) ||
             hasLiveWork(db, state.taskId) ||
-            (launch.repair &&
-              repairAttempts(db, state.taskId) >= MAX_TASK_REPAIRS)
+            (launch.repair && !hasRepairAttemptsRemaining(db, state.taskId))
           )
             return false;
           currentInvestigatorSource(db, state);

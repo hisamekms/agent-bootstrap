@@ -11,10 +11,7 @@ import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
 import { escalateQuestion } from "../src/local-orchestrator/executor-question.ts";
 import { heldDiagnosisContext } from "../src/local-orchestrator/investigator-store.ts";
 import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
-import {
-  MAX_TASK_REPAIRS,
-  recordRepair,
-} from "../src/local-orchestrator/repair-store.ts";
+import { recordRepair } from "../src/local-orchestrator/repair-store.ts";
 import {
   auditRejectedTaskHold,
   recordRejectedTaskHold,
@@ -153,7 +150,7 @@ function repeatedCause(f: Fixture, state: V2Task) {
 
 function blockedRepair(f: Fixture, state: V2Task) {
   f.store.workflowWrite((_db, audit) => {
-    for (let i = 0; i < MAX_TASK_REPAIRS; i++)
+    for (let i = 0; i < 4; i++)
       recordRepair(audit, state, "environment", { status: "investigating" });
   });
 }
@@ -1123,6 +1120,115 @@ for (const [name, seed] of [
     ]);
   });
 }
+
+for (const stage of [
+  "plan",
+  "implement",
+  "check",
+  "ai-review",
+  "human-review",
+  "merge-queue",
+] as const) {
+  test(`investigator repair stage: ${stage}`, async () => {
+    using f = fixture(regularOptions);
+    const repairable = stage !== "human-review" && stage !== "merge-queue";
+    task(f, stage, "host-error", repairable ? {} : { prNumber: 1 });
+    let calls = 0;
+    assert.equal(
+      await investigatorTick(f, {
+        async investigate(input) {
+          calls++;
+          assert.equal(input.repair, repairable ? "infrastructure" : undefined);
+          return { ...humanDiagnosis, class: "infrastructure" };
+        },
+      }),
+      true,
+    );
+    assert.equal(calls, 1);
+    const started = observations(f).find(
+      ({ kind }) => kind === "task.investigator-started",
+    );
+    assert.equal(
+      (started?.data as { repair?: string } | undefined)?.repair,
+      repairable ? "infrastructure" : undefined,
+    );
+    assert.equal(
+      observations(f).some(({ kind }) => kind === "task.repair-state"),
+      repairable,
+    );
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const stage of ["human-review", "merge-queue"] as const) {
+  for (const [recommended, classification, reason] of [
+    ["executor-fix", "infrastructure", "executor-session-unavailable"],
+    ["executor-fix", "task-content", "executor-session-unavailable"],
+    ["retry-stage", "task-content", "stage-not-retryable"],
+  ] as const) {
+    test(`investigator refuses ${recommended} for diagnosis class ${classification} at ${stage}`, async () => {
+      using f = fixture(regularOptions);
+      const held = task(f, stage, "actor-failed", {
+        prNumber: 1,
+        workSessionId: "fixture-session",
+      });
+      assert.equal(
+        await investigatorTick(f, {
+          async investigate() {
+            return { ...humanDiagnosis, class: classification, recommended };
+          },
+        }),
+        true,
+      );
+      const events = observations(f);
+      assert.partialDeepStrictEqual(
+        events.find(({ kind }) => kind === "task.investigator-finished")?.data,
+        { recommended, decision: { action: "human", reason } },
+      );
+      assert.ok(!events.some(({ kind }) => kind.startsWith("task.repair-")));
+      assert.partialDeepStrictEqual(f.stage(), {
+        stage,
+        journalAttempt: held.journalAttempt,
+        holdReason: "investigator-human",
+      });
+    });
+  }
+}
+
+test("investigator refuses to diagnose an unknown stored stage", async () => {
+  using f = fixture(regularOptions);
+  task(f, "implement", "actor-failed");
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE task_stages SET stage = 'unknown-stage', revision = revision + 1 WHERE task_id = ?",
+      ).run(f.taskId);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  const held = f.stage();
+  assert.equal(held.stage, "unknown-stage");
+  let calls = 0;
+  assert.equal(
+    await investigatorTick(f, {
+      async investigate() {
+        calls++;
+        return humanDiagnosis;
+      },
+    }),
+    false,
+  );
+  assert.equal(calls, 0);
+  const events = observations(f);
+  assert.partialDeepStrictEqual(
+    events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+    { request: { actor: "host", route: "stage-record" } },
+  );
+  assert.ok(!events.some(({ kind }) => kind.startsWith("task.repair-")));
+  assert.deepEqual(f.stage(), held);
+});
 
 test("investigator routing storage rejection: a corrupted recovery record rolls back the outcome", async () => {
   using f = fixture(regularOptions);

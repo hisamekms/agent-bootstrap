@@ -1,0 +1,21 @@
+context Workflow {
+  // Task ごとの調査を伴う自動修復の上限。
+  function maxTaskRepairs(): Int { 4 }
+
+  // Investigator の提案を受けてホストが実行できる修復行動。
+  enum RepairAction { RetryStage ResumeTask RestartTaskVm ReleaseSlot RestartWorkplaceComponent }
+
+  // 段階のやり直しは Task 全体と同じ上限を使う。ほかの行動には個別の上限を置く。
+  function repairActionLimit(action: RepairAction): Int {
+    match (action) {
+      RetryStage => maxTaskRepairs(),
+      ResumeTask => 2,
+      RestartTaskVm => 2,
+      ReleaseSlot => 2,
+      RestartWorkplaceComponent => 2
+    }
+  }
+
+  // 修復の結果を自動で実行に戻せるよう、修復はホストが走らせる段階に限る。
+  function repairableTaskStage(stage: String): Bool { runnableTaskStage(stage) }
+}
