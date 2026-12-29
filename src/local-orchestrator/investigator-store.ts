@@ -1,5 +1,8 @@
 import type { CheckWhere } from "./checks.ts";
-import { normalizeStopCode } from "../generated/domain/Workflow.ts";
+import {
+  investigatorTargetHold,
+  normalizeStopCode,
+} from "../generated/domain/Workflow.ts";
 import { contentDigest } from "./model.ts";
 import {
   assessRecoveryBudget,
@@ -86,7 +89,7 @@ export function repeatsReplacedScopeRequest(
 }
 
 export function replanHold(code: string | null) {
-  return code === "investigator-replan" || code === "scope-replan";
+  return investigatorTargetHold(code ?? undefined) === "Replanning";
 }
 
 export type InvestigatorRun = {

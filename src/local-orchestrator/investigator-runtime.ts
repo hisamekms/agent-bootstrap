@@ -18,6 +18,15 @@ import {
   investigatorHoldReplaceable,
   investigatorHumanHold,
   investigatorReplanSource,
+  investigatorScopeStops,
+  investigatorTargetCanStart,
+  investigatorTargetChecksAttachment,
+  investigatorTargetDecision,
+  investigatorTargetFresh,
+  investigatorTargetHold,
+  investigatorTargetReadsAttachmentBudget,
+  investigatorTargetReviewConcern,
+  investigatorTargetStop,
   journalAttemptLimitHold,
   roundTripLimitHold,
   taskBudgetHold,
@@ -158,14 +167,6 @@ export interface InvestigatorOptions {
 }
 
 const REPLAN_ATTEMPT_LIMIT = 2;
-// These normally describe unheld transitions. Leave their
-// recovery to the host even if a recorded Task carries one as a hold.
-const hostRetryReasons = new Set([
-  "check-retry",
-  "goal-note-scan-retry",
-  "host-recovery-resumed",
-  "recovery-resumed",
-]);
 
 function goalWaiting(store: OrchestratorStore, goalId: string) {
   return store
@@ -553,6 +554,240 @@ async function readScreenedInvestigatorEvidence(
   return { trace, checks, guestOutput };
 }
 
+type RejectedInvestigatorTarget = {
+  state: V2Task;
+  invalidRepairRecord?: true;
+  evidence?: Pick<
+    ReturnType<typeof heldDiagnosisContext>,
+    "cause" | "checks"
+  > & {
+    reviewSources: string[];
+  };
+};
+
+function readInvestigatorTarget(
+  db: Connection,
+  state: V2Task,
+  { store, investigate, goalPlanner }: InvestigatorOptions,
+  budget: TaskRecoveryBudget,
+  now: () => number,
+) {
+  const { taskId, stage, revision, holdReason } = state;
+  if (
+    investigatorTargetDecision({
+      kind: "Stage",
+      validStage: validStoredV2TaskStage(state),
+    }) === "RejectStage"
+  )
+    return { kind: "rejected", rejection: { state } } as const;
+
+  const hold = investigatorTargetHold(holdReason ?? undefined);
+  const currentRoute =
+    hold === "ReplanLimit" ? scopeRoute(db, state)?.action : undefined;
+  const previousRoute =
+    hold === "ReplanLimit" &&
+    !investigatorScopeStops(hold, currentRoute, undefined)
+      ? scopeRoute(db, { ...state, revision: revision - 1 })?.action
+      : undefined;
+  if (
+    investigatorTargetDecision({
+      kind: "Scope",
+      hold,
+      ...(currentRoute !== undefined && { currentRoute }),
+      ...(previousRoute !== undefined && { previousRoute }),
+    }) === "Excluded"
+  )
+    return;
+
+  const replanning = hold === "Replanning";
+  const run = v2InvestigatorRun(db, state);
+  const reviewConcern = investigatorTargetReviewConcern(hold, stage)
+    ? {
+        ...v2ReviewConcernEvidence(db, state),
+        repeated: v2PriorReviewConcern(db, state),
+      }
+    : undefined;
+  const reviewConcernExpired =
+    reviewConcern &&
+    !run &&
+    !reviewConcernRecoveryPending(state.updatedAt, now());
+  const fresh = investigatorTargetFresh(!!run, !!reviewConcernExpired);
+  const canStart = investigatorTargetCanStart(
+    !!investigate,
+    replanning,
+    !!reviewConcern,
+  );
+  const checkWaits = fresh && canStart;
+  const goalBoundary = checkWaits && !!goalNoteBoundaryHold(db, state.goalId);
+  const waitingGoal =
+    checkWaits && !goalBoundary && goalWaiting(store, state.goalId);
+  const recoveryWaiting =
+    checkWaits && !goalBoundary && !waitingGoal && !!v2RecoveryWait(db, state);
+  if (
+    investigatorTargetDecision({
+      kind: "Waiting",
+      fresh,
+      canStart,
+      goalBoundary,
+      goalWaiting: waitingGoal,
+      recoveryWaiting,
+      stage,
+      hold,
+    }) === "Excluded"
+  )
+    return;
+
+  const held = heldDiagnosisContext(db, state, now());
+  const stop = investigatorTargetStop(
+    held.stop.kind,
+    held.stop.kind === "human-only" && !!held.stop.diagnosable,
+    held.stop.code,
+  );
+  const eligible = stop === "Diagnosable";
+  const attachment = stop === "Attachment";
+  const repeated = !!reviewConcern?.repeated;
+  const prior = held.prior[0];
+  const priorFacts = prior && { priorRevision: prior.revision };
+  if (
+    investigatorTargetDecision({
+      kind: "Diagnosis",
+      replanning,
+      fresh,
+      repeated,
+      stop,
+      revision,
+      ...priorFacts,
+    }) === "Excluded"
+  )
+    return;
+
+  const snapshot = investigatorRecoverySnapshot(db, taskId);
+  const exhausted = !!(
+    snapshot && assessRecoveryBudget(budget, snapshot).exhaustion
+  );
+  const previous = held.prior.find(
+    (entry) =>
+      validInvestigatorCause(entry.cause) &&
+      investigatorCauseMatches(entry.cause, held.cause),
+  );
+  const checkAttachment = investigatorTargetChecksAttachment(
+    replanning,
+    fresh,
+    repeated,
+    stop,
+  );
+  const fallbackExhausted =
+    checkAttachment &&
+    investigatorTargetReadsAttachmentBudget(exhausted, !!snapshot) &&
+    investigatorAttachmentExhausted(db, taskId, budget);
+  // 添付が不要な保留には、古い記録を理由にした振り分け拒否を残さない。
+  if (
+    investigatorTargetDecision({
+      kind: "Attachment",
+      checkAttachment,
+      exhausted,
+      fallbackExhausted,
+      revision,
+      ...priorFacts,
+      sameHold: prior?.decision?.reason === holdReason,
+      sameCause: !!previous,
+      reviewConcern: !!reviewConcern,
+    }) === "Excluded"
+  )
+    return;
+
+  // 証拠の読み出しはイベント本文を解析するため、修復記録を先に検証する。
+  const lastRepair = latestRepair(db, taskId);
+  if (
+    investigatorTargetDecision({
+      kind: "Repair",
+      invalidRepair: lastRepair === null,
+    }) === "RejectRepairRecord"
+  )
+    return {
+      kind: "rejected",
+      rejection: { state, invalidRepairRecord: true },
+    } as const;
+
+  const replacedTaskDiagnosis = diagnosisOrigin(db, state);
+  if (
+    investigatorTargetDecision({
+      kind: "Routing",
+      malformed: held.malformedRoutingRecord,
+      invalidOrigin: replacedTaskDiagnosis === null,
+      hasSnapshot: !!snapshot,
+      hasRun: !!run,
+      validRunCause: validInvestigatorCause(run?.cause),
+      ...(typeof run?.executionId === "string" && { runId: run.executionId }),
+      validRunAttachment: typeof run?.attachment === "boolean",
+    }) === "RejectRoutingRecord"
+  ) {
+    return {
+      kind: "rejected",
+      rejection: {
+        state,
+        evidence: {
+          cause: held.cause,
+          checks: held.checks,
+          reviewSources: reviewConcernSources(
+            reviewConcern?.notes,
+            reviewConcern?.rawAnswer,
+          ),
+        },
+      },
+    } as const;
+  }
+  // Routing が Target の場合は回復記録がある。
+  const recovery = snapshot!;
+  const failedRepair =
+    lastRepair?.status === "failed" && lastRepair.revision === revision
+      ? lastRepair
+      : undefined;
+  const failedRepairAction = failedRepair?.action;
+  const repair =
+    run?.repair ??
+    (eligible && isRepairableStage(stage)
+      ? (hostRepairCause(holdReason) ??
+        (failedRepairAction ? failedRepair?.cause : undefined) ??
+        repairClass(previous?.diagnosis?.class ?? null))
+      : undefined);
+  return {
+    kind: "target",
+    candidate: {
+      state,
+      context: {
+        stop: held.stop,
+        cause: held.cause,
+        checks: held.checks,
+        eligible,
+        attachment,
+        run,
+        reviewConcern,
+        reviewConcernExpired,
+        repair,
+        failedRepairAction,
+        previous,
+        replacedTaskDiagnosis: replacedTaskDiagnosis ?? undefined,
+        mayReplaceTask:
+          state.prNumber === null &&
+          isRepairableStage(stage) &&
+          !!goalPlanner &&
+          plannerCreatedTask(db, taskId),
+        stageRetries: reviewConcern
+          ? 0
+          : recovery.attempts.filter(
+              ({ kind, cause }) =>
+                kind === "investigator-stage-retry" &&
+                cause.stage === stage &&
+                (cause.stage !== "ai-review" ||
+                  cause.target !== "review-concern"),
+            ).length,
+        exhausted,
+      },
+    },
+  } as const;
+}
+
 export async function tickInvestigator(
   options: InvestigatorOptions,
   budget: TaskRecoveryBudget,
@@ -564,7 +799,7 @@ export async function tickInvestigator(
   dispatch: DispatchConductorWork,
   taskBusy?: (taskId: string) => boolean,
 ) {
-  const { store, investigate, scan, goalPlanner } = options;
+  const { store, investigate, scan } = options;
   if (store.hostCheckJob()) return false;
   // A queued authorization can survive a swap. Once a restart is sent,
   // reconcile it from audited readiness instead of replaying the request.
@@ -661,16 +896,7 @@ export async function tickInvestigator(
     }
   }
   if (!canStart()) return false;
-  const rejected: {
-    state: V2Task;
-    invalidRepairRecord?: true;
-    evidence?: Pick<
-      ReturnType<typeof heldDiagnosisContext>,
-      "cause" | "checks"
-    > & {
-      reviewSources: string[];
-    };
-  }[] = [];
+  const rejected: RejectedInvestigatorTarget[] = [];
   const candidates = store.workflowRead((db) =>
     db
       .query<{ taskId: string }>(
@@ -686,162 +912,13 @@ export async function tickInvestigator(
         if (taskBusy?.(taskId)) return [];
         const state = v2Task(db, taskId);
         if (!state) return [];
-        if (!validStoredV2TaskStage(state)) {
-          rejected.push({ state });
+        const target = readInvestigatorTarget(db, state, options, budget, now);
+        if (!target) return [];
+        if (target.kind === "rejected") {
+          rejected.push(target.rejection);
           return [];
         }
-        if (
-          state.holdReason === "replan-retry-limit" ||
-          state.holdReason === "repeated-scope-request" ||
-          (state.holdReason === "replan-limit" &&
-            (scopeRoute(db, state)?.action === "human" ||
-              scopeRoute(db, { ...state, revision: state.revision - 1 })
-                ?.action === "replan"))
-        )
-          return [];
-        const replanning = replanHold(state.holdReason);
-        const run = v2InvestigatorRun(db, state);
-        const reviewConcern =
-          state.stage === "ai-review" && state.holdReason === "review-concern"
-            ? {
-                ...v2ReviewConcernEvidence(db, state),
-                repeated: v2PriorReviewConcern(db, state),
-              }
-            : undefined;
-        const reviewConcernExpired =
-          reviewConcern &&
-          !run &&
-          !reviewConcernRecoveryPending(state.updatedAt, now());
-        const hostCause = hostRepairCause(state.holdReason);
-        if (
-          !run &&
-          !reviewConcernExpired &&
-          ((!investigate && !replanning && !reviewConcern) ||
-            goalNoteBoundaryHold(db, state.goalId) ||
-            goalWaiting(store, state.goalId) ||
-            v2RecoveryWait(db, state) ||
-            (state.stage === "plan" &&
-              state.holdReason === "base-unavailable") ||
-            hostRetryReasons.has(state.holdReason!))
-        )
-          return [];
-        const held = heldDiagnosisContext(db, state, now());
-        const eligible =
-          held.stop.kind === "human-only" && held.stop.diagnosable;
-        const attachment =
-          held.stop.kind === "budget-exhausted" &&
-          held.stop.code !== "task-budget";
-        if (
-          !replanning &&
-          (held.prior[0]?.revision === state.revision ||
-            (!run &&
-              !reviewConcernExpired &&
-              !reviewConcern?.repeated &&
-              !eligible &&
-              !attachment))
-        )
-          return [];
-        const snapshot = investigatorRecoverySnapshot(db, taskId);
-        const exhausted = !!(
-          snapshot && assessRecoveryBudget(budget, snapshot).exhaustion
-        );
-        const previous = held.prior.find(
-          (entry) =>
-            validInvestigatorCause(entry.cause) &&
-            investigatorCauseMatches(entry.cause, held.cause),
-        );
-        // 添付が不要な保留には、古い記録を理由にした振り分け拒否を残さない。
-        if (
-          !replanning &&
-          !run &&
-          !reviewConcernExpired &&
-          !reviewConcern?.repeated &&
-          attachment &&
-          (exhausted ||
-            (!snapshot &&
-              investigatorAttachmentExhausted(db, taskId, budget)) ||
-            (held.prior[0]?.revision === state.revision - 1 &&
-              held.prior[0].decision?.reason === state.holdReason) ||
-            (previous && !reviewConcern))
-        )
-          return [];
-        // 証拠の読み出しはイベント本文を解析するため、修復記録を先に検証する。
-        const lastRepair = latestRepair(db, taskId);
-        if (lastRepair === null) {
-          rejected.push({ state, invalidRepairRecord: true });
-          return [];
-        }
-        const replacedTaskDiagnosis = diagnosisOrigin(db, state);
-        if (
-          held.malformedRoutingRecord ||
-          replacedTaskDiagnosis === null ||
-          !snapshot ||
-          (run &&
-            (!validInvestigatorCause(run.cause) ||
-              typeof run.executionId !== "string" ||
-              run.executionId === "" ||
-              typeof run.attachment !== "boolean"))
-        ) {
-          rejected.push({
-            state,
-            evidence: {
-              cause: held.cause,
-              checks: held.checks,
-              reviewSources: reviewConcernSources(
-                reviewConcern?.notes,
-                reviewConcern?.rawAnswer,
-              ),
-            },
-          });
-          return [];
-        }
-        const failedRepair =
-          lastRepair?.status === "failed" &&
-          lastRepair.revision === state.revision
-            ? lastRepair
-            : undefined;
-        const failedRepairAction = failedRepair?.action;
-        const repair =
-          run?.repair ??
-          (eligible && isRepairableStage(state.stage)
-            ? (hostCause ??
-              (failedRepairAction ? failedRepair?.cause : undefined) ??
-              repairClass(previous?.diagnosis?.class ?? null))
-            : undefined);
-        return [
-          {
-            state,
-            context: {
-              stop: held.stop,
-              cause: held.cause,
-              checks: held.checks,
-              eligible,
-              attachment,
-              run,
-              reviewConcern,
-              reviewConcernExpired,
-              repair,
-              failedRepairAction,
-              previous,
-              replacedTaskDiagnosis,
-              mayReplaceTask:
-                state.prNumber === null &&
-                isRepairableStage(state.stage) &&
-                !!goalPlanner &&
-                plannerCreatedTask(db, state.taskId),
-              stageRetries: reviewConcern
-                ? 0
-                : snapshot.attempts.filter(
-                    ({ kind, cause }) =>
-                      kind === "investigator-stage-retry" &&
-                      cause.stage === state.stage &&
-                      (cause.stage !== "ai-review" ||
-                        cause.target !== "review-concern"),
-                  ).length,
-              exhausted,
-            },
-          },
-        ];
+        return [target.candidate];
       }),
   );
   let handedOff = false;

@@ -819,6 +819,92 @@ test("investigator routing wiring: legacy records use the held code and existing
   );
 });
 
+for (const [history, expected] of [
+  ["valid", ["recovery", "repair", "origin"]],
+  ["corrupt repair", ["recovery", "repair"]],
+  ["corrupt attachment budget", ["recovery", "recovery", "repair", "origin"]],
+] as const) {
+  test(`investigator routing reads: ${history} preserves the candidate read order`, async () => {
+    using f = fixture(regularOptions);
+    const { store } = f;
+    const state = task(
+      f,
+      "implement",
+      history === "corrupt repair" ? "actor-failed" : "round-trip-limit",
+    );
+    store.workflowWrite((db, audit) => {
+      if (history === "corrupt repair")
+        audit.append("task.repair-state", "task", state.taskId, {
+          status: "unknown",
+        });
+      if (history === "corrupt attachment budget")
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+          state.taskId,
+          JSON.stringify({ attempts: [], elapsedMs: null }),
+        );
+    });
+    const reads: string[] = [];
+    const workflowRead = store.workflowRead.bind(store);
+    store.workflowRead = (read) =>
+      workflowRead((connection) => {
+        let collecting = false;
+        return read(
+          new Proxy(connection, {
+            get(target, property, receiver) {
+              if (property === "query")
+                return (sql: string) => {
+                  if (
+                    sql.startsWith(
+                      "SELECT s.task_id AS taskId FROM task_stages s JOIN goals",
+                    )
+                  )
+                    collecting = true;
+                  if (collecting) {
+                    if (sql.startsWith("SELECT data FROM v2_recovery"))
+                      reads.push("recovery");
+                    if (sql.includes("AS readable FROM events e"))
+                      reads.push("repair");
+                    if (sql.includes("e.data AS history")) reads.push("origin");
+                  }
+                  return target.query(sql);
+                };
+              const value: unknown = Reflect.get(target, property, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }),
+        );
+      });
+    try {
+      await investigatorTick(f);
+    } finally {
+      store.workflowRead = workflowRead;
+    }
+    assert.deepEqual(reads, expected);
+    const rejections = observations(f)
+      .filter(({ kind }) => kind === "task.hold-command-rejected")
+      .map(({ data }) => data);
+    assert.deepEqual(
+      rejections,
+      history === "valid"
+        ? []
+        : [
+            {
+              revision: state.revision,
+              stage: state.stage,
+              holdReason: state.holdReason,
+              request: {
+                actor: "host",
+                route:
+                  history === "corrupt repair"
+                    ? "repair-action-record"
+                    : "investigator-routing",
+              },
+            },
+          ],
+    );
+  });
+}
+
 for (const [code, canDiagnose] of [
   ["host-error", true],
   ["session-busy", true],

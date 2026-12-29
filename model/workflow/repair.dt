@@ -68,6 +68,88 @@ context Workflow {
     HumanRepairPrerequisite.None
   }
 
+  enum InvestigatorTargetHold { ReplanStopped ReplanLimit Replanning HostRetry BaseUnavailable ReviewConcern Other }
+
+  // 保存値は完全一致で分類する。未知の保留も Other として停止理由を調べる。
+  function investigatorTargetHold(hold: String?): InvestigatorTargetHold {
+    hold == "replan-retry-limit" || hold == "repeated-scope-request" ? InvestigatorTargetHold.ReplanStopped :
+    hold == "replan-limit" ? InvestigatorTargetHold.ReplanLimit :
+    hold == "investigator-replan" || hold == "scope-replan" ? InvestigatorTargetHold.Replanning :
+    hold == "check-retry" || hold == "goal-note-scan-retry" ||
+      hold == "host-recovery-resumed" || hold == "recovery-resumed" ? InvestigatorTargetHold.HostRetry :
+    hold == "base-unavailable" ? InvestigatorTargetHold.BaseUnavailable :
+    hold == "review-concern" ? InvestigatorTargetHold.ReviewConcern :
+    InvestigatorTargetHold.Other
+  }
+
+  function investigatorScopeStops(hold: InvestigatorTargetHold, currentRoute: String?, previousRoute: String?): Bool {
+    hold == InvestigatorTargetHold.ReplanLimit && (currentRoute == "human" || previousRoute == "replan")
+  }
+
+  function investigatorTargetReviewConcern(hold: InvestigatorTargetHold, stage: String): Bool {
+    hold == InvestigatorTargetHold.ReviewConcern && stage == "ai-review"
+  }
+
+  function investigatorTargetFresh(hasRun: Bool, reviewExpired: Bool): Bool {
+    !hasRun && !reviewExpired
+  }
+
+  function investigatorTargetCanStart(investigate: Bool, replanning: Bool, reviewConcern: Bool): Bool {
+    investigate || replanning || reviewConcern
+  }
+
+  enum InvestigatorTargetStop { Diagnosable Attachment Other }
+
+  function investigatorTargetStop(kind: String, diagnosable: Bool, code: String): InvestigatorTargetStop {
+    kind == "human-only" && diagnosable ? InvestigatorTargetStop.Diagnosable :
+    kind == "budget-exhausted" && code != taskBudgetHold() ? InvestigatorTargetStop.Attachment :
+    InvestigatorTargetStop.Other
+  }
+
+  function investigatorTargetChecksAttachment(replanning: Bool, fresh: Bool, repeated: Bool, stop: InvestigatorTargetStop): Bool {
+    !replanning && fresh && !repeated && stop == InvestigatorTargetStop.Attachment
+  }
+
+  function investigatorTargetReadsAttachmentBudget(exhausted: Bool, hasSnapshot: Bool): Bool {
+    !exhausted && !hasSnapshot
+  }
+
+  enum InvestigatorTargetDecision { Excluded RejectStage RejectRepairRecord RejectRoutingRecord Target }
+
+  // ホストは Target のときだけ次の段階の事実を読む。
+  union InvestigatorTargetFacts {
+    Stage { validStage: Bool }
+    Scope { hold: InvestigatorTargetHold currentRoute: String? previousRoute: String? }
+    Waiting { fresh: Bool canStart: Bool goalBoundary: Bool goalWaiting: Bool recoveryWaiting: Bool stage: String hold: InvestigatorTargetHold }
+    Diagnosis { replanning: Bool fresh: Bool repeated: Bool stop: InvestigatorTargetStop revision: Int priorRevision: Int? }
+    Attachment { checkAttachment: Bool exhausted: Bool fallbackExhausted: Bool revision: Int priorRevision: Int? sameHold: Bool sameCause: Bool reviewConcern: Bool }
+    Repair { invalidRepair: Bool }
+    Routing { malformed: Bool invalidOrigin: Bool hasSnapshot: Bool hasRun: Bool validRunCause: Bool runId: String? validRunAttachment: Bool }
+  }
+
+  function investigatorTargetDecision(facts: InvestigatorTargetFacts): InvestigatorTargetDecision {
+    match (facts) {
+      Stage { validStage } => validStage ? InvestigatorTargetDecision.Target : InvestigatorTargetDecision.RejectStage,
+      Scope { hold, currentRoute, previousRoute } =>
+        hold == InvestigatorTargetHold.ReplanStopped || investigatorScopeStops(hold, currentRoute, previousRoute) ?
+          InvestigatorTargetDecision.Excluded : InvestigatorTargetDecision.Target,
+      Waiting { fresh, canStart, goalBoundary, goalWaiting, recoveryWaiting, stage, hold } =>
+        fresh && (!canStart || goalBoundary || goalWaiting || recoveryWaiting || (stage == "plan" && hold == InvestigatorTargetHold.BaseUnavailable) || hold == InvestigatorTargetHold.HostRetry) ?
+          InvestigatorTargetDecision.Excluded : InvestigatorTargetDecision.Target,
+      Diagnosis { replanning, fresh, repeated, stop, revision, priorRevision } =>
+        !replanning && (priorRevision == revision || (fresh && !repeated && stop == InvestigatorTargetStop.Other)) ?
+          InvestigatorTargetDecision.Excluded : InvestigatorTargetDecision.Target,
+      Attachment { checkAttachment, exhausted, fallbackExhausted, revision, priorRevision, sameHold, sameCause, reviewConcern } =>
+        checkAttachment && (exhausted || fallbackExhausted ||
+          (priorRevision == revision - 1 && sameHold) || (sameCause && !reviewConcern)) ?
+          InvestigatorTargetDecision.Excluded : InvestigatorTargetDecision.Target,
+      Repair { invalidRepair } => invalidRepair ? InvestigatorTargetDecision.RejectRepairRecord : InvestigatorTargetDecision.Target,
+      Routing { malformed, invalidOrigin, hasSnapshot, hasRun, validRunCause, runId, validRunAttachment } =>
+        malformed || invalidOrigin || !hasSnapshot || (hasRun && (!validRunCause || runId == null || runId == "" || !validRunAttachment)) ?
+          InvestigatorTargetDecision.RejectRoutingRecord : InvestigatorTargetDecision.Target
+    }
+  }
+
   enum ActiveRepairStatus { Repairing Investigating }
   // 診断できない human-only、境界違反、予算切れ、scope-recovery（scope-replan）などは LeavesConductor に含まれる。
   // 保留があり、明示的な停止が渡されていれば、そちらを優先する。

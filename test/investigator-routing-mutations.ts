@@ -138,14 +138,14 @@ const wiring: Mutation[] = [
   {
     label: "不正な保存履歴を候補から除外しない",
     path: runtime,
-    before: "held.malformedRoutingRecord ||",
-    after: "",
+    before: "malformed: held.malformedRoutingRecord,",
+    after: "malformed: false,",
   },
   {
     label: "不正な置き換え元を候補から除外しない",
     path: runtime,
-    before: "replacedTaskDiagnosis === null ||",
-    after: "",
+    before: "invalidOrigin: replacedTaskDiagnosis === null,",
+    after: "invalidOrigin: false,",
   },
   {
     label: "診断後の回復記録の拒否を無視する",
@@ -173,20 +173,18 @@ const wiring: Mutation[] = [
     after: `${queueStageGuard} AND NOT (${routingRejection} AND ${liveExecution})`,
   },
   {
-    label: "対象外で人を待つ Task の振り分けも拒否する",
+    label: "対象外で人を待つ Task も対象にする",
     path: runtime,
-    before: "!eligible &&\n              !attachment",
-    after: "false",
+    before: '}) === "Excluded"\n  )\n    return;\n\n  const snapshot',
+    after: '}) === "RejectStage"\n  )\n    return;\n\n  const snapshot',
   },
   {
     label: "添付の候補を絞る前に保存履歴を拒否する",
     path: runtime,
     before: "const previous = held.prior.find(",
-    after: `if (attachment && held.malformedRoutingRecord) {
-          rejected.push({ state });
-          return [];
-        }
-        const previous = held.prior.find(`,
+    after: `if (attachment && held.malformedRoutingRecord)
+      return { kind: "rejected", rejection: { state } };
+    const previous = held.prior.find(`,
   },
   {
     label: "壊れた回復記録の試行件数を添付の上限判定に使わない",
@@ -209,38 +207,38 @@ const wiring: Mutation[] = [
   {
     label: "停止理由を添付済みかどうかの判定に使わない",
     path: runtime,
-    before: "held.prior[0].decision?.reason === state.holdReason",
-    after: "false",
+    before: "sameHold: prior?.decision?.reason === holdReason,",
+    after: "sameHold: false,",
   },
   {
     label: "中断した添付の実行も上限で飛ばす",
     path: runtime,
-    before: "!replanning &&\n          !run &&",
-    after: "!replanning &&",
+    before: "investigatorTargetFresh(!!run, !!reviewConcernExpired)",
+    after: "investigatorTargetFresh(false, !!reviewConcernExpired)",
   },
   {
     label: "同じ revision で完了した診断を繰り返す",
     path: runtime,
-    before: "held.prior[0]?.revision === state.revision ||",
-    after: "false ||",
+    before: "const priorFacts = prior && { priorRevision: prior.revision };",
+    after: "const priorFacts = undefined;",
   },
   {
     label: "保存した実行の原因を検査しない",
     path: runtime,
-    before: "!validInvestigatorCause(run.cause) ||",
-    after: "",
+    before: "validRunCause: validInvestigatorCause(run?.cause),",
+    after: "validRunCause: true,",
   },
   {
     label: "保存した実行 ID の型を検査しない",
     path: runtime,
-    before: 'typeof run.executionId !== "string" ||',
-    after: "",
+    before: 'typeof run?.executionId === "string" &&',
+    after: "run &&",
   },
   {
     label: "保存した空の実行 ID を許す",
     path: runtime,
-    before: 'run.executionId === "" ||',
-    after: "",
+    before: "{ runId: run.executionId }",
+    after: '{ runId: run.executionId || "missing" }',
   },
   {
     label: "候補の拒否時に段階の検査を飛ばす",
@@ -353,14 +351,141 @@ const wiring: Mutation[] = [
     after: "const observed = classifyStop({ code: hold }, now);",
   },
 ];
+// 対象判定だけを書き換える。union match の一時変数名は生成物から取る。
+function targetRule(name: string, before: string, after: string): Mutation {
+  const start = generated.indexOf(`export function ${name}(`);
+  assert.ok(start >= 0, name);
+  const end = generated.indexOf("\n}", start) + 2;
+  const source = generated.slice(start, end);
+  const alias = source.match(/const (\$\d+) = facts;/)?.[1] ?? "";
+  const from = before.replaceAll("@facts", alias);
+  const to = after.replaceAll("@facts", alias);
+  assert.equal(source.split(from).length, 2, `${name}: ${from}`);
+  return {
+    label: `${name}: ${before} → ${after}`,
+    path: model,
+    before: source,
+    after: source.replace(from, () => to),
+  };
+}
+
+const targetRules = [
+  ...[
+    "replan-retry-limit",
+    "repeated-scope-request",
+    "replan-limit",
+    "investigator-replan",
+    "scope-replan",
+    "check-retry",
+    "goal-note-scan-retry",
+    "host-recovery-resumed",
+    "recovery-resumed",
+    "base-unavailable",
+    "review-concern",
+  ].map((code) =>
+    targetRule("investigatorTargetHold", `'${code}'`, `'removed-${code}'`),
+  ),
+  ...(
+    [
+      ["investigatorScopeStops", "(hold === 'ReplanLimit')", "true"],
+      ["investigatorScopeStops", "'human'", "'reply'"],
+      ["investigatorScopeStops", "'replan'", "'reply'"],
+      ["investigatorTargetReviewConcern", "(hold === 'ReviewConcern')", "true"],
+      ["investigatorTargetReviewConcern", "(stage === 'ai-review')", "true"],
+      ["investigatorTargetFresh", "!(hasRun)", "true"],
+      ["investigatorTargetFresh", "!(reviewExpired)", "true"],
+      ["investigatorTargetCanStart", "investigate ||", "false ||"],
+      ["investigatorTargetCanStart", "|| replanning", "|| false"],
+      ["investigatorTargetCanStart", "|| reviewConcern", "|| false"],
+      ["investigatorTargetStop", "(kind === 'human-only')", "true"],
+      ["investigatorTargetStop", "&& diagnosable", "&& true"],
+      ["investigatorTargetStop", "(kind === 'budget-exhausted')", "true"],
+      ["investigatorTargetStop", "!(code === taskBudgetHold())", "true"],
+      ["investigatorTargetChecksAttachment", "!(replanning)", "true"],
+      ["investigatorTargetChecksAttachment", "&& fresh", "&& true"],
+      ["investigatorTargetChecksAttachment", "!(repeated)", "true"],
+      ["investigatorTargetChecksAttachment", "(stop === 'Attachment')", "true"],
+      ["investigatorTargetReadsAttachmentBudget", "!(exhausted)", "true"],
+      ["investigatorTargetReadsAttachmentBudget", "!(hasSnapshot)", "true"],
+    ] as const
+  ).map(([name, before, after]) => targetRule(name, before, after)),
+  ...(
+    [
+      ["@facts.validStage", "true"],
+      ["(@facts.hold === 'ReplanStopped')", "false"],
+      ["@facts.fresh && ((((", "true && (((("],
+      ["!(@facts.canStart)", "false"],
+      ["@facts.goalBoundary", "false"],
+      ["@facts.goalWaiting", "false"],
+      ["@facts.recoveryWaiting", "false"],
+      ["(@facts.stage === 'plan')", "true"],
+      ["(@facts.hold === 'BaseUnavailable')", "false"],
+      ["(@facts.hold === 'HostRetry')", "false"],
+      ["!(@facts.replanning)", "true"],
+      [
+        "@facts.priorRevision, @facts.revision,",
+        "@facts.priorRevision, @facts.revision + 1,",
+      ],
+      ["(@facts.fresh && !(@facts.repeated))", "(true && !(@facts.repeated))"],
+      ["!(@facts.repeated)", "true"],
+      ["(@facts.stop === 'Other')", "false"],
+      ["@facts.checkAttachment", "true"],
+      ["@facts.exhausted", "false"],
+      ["@facts.fallbackExhausted", "false"],
+      ["(@facts.revision - 1)", "(@facts.revision - 2)"],
+      ["@facts.sameHold", "true"],
+      ["@facts.sameCause", "false"],
+      ["!(@facts.reviewConcern)", "true"],
+      ["@facts.invalidRepair", "false"],
+      ["@facts.malformed", "false"],
+      ["@facts.invalidOrigin", "false"],
+      ["!(@facts.hasSnapshot)", "false"],
+      ["@facts.hasRun", "true"],
+      ["!(@facts.validRunCause)", "false"],
+      ["!(@facts.runId != null)", "false"],
+      ["(@facts.runId === '')", "false"],
+      ["!(@facts.validRunAttachment)", "false"],
+    ] as const
+  ).map(([before, after]) =>
+    targetRule("investigatorTargetDecision", before, after),
+  ),
+];
+
+const targetWiring: Mutation[] = [
+  {
+    label: "修復記録の検証前に置き換え元の証拠を読む",
+    path: runtime,
+    before: "  const lastRepair = latestRepair(db, taskId);",
+    after:
+      "  diagnosisOrigin(db, state);\n  const lastRepair = latestRepair(db, taskId);",
+  },
+  {
+    label: "読める回復記録でも添付上限のために読み直す",
+    path: runtime,
+    before: "investigatorTargetReadsAttachmentBudget(exhausted, !!snapshot) &&",
+    after: "",
+  },
+];
+
 const mutations = [
   ...invariants,
   ...requirements,
   ...modelPredicates,
+  ...targetRules,
   ...wiring,
+  ...targetWiring,
 ];
 
 function run(index?: number) {
+  const targetParity = "test/investigator-target-equivalence.test.ts";
+  const files =
+    index !== undefined && targetRules.includes(mutations[index]!)
+      ? [targetParity]
+      : [
+          "test/investigator-routing-equivalence.test.ts",
+          "test/investigator-holds.test.ts",
+          ...(index === undefined ? [targetParity] : []),
+        ];
   const result = spawnSync(
     process.execPath,
     [
@@ -370,8 +495,7 @@ function run(index?: number) {
         : ["--preload", "./test/investigator-routing-mutations.ts"]),
       "--test-name-pattern",
       "^investigator routing ",
-      "test/investigator-routing-equivalence.test.ts",
-      "test/investigator-holds.test.ts",
+      ...files,
     ],
     {
       cwd: import.meta.dirname + "/..",
@@ -417,7 +541,7 @@ if (import.meta.main) {
     }
   }
   console.log(
-    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} model predicates, ${wiring.length} wiring)`,
+    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} model predicates, ${wiring.length} wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
   );
   assert.equal(detected, mutations.length);
 } else {
