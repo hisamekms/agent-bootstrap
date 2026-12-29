@@ -13885,6 +13885,98 @@ function secondInvestigatorTask(env: InvestigatorFixture) {
   return proposal.taskId;
 }
 
+for (const action of ["unknown", "constructor", "__proto__", 0, null]) {
+  test(`Investigator rejects a malformed stored repair action (${JSON.stringify(action)}) and repairs another Task in the same tick`, async () => {
+    const investigated: string[] = [];
+    using f = fixture({
+      goalConcurrency: 2,
+      investigator: {
+        async investigate({ taskId }) {
+          investigated.push(taskId);
+          return diagnose("retry-stage", "infrastructure");
+        },
+      },
+    });
+    const sibling = secondInvestigatorTask(f);
+    const held = holdForDiagnosis(f, "host-error");
+    holdForDiagnosis(f, "host-error", sibling);
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.repair-state", "task", f.taskId, {
+        revision: held.revision,
+        cause: "infrastructure",
+        status: "failed",
+        reason: "repair-action-failed",
+        action,
+      }),
+    );
+
+    const conductor = f.conductor();
+    assert.equal(await conductor.tick(), true);
+    assert.deepEqual(investigated, [sibling]);
+    assert.equal(f.store.v2Task(sibling)?.holdReason, null);
+    assert.equal(routing(f, sibling)?.action, "retry-stage");
+    assert.deepEqual(f.stage(), held);
+    assert.deepEqual(recoveryEvents(f, "task.repair-action-authorized"), []);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      {
+        revision: held.revision,
+        stage: held.stage,
+        holdReason: held.holdReason,
+        request: { actor: "host", route: "repair-action-record" },
+      },
+    ]);
+    assert.ok(
+      projectOperatorInbox({ store: f.store, target: "fixture" }).some(
+        ({ kind, subject, weight }) =>
+          kind === "task-v2-held" &&
+          subject.taskId === f.taskId &&
+          weight === "action",
+      ),
+    );
+  });
+}
+
+test("Investigator rejects an unknown stored stage and repairs another Task in the same tick", async () => {
+  const investigated: string[] = [];
+  using f = fixture({
+    goalConcurrency: 2,
+    investigator: {
+      async investigate({ taskId }) {
+        investigated.push(taskId);
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  const sibling = secondInvestigatorTask(f);
+  holdForDiagnosis(f, "host-error");
+  holdForDiagnosis(f, "host-error", sibling);
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE task_stages SET stage = 'unknown-stage', revision = revision + 1 WHERE task_id = ?",
+      ).run(f.taskId);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  const held = f.stage();
+  assert.equal(held.stage, "unknown-stage");
+
+  assert.equal(await f.conductor().tick(), true);
+  assert.deepEqual(investigated, [sibling]);
+  assert.equal(f.store.v2Task(sibling)?.holdReason, null);
+  assert.equal(routing(f, sibling)?.action, "retry-stage");
+  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+    {
+      revision: held.revision,
+      recordRevision: String(held.revision),
+      request: { actor: "host", route: "stage-record" },
+    },
+  ]);
+});
+
 test("Investigator commits a later Task's limit hand-off while all VM slots are busy", async () => {
   using env = fixture({
     noSlot: true,

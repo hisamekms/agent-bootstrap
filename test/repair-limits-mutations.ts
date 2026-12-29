@@ -69,6 +69,7 @@ const rules: RuleMutation[] = [
     taskLimitTest,
   ]),
   actionLimitMutation("RetryStage", 2, retryLimitTest),
+  actionLimitMutation("RetryStage", 5, retryLimitTest),
   ...(
     [
       ["ResumeTask", "resume-task"],
@@ -91,6 +92,12 @@ const rules: RuleMutation[] = [
     'return runnableTaskStage(stage) || stage === "human-review";',
     stageTest + "human-review",
   ],
+  [
+    "repairableTaskStage",
+    "return runnableTaskStage(stage);",
+    'return runnableTaskStage(stage) || stage === "merge-queue";',
+    stageTest + "merge-queue",
+  ],
   ...runnableStages.map((stage): RuleMutation => [
     "repairableTaskStage",
     "return runnableTaskStage(stage);",
@@ -100,6 +107,13 @@ const rules: RuleMutation[] = [
 ];
 
 const wiring: (readonly [path: string, ...RuleMutation])[] = [
+  [
+    "src/local-orchestrator/investigator.ts",
+    "repairActionKinds",
+    '"retry-stage": "RetryStage",\n  "resume-task": "ResumeTask",',
+    '"retry-stage": "ResumeTask",\n  "resume-task": "RetryStage",',
+    retryLimitTest,
+  ],
   [
     store,
     "hasRepairAttemptsRemaining",
@@ -113,6 +127,13 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
     'typeof stage === "string" && repairableTaskStage(stage)',
     "true",
     stageTest + "human-review",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    "if (failedRepair && !failedRepairAction)",
+    "if (false)",
+    "Investigator rejects a malformed stored repair action",
   ],
   [
     runtime,
@@ -264,7 +285,7 @@ if (import.meta.main) {
   assert.ok(mutation);
   const { name, before, after, path } = mutation;
   const declaration = new RegExp(
-    `^(?:export )?(?:async )?function ${name}\\([\\s\\S]*?^}`,
+    `^(?:export )?(?:(?:async )?function ${name}\\(|const ${name} = \\{)[\\s\\S]*?^}`,
     "m",
   );
   preloadStoreHoldSource(

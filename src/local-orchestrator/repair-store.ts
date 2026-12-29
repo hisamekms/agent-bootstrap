@@ -17,6 +17,7 @@ import type { Connection } from "./store.ts";
 import { classifyStop, type StopReason } from "./stop-reasons.ts";
 import type { V2Task, WorkflowAudit } from "./workflow-store.ts";
 
+// 保存値は repairAction() で検証してから渡す。未宣言値では生成された match が例外を投げる。
 export function repairActionLimit(action: RepairAction) {
   return modelRepairActionLimit(repairActionKinds[action]);
 }

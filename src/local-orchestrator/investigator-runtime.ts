@@ -663,6 +663,7 @@ export async function tickInvestigator(
   if (!canStart()) return false;
   const rejected: {
     state: V2Task;
+    invalidRepairAction?: true;
     evidence?: Pick<
       ReturnType<typeof heldDiagnosisContext>,
       "cause" | "checks"
@@ -789,17 +790,22 @@ export async function tickInvestigator(
           return [];
         }
         const lastRepair = latestRepair(db, taskId);
-        const failedRepairCause =
+        const failedRepair =
           lastRepair?.status === "failed" &&
-          lastRepair.action &&
-          lastRepair.revision === state.revision
-            ? lastRepair.cause
+          lastRepair.revision === state.revision &&
+          Object.hasOwn(lastRepair, "action")
+            ? lastRepair
             : undefined;
+        const failedRepairAction = repairAction(failedRepair?.action);
+        if (failedRepair && !failedRepairAction) {
+          rejected.push({ state, invalidRepairAction: true });
+          return [];
+        }
         const repair =
           run?.repair ??
           (eligible && isRepairableStage(state.stage)
             ? (hostCause ??
-              failedRepairCause ??
+              failedRepair?.cause ??
               repairClass(previous?.diagnosis?.class ?? null))
             : undefined);
         return [
@@ -815,6 +821,7 @@ export async function tickInvestigator(
               reviewConcern,
               reviewConcernExpired,
               repair,
+              failedRepairAction,
               previous,
               replacedTaskDiagnosis,
               mayReplaceTask:
@@ -838,7 +845,7 @@ export async function tickInvestigator(
       }),
   );
   let handedOff = false;
-  for (const { state, evidence } of rejected) {
+  for (const { state, evidence, invalidRepairAction } of rejected) {
     let boundary: string | undefined;
     // 振り分けを拒否する前にも、ホストで証拠を走査して保護の保留を優先する。
     if (evidence) {
@@ -865,6 +872,11 @@ export async function tickInvestigator(
       if (current?.revision !== state.revision || taskBusy?.(state.taskId))
         return;
       if (!validateStoredV2TaskStage(db, audit, current)) return false;
+      if (invalidRepairAction)
+        return recordRejectedTaskHold(db, audit, current, {
+          actor: "host",
+          route: "repair-action-record",
+        });
       if (boundary && evidence) {
         if (
           store.hostCheckJob() ||
@@ -1550,25 +1562,18 @@ export async function tickInvestigator(
     if (!store.prepareGoalHandoffs(state.goalId, execution))
       return handOffReviewConcern("goal-handoff-unavailable");
     const preparedNote = store.getGoalNote(state.goalId);
+    const action = context.failedRepairAction;
     const exhaustedAction =
       context.repair &&
-      store.workflowRead((db) => {
-        const repair = latestRepair(db, state.taskId);
-        if (
-          repair?.status !== "failed" ||
-          !repair.action ||
-          repair.revision !== state.revision ||
-          repair.action === workplaceAction
-        )
-          return undefined;
-        const action = repairAction(repair.action);
-        if (
-          action &&
+      action &&
+      action !== workplaceAction &&
+      store.workflowRead(
+        (db) =>
           repairActionUsage(db, state.taskId, action).attempts >=
-            repairActionLimit(action)
-        )
-          return action;
-      });
+          repairActionLimit(action),
+      )
+        ? action
+        : undefined;
     const blockedRepair = !context.repair
       ? null
       : exhaustedAction && exhaustedAction !== "retry-stage"
