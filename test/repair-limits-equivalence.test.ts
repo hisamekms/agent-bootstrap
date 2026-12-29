@@ -109,7 +109,10 @@ test("repair settlement matches f9dcd1aa", () => {
       "INSERT INTO events VALUES ('task', ?, 'task.repair-state', ?)",
     );
     const seed = { revision: 4, cause: "infrastructure", executionId: "run" };
-    // 壊れた記録は latestRepair が null を返し、決着を記録しない。
+    // latestRepair が null を返す 6 入力は、f9dcd1aa との意図的な差
+    // （#499 で壊れた記録を決着させなくした）なので旧新の比較対象外。
+    // この 6 入力で確かめるのは決着記録が 0 件であることだけ。
+    // 旧新の等価比較は残る 23 入力・428,582 件で行う。
     const corruptRepairs = [
       "{",
       "null",
@@ -242,6 +245,7 @@ test("repair settlement matches f9dcd1aa", () => {
       return appended;
     }
     let unreadable = 0;
+    let compared = 0;
     for (const [index, repair] of repairs.entries()) {
       const taskId = `task-${index}`;
       if (repair !== undefined) insert.run(taskId, repair);
@@ -275,6 +279,7 @@ test("repair settlement matches f9dcd1aa", () => {
           reason,
           stop,
         );
+        if (!corrupt) compared++;
         if (!isDeepStrictEqual(current, expected))
           assert.deepStrictEqual(
             current,
@@ -284,10 +289,12 @@ test("repair settlement matches f9dcd1aa", () => {
         if (corrupt) assert.equal(current.length, 0);
       }
     }
+    assert.equal(unreadable, 6);
+    assert.equal(compared, 428_582);
     for (const stage of stageInputs)
       assert.equal(repairStageProgressed(stage, "done"), true, stage);
     console.log(
-      `修復の決着の旧新比較 ${repairs.length * transitions.length} 件、差分 0 件（${repairs.length} 入力、null ${unreadable} 入力・${unreadable * transitions.length} 件）`,
+      `修復の決着の旧新比較 ${compared} 件、差分 0 件（${repairs.length - unreadable} 入力）、null ${unreadable} 入力・${unreadable * transitions.length} 件は 0 件を確認`,
     );
   } finally {
     db.close();

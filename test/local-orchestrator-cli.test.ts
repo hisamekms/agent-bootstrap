@@ -946,6 +946,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
   using state = orchestratorFixture("lo-cli-corrupt-repair-events-");
   const taskId = "task-with-repair-history";
   const anotherTaskId = "another-task";
+  const nulTaskId = "nul-task";
   const at = "2026-12-29T00:00:00.000Z";
   const repair = "task.repair-state";
   const data = { revision: 0, status: "fixed", cause: "infrastructure" };
@@ -1009,7 +1010,12 @@ test("events shows headers for corrupt repair-state rows", async () => {
     },
   );
   insert("bad-non-repair-json", anotherTaskId, "task.test-event", "{");
+  insert("nul-non-repair-json", nulTaskId, "task.test-event", "{}\0suffix");
   assert.equal((await cli(state, subjectArgs)).code, 0);
+  const nulOnly = await cli(state, ["events", "--subject", nulTaskId]);
+  assert.equal(nulOnly.code, 1);
+  assert.equal(nulOnly.stdout, "");
+  assert.equal(nulOnly.stderr, "Local orchestrator command failed.\n");
   for (const args of [["events"], ["events", "--subject", anotherTaskId]]) {
     const result = await cli(state, args);
     assert.equal(result.code, 1);
