@@ -22,6 +22,7 @@ import { operatorTaskReviewActions } from "../src/local-orchestrator/operator-ap
 import { storeTaskReviewActions } from "../src/local-orchestrator/store.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { ContractError } from "../src/local-orchestrator/model.ts";
+import { stages } from "../src/local-orchestrator/conductor.ts";
 
 const expectedReviewActions = [
   "approve",
@@ -115,6 +116,10 @@ test("task action names round trip for every generated value", () => {
 });
 
 test("task stage table covers every generated value", () => {
+  assert.deepStrictEqual(
+    Object.values(taskStageNames).toSorted(),
+    stages.toSorted(),
+  );
   for (const [stage, name] of Object.entries(taskStageNames)) {
     assert.equal(isTaskActionStage(stage), true);
     assert.equal(modelTaskStage(name), stage);

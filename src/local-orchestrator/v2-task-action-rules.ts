@@ -18,6 +18,7 @@ import {
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
+import type { Stage } from "./conductor.ts";
 import type {
   V2CheckApprovalRequest,
   V2Task,
@@ -67,7 +68,7 @@ export const taskStageNames = {
   MergeQueue: "merge-queue",
   Done: "done",
   Withdrawn: "withdrawn",
-} as const satisfies Record<Exclude<TaskActionStage, "Unknown">, string>;
+} as const satisfies Record<Exclude<TaskActionStage, "Unknown">, Stage>;
 const modelStages = Object.fromEntries(
   Object.entries(taskStageNames).map(([stage, name]) => [name, stage]),
 ) as Record<string, TaskActionStage>;
