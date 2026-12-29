@@ -33,6 +33,7 @@ import {
 import { safeTime } from "./stop-reasons.ts";
 import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
 
+// 修復クラスを追加するときは model/workflow/repair.dt の hostRepairCause も更新する。
 export const repairClasses = [
   "environment",
   "flaky",

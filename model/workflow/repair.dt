@@ -31,6 +31,43 @@ context Workflow {
     next == "done"
   }
 
+  enum HostRepairCause { None Stalled Environment Flaky Infrastructure }
+
+  // 保留コードと修復クラスは完全一致で判定する。未登録の保存値は修復原因にしない。
+  // 修復クラスを追加するときは src/local-orchestrator/investigator.ts の repairClasses も更新する。
+  function hostRepairCause(hold: String?): HostRepairCause {
+    hold == "stalled" ? HostRepairCause.Stalled :
+    hold == "environment" ||
+      hold == "check-command-not-found" ||
+      hold == "env-build-failed" ||
+      hold == "env-fetch-failed" ||
+      hold == "env-missing" ? HostRepairCause.Environment :
+    hold == "flaky" ? HostRepairCause.Flaky :
+    hold == "infrastructure" ||
+      hold == "actor-unavailable" ||
+      hold == "attempt-open-failed" ||
+      hold == "base-import-failed" ||
+      hold == "host-error" ||
+      hold == "mount-busy" ||
+      hold == "timed-out" ||
+      hold == "verification-infrastructure" ? HostRepairCause.Infrastructure :
+    HostRepairCause.None
+  }
+
+  enum HumanRepairPrerequisite { None AuthRequired UsageLimit }
+
+  // ホストが観測したコードを使う。モデルの説明や提案は判定に使わない。
+  function humanRepairPrerequisite(code: String?): HumanRepairPrerequisite {
+    code == "auth-required" ||
+      code == "authentication-failed" ||
+      code == "codex-auth" ||
+      code == "siwc-missing" ||
+      code == "siwc-rejected" ? HumanRepairPrerequisite.AuthRequired :
+    code == "usage-limit" ||
+      code == "rate-limited" ? HumanRepairPrerequisite.UsageLimit :
+    HumanRepairPrerequisite.None
+  }
+
   enum ActiveRepairStatus { Repairing Investigating }
   // 診断できない human-only、境界違反、予算切れ、scope-recovery（scope-replan）などは LeavesConductor に含まれる。
   // 保留があり、明示的な停止が渡されていれば、そちらを優先する。
