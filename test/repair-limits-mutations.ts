@@ -131,9 +131,37 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
   [
     runtime,
     "tickInvestigator",
-    "if (failedRepair && !failedRepairAction)",
+    "if (hasFailedRepairAction && !failedRepairAction)",
     "if (false)",
     "Investigator rejects a malformed stored repair action",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    "lastRepair.revision === state.revision",
+    "true",
+    "Investigator repairs a Task with stored repair failure for an older revision",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    'Object.hasOwn(failedRepair, "action")',
+    "true",
+    "Investigator repairs a Task with stored repair failure for no action",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    "!isRepairCause(failedRepair.cause)",
+    "false",
+    "Investigator rejects malformed repair-state cause",
+  ],
+  [
+    runtime,
+    "tickInvestigator",
+    'if (lastRepair?.status === "malformed")',
+    "if (false)",
+    "Investigator rejects malformed repair-state JSON",
   ],
   [
     runtime,

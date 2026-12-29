@@ -75,6 +75,14 @@ export function isRepairableStage(stage: unknown) {
 
 export type RepairCause = RepairClass | "stalled" | "ab-code";
 
+export function isRepairCause(value: unknown): value is RepairCause {
+  return (
+    value === "stalled" ||
+    value === "ab-code" ||
+    repairClasses.some((entry) => entry === value)
+  );
+}
+
 export function repairClass(value: string | null): RepairClass | undefined {
   return repairClasses.find((entry) => entry === value);
 }
@@ -99,10 +107,12 @@ export function hostRepairCause(hold: string | null) {
 }
 
 export const repairInProgress = (s: string) => `coalesce((
-    SELECT json_extract(e.data, '$.revision') = ${s}.revision
+    SELECT CASE WHEN json_valid(e.data) THEN
+      json_extract(e.data, '$.revision') = ${s}.revision
       AND (json_extract(e.data, '$.status') = 'investigating'
         OR (json_extract(e.data, '$.status') = 'repairing'
           AND json_extract(e.data, '$.action') = 'restart-workplace-component'))
+      END
     FROM events e WHERE e.subject_kind = 'task'
       AND e.subject_id = ${s}.task_id AND e.kind = 'task.repair-state'
     ORDER BY e.rowid DESC LIMIT 1
@@ -313,14 +323,23 @@ export function recordRepair(
   });
 }
 
-export function latestRepair(db: Connection, taskId: string) {
+export function latestRepair(
+  db: Connection,
+  taskId: string,
+): RepairRecord | { status: "malformed" } | undefined {
   const row = db
     .query<{ data: string }>(
       `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
       AND kind = 'task.repair-state' ORDER BY rowid DESC LIMIT 1`,
     )
     .get(taskId);
-  return row ? (JSON.parse(row.data) as RepairRecord) : undefined;
+  if (!row) return;
+  try {
+    return JSON.parse(row.data) as RepairRecord;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return { status: "malformed" };
+  }
 }
 
 export function repairAttempts(db: Connection, taskId: string) {
@@ -349,9 +368,8 @@ export function settleRepairOnTransition(
 ) {
   const repair = latestRepair(db, next.taskId);
   if (
-    !repair ||
-    repair.revision > previous.revision ||
-    (repair.status !== "repairing" && repair.status !== "investigating")
+    (repair?.status !== "repairing" && repair?.status !== "investigating") ||
+    repair.revision > previous.revision
   )
     return;
   const hold = next.holdReason

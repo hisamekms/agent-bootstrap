@@ -91,6 +91,7 @@ import {
   hasRepairAttemptsRemaining,
   hostRepairCause,
   humanRepairPrerequisite,
+  isRepairCause,
   isRepairableStage,
   latestRepair,
   recordRepair,
@@ -663,7 +664,7 @@ export async function tickInvestigator(
   if (!canStart()) return false;
   const rejected: {
     state: V2Task;
-    invalidRepairAction?: true;
+    invalidRepairRecord?: true;
     evidence?: Pick<
       ReturnType<typeof heldDiagnosisContext>,
       "cause" | "checks"
@@ -790,22 +791,37 @@ export async function tickInvestigator(
           return [];
         }
         const lastRepair = latestRepair(db, taskId);
+        if (lastRepair?.status === "malformed") {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
         const failedRepair =
           lastRepair?.status === "failed" &&
-          lastRepair.revision === state.revision &&
-          Object.hasOwn(lastRepair, "action")
+          lastRepair.revision === state.revision
             ? lastRepair
             : undefined;
-        const failedRepairAction = repairAction(failedRepair?.action);
-        if (failedRepair && !failedRepairAction) {
-          rejected.push({ state, invalidRepairAction: true });
+        const hasFailedRepairAction =
+          failedRepair && Object.hasOwn(failedRepair, "action");
+        const failedRepairAction = hasFailedRepairAction
+          ? repairAction(failedRepair.action)
+          : undefined;
+        if (hasFailedRepairAction && !failedRepairAction) {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
+        if (
+          failedRepair &&
+          Object.hasOwn(failedRepair, "cause") &&
+          !isRepairCause(failedRepair.cause)
+        ) {
+          rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
         const repair =
           run?.repair ??
           (eligible && isRepairableStage(state.stage)
             ? (hostCause ??
-              failedRepair?.cause ??
+              (failedRepairAction ? failedRepair?.cause : undefined) ??
               repairClass(previous?.diagnosis?.class ?? null))
             : undefined);
         return [
@@ -845,7 +861,7 @@ export async function tickInvestigator(
       }),
   );
   let handedOff = false;
-  for (const { state, evidence, invalidRepairAction } of rejected) {
+  for (const { state, evidence, invalidRepairRecord } of rejected) {
     let boundary: string | undefined;
     // 振り分けを拒否する前にも、ホストで証拠を走査して保護の保留を優先する。
     if (evidence) {
@@ -872,7 +888,7 @@ export async function tickInvestigator(
       if (current?.revision !== state.revision || taskBusy?.(state.taskId))
         return;
       if (!validateStoredV2TaskStage(db, audit, current)) return false;
-      if (invalidRepairAction)
+      if (invalidRepairRecord)
         return recordRejectedTaskHold(db, audit, current, {
           actor: "host",
           route: "repair-action-record",

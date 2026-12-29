@@ -10,7 +10,8 @@ import {
 } from "../src/local-orchestrator/repair-store.ts";
 import * as previous from "./fixtures/repair-limits-4ec3385e/repair-store.ts";
 
-// 壊れた保存行動を人に渡す振り分けは 4ec3385e との意図的な差で、比較対象外。
+// 壊れた保存済みの修復記録（action、cause、JSON）を人に渡し、
+// 同じ tick のほかの Task を処理する振り分けは 4ec3385e との意図的な差で、比較対象外。
 test("repair limits and stages match 4ec3385e", () => {
   const unknowns = ["", "unknown", null, undefined];
   const stageInputs = [

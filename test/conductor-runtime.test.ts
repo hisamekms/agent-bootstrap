@@ -13936,6 +13936,119 @@ for (const action of ["unknown", "constructor", "__proto__", 0, null]) {
   });
 }
 
+const storedRepairFailures: {
+  label: string;
+  stored: Record<string, string>;
+  previousRevision?: true;
+}[] = [
+  {
+    label: "an older revision",
+    stored: { action: "constructor", cause: "infrastructure" },
+    previousRevision: true,
+  },
+  { label: "no action", stored: { cause: "infrastructure" } },
+  {
+    label: "a valid action",
+    stored: { action: "retry-stage", cause: "infrastructure" },
+  },
+  { label: "no cause", stored: { action: "retry-stage" } },
+];
+for (const { label, stored, previousRevision } of storedRepairFailures) {
+  test(`Investigator repairs a Task with stored repair failure for ${label}`, async () => {
+    const investigated: string[] = [];
+    using f = fixture({
+      investigator: {
+        async investigate({ taskId }) {
+          investigated.push(taskId);
+          return diagnose("retry-stage", "infrastructure");
+        },
+      },
+    });
+    const held = holdForDiagnosis(f);
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.repair-state", "task", f.taskId, {
+        revision: held.revision - (previousRevision ? 1 : 0),
+        status: "failed",
+        reason: "repair-action-failed",
+        ...stored,
+      }),
+    );
+
+    assert.equal(await f.conductor().tick(), true);
+    assert.deepEqual(investigated, [f.taskId]);
+    assert.equal(f.stage().holdReason, null);
+    assert.equal(routing(f)?.action, "retry-stage");
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), []);
+  });
+}
+
+for (const { label, data } of [
+  ...["constructor", { a: 1 }, 0, null].map((cause) => ({
+    label: `cause (${JSON.stringify(cause)})`,
+    data: (revision: number) =>
+      JSON.stringify({
+        revision,
+        status: "failed",
+        reason: "repair-action-failed",
+        cause,
+        ...(cause === "constructor" && { action: "retry-stage" }),
+      }),
+  })),
+  { label: "JSON", data: () => "{" },
+]) {
+  test(`Investigator rejects malformed repair-state ${label} and repairs another Task in the same tick`, async () => {
+    const investigated: string[] = [];
+    using f = fixture({
+      goalConcurrency: 2,
+      investigator: {
+        async investigate({ taskId }) {
+          investigated.push(taskId);
+          return diagnose("retry-stage", "infrastructure");
+        },
+      },
+    });
+    const sibling = secondInvestigatorTask(f);
+    const held = holdForDiagnosis(f);
+    holdForDiagnosis(f, "host-error", sibling);
+    f.store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+           VALUES ('fixture-repair-state', ?, 'task.repair-state', 'task', ?, ?)`,
+        ).run(at, f.taskId, data(held.revision));
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+
+    await assert.doesNotReject(async () => {
+      assert.equal(await f.conductor().tick(), true);
+    });
+    assert.deepEqual(investigated, [sibling]);
+    assert.equal(f.store.v2Task(sibling)?.holdReason, null);
+    assert.equal(routing(f, sibling)?.action, "retry-stage");
+    assert.deepEqual(f.stage(), held);
+    assert.deepEqual(recoveryEvents(f, "task.repair-action-authorized"), []);
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+      {
+        revision: held.revision,
+        stage: held.stage,
+        holdReason: held.holdReason,
+        request: { actor: "host", route: "repair-action-record" },
+      },
+    ]);
+    assert.ok(
+      projectOperatorInbox({ store: f.store, target: "fixture" }).some(
+        ({ kind, subject, weight }) =>
+          kind === "task-v2-held" &&
+          subject.taskId === f.taskId &&
+          weight === "action",
+      ),
+    );
+  });
+}
+
 test("Investigator rejects an unknown stored stage and repairs another Task in the same tick", async () => {
   const investigated: string[] = [];
   using f = fixture({
@@ -15362,7 +15475,7 @@ for (const superseded of [false, true]) {
             if (superseded)
               env.store.workflowWrite((db, audit) => {
                 const repair = latestRepair(db, env.taskId);
-                assert.ok(repair);
+                assert.equal(repair?.status, "repairing");
                 recordRepair(audit, env.stage(), repair.cause, {
                   status: "failed",
                   reason: "repair-superseded",
