@@ -435,6 +435,8 @@ Use `show G12`, `show G12-3` or `events --subject G12-3` to read saved records b
 - `agent-bootstrap reject <proposalId> [--on-behalf --delegate-session <id> --authorization <text>]` → { preview, result } with proposal preview and recorded decision.
 - `agent-bootstrap policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent>` → Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.
 - `agent-bootstrap events [--subject <id>] [--limit <1-1000>]` → Array of event records.
+  A `task.repair-state` row that fails automatic repair validation includes `corrupt: true` and its event `id`.
+  Its `data` is included when it can be parsed as JSON.
 - `agent-bootstrap show-execution <executionId>` → One execution record with available outcome and usage.
 - `agent-bootstrap task-review <taskId> <approve|rebuild|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path> | task-review <taskId> approve --merge <squash|merge>` → Task review preview followed by a separate result object after confirmation.
 - `agent-bootstrap task-merge <taskId> <squash|merge>` → Task merge review evidence followed by the authorization result after confirmation.

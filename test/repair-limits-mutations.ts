@@ -680,6 +680,20 @@ wiring.push(
     "",
     "events shows headers for corrupt repair-state rows",
   ],
+  [
+    orchestrator,
+    "listEvents",
+    'NOT (${validRepairRecord("data")})',
+    "0",
+    "events marks invalid repair-state rows with their data and ids",
+  ],
+  [
+    orchestrator,
+    "listEvents",
+    "                id,",
+    "",
+    "events shows headers for corrupt repair-state rows",
+  ],
 );
 
 const mutations = [

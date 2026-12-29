@@ -79,6 +79,7 @@ import {
   repairHoldRejected,
   repairInProgress,
   repairOwnsHold,
+  validRepairRecord,
   type RepairDraftQuery,
 } from "./repair-store.ts";
 import { DIAGNOSIS_REPLAN_LIMIT, type Diagnosis } from "./investigator.ts";
@@ -1629,10 +1630,9 @@ type EventRow = {
   data: string;
 };
 type Event = Omit<EventRow, "data"> & { data: unknown };
-type CorruptRepairEvent = Pick<
-  EventRow,
-  "kind" | "at" | "subjectKind" | "subjectId"
-> & { corrupt: true };
+type CorruptRepairEvent = (
+  Event | Pick<EventRow, "id" | "kind" | "at" | "subjectKind" | "subjectId">
+) & { corrupt: true };
 
 const proposalColumns =
   "id, kind, content_json AS contentJson, digest, source_json AS sourceJson, status, created_at AS createdAt, decided_at AS decidedAt";
@@ -17842,20 +17842,25 @@ ${result.tail}`,
     return this.#read(() => {
       const resolvedSubject =
         subjectId === null ? null : this.#taskId(this.#goalId(subjectId));
+      const repairValidity =
+        mode === "diagnostic"
+          ? `, CASE WHEN kind = 'task.repair-state'
+              THEN NOT (${validRepairRecord("data")}) END AS invalidRepair`
+          : "";
       return freeze(
         this.#db
-          .query<EventRow>(
-            `SELECT ${eventColumns}, data FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
+          .query<EventRow & { invalidRepair?: 0 | 1 | null }>(
+            `SELECT ${eventColumns}, data${repairValidity} FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
           )
           .all(
             ...(resolvedSubject === null ? [limit] : [resolvedSubject, limit]),
           )
-          .map(({ data, ...row }) => {
+          .map(({ data, invalidRepair, ...row }) => {
             let eventData: unknown;
             try {
               eventData = JSON.parse(data);
             } catch (error) {
-              const { kind, at, subjectKind, subjectId } = row;
+              const { id, kind, at, subjectKind, subjectId } = row;
               if (
                 mode !== "diagnostic" ||
                 kind !== "task.repair-state" ||
@@ -17863,6 +17868,7 @@ ${result.tail}`,
               )
                 throw error;
               return freeze({
+                id,
                 kind,
                 at,
                 subjectKind,
@@ -17870,7 +17876,11 @@ ${result.tail}`,
                 corrupt: true as const,
               });
             }
-            return freeze({ ...row, data: eventData });
+            return freeze({
+              ...row,
+              data: eventData,
+              ...(invalidRepair && { corrupt: true as const }),
+            });
           }),
       );
     });

@@ -982,7 +982,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
     const result = await cli(state, args);
     assert.equal(result.code, 0, result.stderr);
     const rows = JSON.parse(result.stdout);
-    assert.deepEqual(rows[0], corruptHeader);
+    assert.deepEqual(rows[0], { id: "nul-repair-json", ...corruptHeader });
     assert.deepEqual(rows[1], {
       id: "valid-repair",
       at,
@@ -993,7 +993,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
       executionId: null,
       data,
     });
-    assert.deepEqual(rows[2], corruptHeader);
+    assert.deepEqual(rows[2], { id: "bad-repair-json", ...corruptHeader });
     assert.equal(rows.length, args === subjectArgs ? 3 : 4);
     if (args !== subjectArgs)
       assert.partialDeepStrictEqual(rows[3], {
@@ -1025,6 +1025,68 @@ test("events shows headers for corrupt repair-state rows", async () => {
   assert.throws(() => state.store.listEvents({ limit: 10 }, "diagnostic"), {
     code: "read-failed",
   });
+});
+
+test("events marks invalid repair-state rows with their data and ids", async () => {
+  using state = orchestratorFixture("lo-cli-invalid-repair-events-");
+  const taskId = "task-with-invalid-repairs";
+  const valid = { revision: 0, status: "fixed", cause: "infrastructure" };
+  const unknownStatus = { ...valid, status: "unknown", extra: { kept: true } };
+  const missingReason = { ...valid, status: "failed" };
+  const unsafeRevision = { ...valid, revision: Number.MAX_SAFE_INTEGER + 1 };
+  const records = [
+    { id: "unknown-status", data: unknownStatus, corrupt: true },
+    { id: "missing-reason", data: missingReason, corrupt: true },
+    {
+      id: "duplicate-key",
+      data: valid,
+      body: `{"status":"investigating",${JSON.stringify(valid).slice(1)}`,
+      corrupt: true,
+    },
+    { id: "unsafe-revision", data: unsafeRevision, corrupt: true },
+    { id: "valid-repair", data: valid },
+  ];
+  const metadata = {
+    at: "2026-12-29T00:00:00.000Z",
+    kind: "task.repair-state",
+    subjectKind: "task",
+    subjectId: taskId,
+    sessionId: null,
+    executionId: null,
+  };
+  state.store.workflowWrite((db) => {
+    const insert = db.query(
+      `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (const { id, data, body } of [...records].reverse()) {
+      insert.run(
+        id,
+        metadata.at,
+        metadata.kind,
+        metadata.subjectKind,
+        metadata.subjectId,
+        body ?? JSON.stringify(data),
+      );
+    }
+  });
+  for (const args of [["events", "--subject", taskId], ["events"]]) {
+    const result = await cli(state, args);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(
+      JSON.parse(result.stdout),
+      records.map(({ id, data, corrupt }) => ({
+        id,
+        ...metadata,
+        data,
+        ...(corrupt && { corrupt }),
+      })),
+    );
+  }
+  assert.deepEqual(
+    state.store.listEvents({ subjectId: taskId, limit: 10 }),
+    records.map(({ id, data }) => ({ id, ...metadata, data })),
+  );
 });
 
 test("repair-drafts reads failed drafts in audit order without changing state", async () => {

@@ -116,7 +116,7 @@ const repairStatuses = Object.keys({
   failed: true,
 } satisfies Record<RepairState["status"], true>);
 
-function validRepairRecord(data: string) {
+export function validRepairRecord(data: string) {
   const value = (field: string) => `json_extract(${data}, '$.${field}')`;
   const type = (field: string) => `json_type(${data}, '$.${field}')`;
   const oneOf = (field: string, values: readonly string[]) =>
