@@ -1953,75 +1953,75 @@ export function isHostRepairCause(value: unknown): value is HostRepairCause {
     return HostRepairCauseValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:56 */
+/** @see model/workflow/repair.dt:57 */
 export type HumanRepairPrerequisite = 'None' | 'AuthRequired' | 'UsageLimit';
 
 /**
  * Names of HumanRepairPrerequisite values in declaration order.
- * @see model/workflow/repair.dt:56
+ * @see model/workflow/repair.dt:57
  */
 export const HumanRepairPrerequisiteValues = ['None', 'AuthRequired', 'UsageLimit'] as const satisfies readonly HumanRepairPrerequisite[];
 
 /**
  * Whether the value is an exact HumanRepairPrerequisite name.
- * @see model/workflow/repair.dt:56
+ * @see model/workflow/repair.dt:57
  */
 export function isHumanRepairPrerequisite(value: unknown): value is HumanRepairPrerequisite {
     return HumanRepairPrerequisiteValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:70 */
+/** @see model/workflow/repair.dt:71 */
 export type ActiveRepairStatus = 'Repairing' | 'Investigating';
 
 /**
  * Names of ActiveRepairStatus values in declaration order.
- * @see model/workflow/repair.dt:70
+ * @see model/workflow/repair.dt:71
  */
 export const ActiveRepairStatusValues = ['Repairing', 'Investigating'] as const satisfies readonly ActiveRepairStatus[];
 
 /**
  * Whether the value is an exact ActiveRepairStatus name.
- * @see model/workflow/repair.dt:70
+ * @see model/workflow/repair.dt:71
  */
 export function isActiveRepairStatus(value: unknown): value is ActiveRepairStatus {
     return ActiveRepairStatusValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:74 */
+/** @see model/workflow/repair.dt:75 */
 export type RepairSettlementHold = 'NoHold' | 'Recoverable' | 'Diagnosable' | 'LeavesConductor';
 
 /**
  * Names of RepairSettlementHold values in declaration order.
- * @see model/workflow/repair.dt:74
+ * @see model/workflow/repair.dt:75
  */
 export const RepairSettlementHoldValues = ['NoHold', 'Recoverable', 'Diagnosable', 'LeavesConductor'] as const satisfies readonly RepairSettlementHold[];
 
 /**
  * Whether the value is an exact RepairSettlementHold name.
- * @see model/workflow/repair.dt:74
+ * @see model/workflow/repair.dt:75
  */
 export function isRepairSettlementHold(value: unknown): value is RepairSettlementHold {
     return RepairSettlementHoldValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:75 */
+/** @see model/workflow/repair.dt:76 */
 export type RepairSettlement = 'Unsettled' | 'Fixed' | 'Superseded' | 'ActionFailed';
 
 /**
  * Names of RepairSettlement values in declaration order.
- * @see model/workflow/repair.dt:75
+ * @see model/workflow/repair.dt:76
  */
 export const RepairSettlementValues = ['Unsettled', 'Fixed', 'Superseded', 'ActionFailed'] as const satisfies readonly RepairSettlement[];
 
 /**
  * Whether the value is an exact RepairSettlement name.
- * @see model/workflow/repair.dt:75
+ * @see model/workflow/repair.dt:76
  */
 export function isRepairSettlement(value: unknown): value is RepairSettlement {
     return RepairSettlementValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:77 */
+/** @see model/workflow/repair.dt:78 */
 export interface RepairSettlementInput {
     readonly status: ActiveRepairStatus;
     readonly restartWorkplace: boolean;
@@ -2034,7 +2034,7 @@ export interface RepairSettlementInput {
 
 /**
  * Whether two RepairSettlementInput values are equal: by all their fields (ADR 0016).
- * @see model/workflow/repair.dt:77
+ * @see model/workflow/repair.dt:78
  */
 export function equalRepairSettlementInput(a: RepairSettlementInput, b: RepairSettlementInput): boolean {
     if (a === b) return true;
@@ -16176,7 +16176,7 @@ export function repairStageProgressed(previous: string, next: string): boolean {
 
 /**
  * @returns hold == "stalled" ? HostRepairCause.Stalled : hold == "environment" || hold == "check-command-not-found" || hold == "env-build-failed" || hold == "env-fetch-failed" || hold == "env-missing" ? HostRepairCause.Environment : hold == "flaky" ? HostRepairCause.Flaky : hold == "infrastructure" || hold == "actor-unavailable" || hold == "attempt-open-failed" || hold == "base-import-failed" || hold == "host-error" || hold == "mount-busy" || hold == "timed-out" || hold == "verification-infrastructure" ? HostRepairCause.Infrastructure : HostRepairCause.None
- * @see model/workflow/repair.dt:37
+ * @see model/workflow/repair.dt:38
  */
 export function hostRepairCause(hold: string | undefined): HostRepairCause {
     return ((sameOptional(hold, 'stalled', ($37: string, $38: string) => $37 === $38)) ? 'Stalled' : ((((((sameOptional(hold, 'environment', ($39: string, $40: string) => $39 === $40)) || (sameOptional(hold, 'check-command-not-found', ($41: string, $42: string) => $41 === $42))) || (sameOptional(hold, 'env-build-failed', ($43: string, $44: string) => $43 === $44))) || (sameOptional(hold, 'env-fetch-failed', ($45: string, $46: string) => $45 === $46))) || (sameOptional(hold, 'env-missing', ($47: string, $48: string) => $47 === $48))) ? 'Environment' : ((sameOptional(hold, 'flaky', ($49: string, $50: string) => $49 === $50)) ? 'Flaky' : (((((((((sameOptional(hold, 'infrastructure', ($51: string, $52: string) => $51 === $52)) || (sameOptional(hold, 'actor-unavailable', ($53: string, $54: string) => $53 === $54))) || (sameOptional(hold, 'attempt-open-failed', ($55: string, $56: string) => $55 === $56))) || (sameOptional(hold, 'base-import-failed', ($57: string, $58: string) => $57 === $58))) || (sameOptional(hold, 'host-error', ($59: string, $60: string) => $59 === $60))) || (sameOptional(hold, 'mount-busy', ($61: string, $62: string) => $61 === $62))) || (sameOptional(hold, 'timed-out', ($63: string, $64: string) => $63 === $64))) || (sameOptional(hold, 'verification-infrastructure', ($65: string, $66: string) => $65 === $66))) ? 'Infrastructure' : 'None'))));
@@ -16184,7 +16184,7 @@ export function hostRepairCause(hold: string | undefined): HostRepairCause {
 
 /**
  * @returns code == "auth-required" || code == "authentication-failed" || code == "codex-auth" || code == "siwc-missing" || code == "siwc-rejected" ? HumanRepairPrerequisite.AuthRequired : code == "usage-limit" || code == "rate-limited" ? HumanRepairPrerequisite.UsageLimit : HumanRepairPrerequisite.None
- * @see model/workflow/repair.dt:59
+ * @see model/workflow/repair.dt:60
  */
 export function humanRepairPrerequisite(code: string | undefined): HumanRepairPrerequisite {
     return ((((((sameOptional(code, 'auth-required', ($67: string, $68: string) => $67 === $68)) || (sameOptional(code, 'authentication-failed', ($69: string, $70: string) => $69 === $70))) || (sameOptional(code, 'codex-auth', ($71: string, $72: string) => $71 === $72))) || (sameOptional(code, 'siwc-missing', ($73: string, $74: string) => $73 === $74))) || (sameOptional(code, 'siwc-rejected', ($75: string, $76: string) => $75 === $76))) ? 'AuthRequired' : (((sameOptional(code, 'usage-limit', ($77: string, $78: string) => $77 === $78)) || (sameOptional(code, 'rate-limited', ($79: string, $80: string) => $79 === $80))) ? 'UsageLimit' : 'None'));
@@ -16192,7 +16192,7 @@ export function humanRepairPrerequisite(code: string | undefined): HumanRepairPr
 
 /**
  * @returns input.operatorResume || input.nextStage == "withdrawn" || input.withdrawPending ? RepairSettlement.Superseded : input.status == ActiveRepairStatus.Repairing && !input.restartWorkplace && input.hold == RepairSettlementHold.Diagnosable ? RepairSettlement.ActionFailed : input.status == ActiveRepairStatus.Repairing && input.nextStage != input.previousStage && input.hold == RepairSettlementHold.NoHold ? (repairStageProgressed(input.previousStage, input.nextStage) ? RepairSettlement.Fixed : RepairSettlement.Superseded) : input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.LeavesConductor ? RepairSettlement.Superseded : RepairSettlement.Unsettled
- * @see model/workflow/repair.dt:96
+ * @see model/workflow/repair.dt:97
  */
 export function repairSettlement(input: RepairSettlementInput): RepairSettlement {
     return (((input.operatorResume || (input.nextStage === 'withdrawn')) || input.withdrawPending) ? 'Superseded' : ((((input.status === 'Repairing') && !(input.restartWorkplace)) && (input.hold === 'Diagnosable')) ? 'ActionFailed' : ((((input.status === 'Repairing') && !(input.nextStage === input.previousStage)) && (input.hold === 'NoHold')) ? (repairStageProgressed(input.previousStage, input.nextStage) ? 'Fixed' : 'Superseded') : (((input.status === 'Investigating') || (input.hold === 'LeavesConductor')) ? 'Superseded' : 'Unsettled'))));

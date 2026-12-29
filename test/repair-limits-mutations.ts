@@ -162,7 +162,8 @@ const settlementRules: RuleMutation[] = [
   ]),
 ];
 
-const repairCauseTest = "repair causes and prerequisites match e4539d97";
+const repairCauseTest =
+  "repair causes and prerequisites match declared mappings";
 const repairCauseRules: RuleMutation[] = [
   ...[
     "stalled",
@@ -306,6 +307,27 @@ const settlementWiring = (
 
 const wiring: WiringMutation[] = [
   ...settlementWiring,
+  [
+    "src/local-orchestrator/repair-store.ts",
+    "hostRepairCause",
+    "hostRepairCauseCodes[modelHostRepairCause(hold ?? undefined)]",
+    "hostRepairCauseCodes.Stalled",
+    repairCauseTest,
+  ],
+  [
+    "src/local-orchestrator/repair-store.ts",
+    "hostRepairCause",
+    "hold ?? undefined",
+    "hold?.trim() ?? undefined",
+    repairCauseTest,
+  ],
+  [
+    "src/local-orchestrator/repair-store.ts",
+    "humanRepairPrerequisite",
+    "modelHumanRepairPrerequisite(code)",
+    'modelHumanRepairPrerequisite(code?.toLowerCase() ?? "")',
+    repairCauseTest,
+  ],
   [
     "src/local-orchestrator/investigator.ts",
     "repairActionKinds",
@@ -768,6 +790,7 @@ function run(pattern: string, label: string, index?: number) {
       pattern,
       "test/investigator-holds.test.ts",
       "test/repair-cause-equivalence.test.ts",
+      "test/repair-cause-mappings.test.ts",
       "test/conductor-runtime.test.ts",
       "test/local-orchestrator-operator-read.test.ts",
       "test/local-orchestrator-cli.test.ts",
@@ -794,6 +817,7 @@ if (import.meta.main) {
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
   let detectedRepairCauseRules = 0;
+  let detectedRepairCauseWiring = 0;
   let detectedSettlementRules = 0;
   let detectedSettlementWiring = 0;
   for (const [
@@ -810,7 +834,12 @@ if (import.meta.main) {
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;
-      if (pattern === repairCauseTest) detectedRepairCauseRules++;
+      if (pattern === repairCauseTest && path === model) {
+        detectedRepairCauseRules++;
+      }
+      if (pattern === repairCauseTest && path === store) {
+        detectedRepairCauseWiring++;
+      }
       if (pattern.startsWith(settlementTest)) {
         if (path === model) detectedSettlementRules++;
         else detectedSettlementWiring++;
@@ -828,6 +857,9 @@ if (import.meta.main) {
   );
   console.log(
     `等価テストで検出した修復原因・人の前提条件の変異: ${detectedRepairCauseRules}/${repairCauseRules.length}`,
+  );
+  console.log(
+    `独立テストで検出した対応表ラッパーの変異: ${detectedRepairCauseWiring}/3`,
   );
   assert.equal(detected, mutations.length);
 } else {

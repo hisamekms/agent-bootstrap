@@ -34,6 +34,7 @@ context Workflow {
   enum HostRepairCause { None Stalled Environment Flaky Infrastructure }
 
   // 保留コードと修復クラスは完全一致で判定する。未登録の保存値は修復原因にしない。
+  // 修復クラスを追加するときは src/local-orchestrator/investigator.ts の repairClasses も更新する。
   function hostRepairCause(hold: String?): HostRepairCause {
     hold == "stalled" ? HostRepairCause.Stalled :
     hold == "environment" ||
