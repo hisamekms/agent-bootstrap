@@ -135,8 +135,20 @@ type PriorHolds =
       };
     };
 
+export type InvestigatorStopFacts =
+  | Pick<Extract<StopReason, { kind: "budget-exhausted" }>, "kind" | "code">
+  | {
+      readonly kind: "human-only";
+      readonly code: string;
+      readonly diagnosable?: boolean;
+    }
+  | {
+      readonly kind: "boundary-violation" | "scope-recovery" | "recoverable";
+      readonly code: string;
+    };
+
 export interface DiagnosisState {
-  readonly stop?: StopReason;
+  readonly stop?: InvestigatorStopFacts;
   readonly taskBudgetExhausted: boolean;
   readonly roundTrips: number;
   readonly roundTripLimit: number;
@@ -203,7 +215,9 @@ export function nextConsecutiveReplans(
   return nextDiagnosisReplanCount(count, event === "merged");
 }
 
-function routingStop(stop: StopReason | undefined): InvestigatorStop {
+function routingStop(
+  stop: InvestigatorStopFacts | undefined,
+): InvestigatorStop {
   switch (stop?.kind) {
     case "boundary-violation":
       return { kind: "Boundary" };

@@ -9,7 +9,6 @@ import {
   recoveryAttemptKinds,
   safeTime,
   type RecoveryCause,
-  type StopReason,
   type TaskRecoveryBudget,
   type TaskRecoverySnapshot,
 } from "./stop-reasons.ts";
@@ -18,6 +17,7 @@ import {
   validInvestigatorCause,
   type Diagnosis,
   type DiagnosisDecision,
+  type InvestigatorStopFacts,
 } from "./investigator.ts";
 import { matchesAnswer } from "./policy-answer-schema.ts";
 import type { RepairCause } from "./repair-store.ts";
@@ -354,7 +354,11 @@ export function v2PriorReviewConcern(db: Connection, state: V2Task) {
     );
 }
 
-function validRecordedStop(stop: unknown, hold: string | null, now: number) {
+function validRecordedStop(
+  stop: unknown,
+  hold: string | null,
+  now: number,
+): stop is InvestigatorStopFacts {
   if (!stop || typeof stop !== "object") return false;
   const { code, kind, diagnosable } = stop as Record<string, unknown>;
   if (typeof code !== "string") return false;
@@ -438,7 +442,7 @@ export function heldDiagnosisContext(
     )
     .get(state.taskId, state.revision);
   const savedStop = row
-    ? (JSON.parse(row.data) as { stop?: StopReason }).stop
+    ? (JSON.parse(row.data) as { stop?: unknown }).stop
     : undefined;
   const malformedStop =
     savedStop !== undefined &&

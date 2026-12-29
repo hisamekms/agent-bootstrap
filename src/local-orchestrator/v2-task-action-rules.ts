@@ -3,6 +3,7 @@ import {
   checkHoldCode,
   checkRequestCommitMatches,
   isTaskAction,
+  isTaskActionStage,
   plannerOverturnDecision,
   resumableTaskActionHold,
   runningTaskActionHostCheck,
@@ -17,6 +18,7 @@ import {
   type TaskActionState,
 } from "../generated/domain/Workflow.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
+import type { Stage } from "./conductor.ts";
 import type {
   V2CheckApprovalRequest,
   V2Task,
@@ -42,7 +44,7 @@ function modelTaskAction(action: V2TaskAction) {
   return isTaskAction(value) ? value : undefined;
 }
 
-const modelStages = {
+const modelStages: Readonly<Record<string, unknown>> = {
   plan: "Plan",
   implement: "Implement",
   check: "Check",
@@ -51,12 +53,14 @@ const modelStages = {
   "merge-queue": "MergeQueue",
   done: "Done",
   withdrawn: "Withdrawn",
-} as const satisfies Record<V2Task["stage"], TaskActionStage>;
+} satisfies Record<Stage, TaskActionStage>;
 
-function modelTaskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
-  return typeof stage === "string" && Object.hasOwn(modelStages, stage)
-    ? modelStages[stage]
-    : "Unknown";
+function modelTaskStage(stage: unknown): TaskActionStage {
+  const value =
+    typeof stage === "string" && Object.hasOwn(modelStages, stage)
+      ? modelStages[stage]
+      : undefined;
+  return isTaskActionStage(value) ? value : "Unknown";
 }
 
 type StageAndHold = Pick<V2Task, "stage" | "holdReason">;
@@ -142,7 +146,7 @@ export function v2TaskActionStateError(
 
 export function plannerOverturnError(facts: {
   state: StageAndHold | null;
-  goalStatus: "active" | "done" | "cancelled" | undefined;
+  goalStatus: unknown;
   hostCheck: TaskActionHostCheck;
   goalDiscarding: boolean;
   hasJournalRoom: boolean;
@@ -153,7 +157,7 @@ export function plannerOverturnError(facts: {
   return actionErrors[
     plannerOverturnDecision(
       modelTaskState(facts.state),
-      facts.goalStatus ?? "",
+      typeof facts.goalStatus === "string" ? facts.goalStatus : "",
       hostCheck.present,
       hostCheck.running,
       hostCheck.workflowPresent,

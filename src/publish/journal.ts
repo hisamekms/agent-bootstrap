@@ -1,4 +1,5 @@
 import type {
+  AutoMerge,
   PublishConfig,
   PublishDestination,
   PublishFailure,
@@ -15,7 +16,7 @@ export type PublishMutation =
   | { step: "open-pr" }
   | {
       step: "auto-merge";
-      method: GoalPublishView["autoMerge"];
+      method: AutoMerge;
       head: string;
       revision: number;
     };

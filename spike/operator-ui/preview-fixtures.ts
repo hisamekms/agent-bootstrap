@@ -41,6 +41,7 @@ import { remoteGoalBranch } from "../../src/publish/journal.ts";
 import {
   autoMergeMethods,
   publishDefaults,
+  type AutoMerge,
   type MergeMethod,
 } from "../../src/publish/port.ts";
 import {
@@ -125,7 +126,7 @@ function fixtureGoal(
   ref: string,
   title: string,
   turn: GoalSummary["turn"],
-): GoalDetail {
+): GoalDetail & { publish: { autoMerge: AutoMerge } } {
   const status =
     turn.reason.kind === "merged"
       ? "done"

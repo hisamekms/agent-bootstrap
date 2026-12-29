@@ -1968,7 +1968,7 @@ function taskSummary(
 ) {
   const { id, ref, content, attempts, retries } = task;
   const workflowStage = workflow?.stage;
-  const status = workflowStage ? v2TaskStatus[workflowStage] : task.status;
+  const status = workflowStage ? v2TaskStatus[workflowStage]! : task.status;
   const timing = timings.get(id);
   const stage =
     workflowStage === "check" || workflowStage === "ai-review"
@@ -2058,7 +2058,7 @@ function taskSummary(
   };
 }
 
-const v2TaskStatus = {
+const v2TaskStatus: Readonly<Record<string, Task["status"]>> = {
   plan: "running",
   implement: "running",
   check: "running",

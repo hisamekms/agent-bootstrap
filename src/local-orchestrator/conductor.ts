@@ -21,8 +21,8 @@ export const executorVmNotStarted = "executor-vm-not-started";
 
 export function classifyConductorHold(
   hold: string | null,
-  stage: Stage,
-  from: Stage | null,
+  stage: string,
+  from: string | null,
   now: number,
 ) {
   if (hold) return classifyStop({ code: hold }, now);
@@ -168,16 +168,17 @@ function decideEvent(
 }
 
 type TaskFlowSnapshot = {
-  stage: Stage;
+  stage: string;
   roundTrips: number;
   holdReason?: string | null;
 };
 
 function restoreTaskDecisionFlow(state: TaskFlowSnapshot) {
-  if (!stages.includes(state.stage)) return null;
+  const stage = stages.find((known) => known === state.stage);
+  if (stage === undefined) return null;
   return Workflow.restoreTaskFlow({
     id: decisionId,
-    state: toModelStage[state.stage],
+    state: toModelStage[stage],
     roundTrips: state.roundTrips,
     hold: state.holdReason ?? "",
   });

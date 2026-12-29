@@ -1,8 +1,4 @@
-import {
-  isTaskMergeMethod,
-  type AutoMerge,
-  type PublishConfig,
-} from "../publish/port.ts";
+import { isTaskMergeMethod, type PublishConfig } from "../publish/port.ts";
 import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
 import type {
@@ -27,7 +23,7 @@ type OperatorViewFacts<Hold extends string> = {
   state: V2Task & { holdReason: Hold | null };
   includeMergeReview: boolean;
   configuredMergeMethod: PublishConfig["mergeMethod"];
-  goalMergeMethod: AutoMerge | undefined;
+  goalMergeMethod: string | undefined;
   mergedObservation: ReturnType<typeof v2HeldMerge>;
   checkApproval: ReturnType<typeof v2CheckApprovalRequest>;
   recoveryWait: ReturnType<typeof v2RecoveryWait>;

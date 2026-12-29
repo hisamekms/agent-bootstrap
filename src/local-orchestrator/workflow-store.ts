@@ -1080,7 +1080,7 @@ export function finishCheckRun(
 }
 
 export interface TaskStageFields {
-  stage: Stage;
+  stage: string;
   holdReason: string | null;
   branch: string | null;
   baseMainCommit: string | null;
@@ -1201,7 +1201,7 @@ export function appendStageRecordRejection(
 export type V2TaskChange = {
   [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined;
 } & {
-  stage: Stage;
+  stage: string;
   reason: string;
   recoveryWait?: RecoveryWait;
   stop?: StopReason;
@@ -1992,7 +1992,9 @@ export function v2CheckApprovalLineage(
   );
   let rebased = false;
   for (const { data } of transitions) {
-    const event = JSON.parse(data);
+    const event = JSON.parse(data) as Partial<
+      Record<"base" | "candidate" | "attempt" | "reason" | "to", unknown>
+    > | null;
     const next = modelCheckApprovalAnchor(
       event?.base,
       event?.candidate,
@@ -3024,7 +3026,7 @@ export function beginV2Stage(
 
 function auditStage(
   audit: WorkflowAudit,
-  from: Stage | null,
+  from: string | null,
   task: V2Task,
   reason: string,
   recoveryWait?: RecoveryWait,
@@ -3354,7 +3356,7 @@ export function transitionV2Task(
       taskId,
       status,
     );
-    if (terminalStages.includes(stage)) {
+    if (terminalStages.some((terminal) => terminal === stage)) {
       appendTerminalTaskNotes(db, audit, task.goalId, taskId);
       finalizeV2GoalDiscard(db, audit, task.goalId);
     }

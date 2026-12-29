@@ -38,7 +38,7 @@ export interface GoalPublishView extends PublishPrFacts {
   base?: string;
   mergeMethod?: MergeMethod;
   checks?: PublishChecks;
-  autoMerge: AutoMerge;
+  autoMerge: string;
   autoMergeSource: "goal" | "project";
   autoMergeEnabled?: Exclude<AutoMerge, "off">;
   lastCheckedAt?: string;

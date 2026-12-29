@@ -579,7 +579,7 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
     )
     .all();
   const exhausted = db
-    .query<{ taskId: string; action: RepairAction }>(
+    .query<{ taskId: string; action: unknown }>(
       `SELECT t.id AS taskId, json_extract(e.data, '$.action') AS action ${latest}
        AND g.status = 'active' AND s.hold_reason IS NOT NULL
        AND CASE WHEN ${currentFailure} THEN

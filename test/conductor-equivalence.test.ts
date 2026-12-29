@@ -207,8 +207,8 @@ for (const restartImplementation of flags) {
 }
 
 function resultOf(
-  decision: typeof decide,
-  ...input: Parameters<typeof decide>
+  decision: typeof decideBeforeMigration,
+  ...input: Parameters<typeof decideBeforeMigration>
 ) {
   try {
     return { returned: decision(...input) };

@@ -55,8 +55,8 @@ import {
   modelGoalStatus,
   restoreGoalLifecycle,
   storedGoalStatus,
-  type StoredGoalStatus,
   validateStoredGoalStatus,
+  type StoredGoalStatus,
 } from "./goal-status.ts";
 import {
   defaultReviewAutoMerge,
@@ -1568,7 +1568,7 @@ type RegisteredRow = {
   createdAt: string;
 };
 type GoalRow = RegisteredRow & {
-  status: StoredGoalStatus;
+  status: string;
   planningCommit: string | null;
   baseCommit: string | null;
 };
@@ -1576,7 +1576,7 @@ type RegisteredGoalDependency = Readonly<{
   id: string;
   ref: string;
   title: string;
-  status: GoalRow["status"];
+  status: StoredGoalStatus;
   released: boolean;
 }>;
 export type GoalDependency =
@@ -13114,7 +13114,7 @@ ${result.tail}`,
   goalAutoMerge(id: string) {
     return this.#read(() => {
       const row = this.#db
-        .query<{ kind: string; method: AutoMerge | null; revision: number }>(
+        .query<{ kind: string; method: string | null; revision: number }>(
           `SELECT kind, json_extract(data, '$.autoMerge') AS method, rowid AS revision
          FROM events WHERE subject_id = ?1 AND subject_kind = 'goal'
          AND ((kind = 'goal.auto-merge-set' AND (?2 = 0 OR json_extract(data, '$.workflow') = 'v2'))
@@ -15961,7 +15961,7 @@ ${result.tail}`,
   }
 
   listGoals(
-    status: GoalRow["status"] | "discarding" | null = null,
+    status: StoredGoalStatus | "discarding" | null = null,
     limit = -1,
     operatorStatus = false,
     currentOnly = false,

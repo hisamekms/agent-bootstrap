@@ -2,6 +2,7 @@ import type {
   PlannerAnswerHistory,
   PlannerAnswerHistoryEntry,
 } from "../../local-orchestrator/executor-question.ts";
+import type { Stage } from "../../local-orchestrator/conductor.ts";
 import { updateAppBadge } from "./app-badge.ts";
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
@@ -5281,7 +5282,10 @@ const checkState = {
   unknown: ["circle", "チェックの状態は不明"],
 } as const satisfies Record<PublishChecks, readonly [string, string]>;
 
-const autoMergeLabels = {
+const autoMergeLabels: Readonly<
+  Record<string, string | undefined> &
+    Record<(typeof autoMergeMethods)[number], string>
+> = {
   off: "オフ",
   squash: "スカッシュ",
   merge: "マージコミット",
@@ -5565,7 +5569,9 @@ export function goalProgress(goal: GoalSummary) {
   return group("span", "goal-metrics", summary, ...shortEta(goal.estimate));
 }
 
-const workflowStageLabels = {
+const workflowStageLabels: Readonly<
+  Record<string, string | undefined> & Record<Stage, string>
+> = {
   plan: "計画",
   implement: "実装",
   check: "検証",
@@ -5574,7 +5580,7 @@ const workflowStageLabels = {
   "merge-queue": "マージ",
   done: "完了",
   withdrawn: "取り下げ済み",
-} satisfies Record<NonNullable<TaskSummary["workflowStage"]>, string>;
+};
 
 function taskFlowNote(
   task: TaskSummary,
@@ -5621,7 +5627,8 @@ function taskFlowNote(
       return needsDecision ? "GitHub での人のマージ待ち" : "マージの準備中";
     if (workflowStage === "human-review")
       return needsDecision ? "人のレビュー待ち" : "PR を準備中";
-    if (workflowStage === "done" || workflowStage === "withdrawn") return label;
+    if (workflowStage === "done" || workflowStage === "withdrawn")
+      return workflowStageLabels[workflowStage];
     if (task.retries > 0) return `再試行 ${task.retries}回目`;
     return run ? runningState(run) : `${label}中`;
   }
