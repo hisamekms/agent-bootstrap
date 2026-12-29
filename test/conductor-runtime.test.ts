@@ -59,6 +59,7 @@ import {
 } from "../src/local-orchestrator/stall-detection.ts";
 import type { Diagnosis } from "../src/local-orchestrator/investigator.ts";
 import {
+  hasRepairAttemptsRemaining,
   latestRepair,
   recordRepair,
 } from "../src/local-orchestrator/repair-store.ts";
@@ -13982,7 +13983,29 @@ for (const { label, stored, previousRevision } of storedRepairFailures) {
   });
 }
 
-for (const { label, data } of [
+function insertMalformedRepair(
+  f: InvestigatorFixture,
+  taskId: string,
+  data: string,
+) {
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+         VALUES ('fixture-repair-state', ?, 'task.repair-state', 'task', ?, ?)`,
+      ).run(at, taskId, data);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+}
+
+const malformedRepairCases: {
+  label: string;
+  data: (revision: number) => string;
+  prior?: "first" | "last";
+}[] = [
   ...["constructor", { a: 1 }, 0, null].map((cause) => ({
     label: `cause (${JSON.stringify(cause)})`,
     data: (revision: number) =>
@@ -13995,9 +14018,27 @@ for (const { label, data } of [
       }),
   })),
   { label: "JSON", data: () => "{" },
-]) {
-  test(`Investigator rejects malformed repair-state ${label} and repairs another Task in the same tick`, async () => {
+  { label: "null", data: () => "null" },
+  { label: "array", data: () => "[]" },
+  { label: "string", data: () => '"x"' },
+  ...["weird", "malformed"].map((status) => ({
+    label: `status ${status}`,
+    data: (revision: number) => JSON.stringify({ revision, status }),
+  })),
+  {
+    label: "string revision",
+    data: (revision: number) =>
+      JSON.stringify({ revision: String(revision), status: "fixed" }),
+  },
+  { label: "prior JSON (first)", data: () => "{", prior: "first" },
+  { label: "prior JSON (last)", data: () => "{", prior: "last" },
+];
+for (const { label, data, prior } of malformedRepairCases) {
+  test(`Investigator rejects malformed repair-state ${label} and repairs another Task in the same tick`, async (t) => {
     const investigated: string[] = [];
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    t.after(() => t.mock.timers.reset());
     using f = fixture({
       goalConcurrency: 2,
       investigator: {
@@ -14008,19 +14049,27 @@ for (const { label, data } of [
       },
     });
     const sibling = secondInvestigatorTask(f);
+    if (prior === "last") {
+      holdForDiagnosis(f, "host-error", sibling);
+      t.mock.timers.setTime(now + 1000);
+    }
     const held = holdForDiagnosis(f);
-    holdForDiagnosis(f, "host-error", sibling);
-    f.store.workflowWrite((db) => {
-      db.exec("PRAGMA ignore_check_constraints = ON");
-      try {
-        db.query(
-          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
-           VALUES ('fixture-repair-state', ?, 'task.repair-state', 'task', ?, ?)`,
-        ).run(at, f.taskId, data(held.revision));
-      } finally {
-        db.exec("PRAGMA ignore_check_constraints = OFF");
-      }
-    });
+    if (prior !== "last") {
+      t.mock.timers.setTime(now + 1000);
+      holdForDiagnosis(f, "host-error", sibling);
+    }
+    const siblingUpdatedAt = f.store.v2Task(sibling)!.updatedAt;
+    assert.ok(
+      prior === "last"
+        ? siblingUpdatedAt < held.updatedAt
+        : held.updatedAt < siblingUpdatedAt,
+    );
+    insertMalformedRepair(f, f.taskId, data(held.revision));
+    if (prior) {
+      f.store.workflowWrite((_db, audit) =>
+        recordRepair(audit, held, "infrastructure", { status: "fixed" }),
+      );
+    }
 
     await assert.doesNotReject(async () => {
       assert.equal(await f.conductor().tick(), true);
@@ -14046,6 +14095,102 @@ for (const { label, data } of [
           weight === "action",
       ),
     );
+    if (prior)
+      assert.doesNotThrow(() => {
+        assert.equal(
+          f.store.workflowRead((db) =>
+            hasRepairAttemptsRemaining(db, f.taskId),
+          ),
+          false,
+        );
+      });
+  });
+}
+
+for (const repair of [
+  { status: "investigating" },
+  { status: "repairing", action: "retry-stage" },
+  { status: "fixed" },
+  { status: "failed", reason: "repair-action-failed" },
+] as const) {
+  test(`Investigator repairs through valid prior repair-state records with latest status ${repair.status}`, async () => {
+    const investigated: string[] = [];
+    using f = fixture({
+      investigator: {
+        async investigate({ taskId }) {
+          investigated.push(taskId);
+          return diagnose("retry-stage", "infrastructure");
+        },
+      },
+    });
+    const held = holdForDiagnosis(f, "host-error");
+    f.store.workflowWrite((_db, audit) => {
+      const prior = { ...held, revision: held.revision - 1 };
+      recordRepair(audit, prior, "infrastructure", { status: "investigating" });
+      recordRepair(audit, prior, "infrastructure", repair);
+    });
+    assert.equal(await f.conductor().tick(), true);
+    assert.deepEqual(investigated, [f.taskId]);
+    assert.equal(f.stage().holdReason, null);
+    assert.equal(routing(f)?.action, "retry-stage");
+    assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), []);
+  });
+}
+
+for (const corruption of ["latest JSON", "prior JSON", "string revision"]) {
+  test(`operatorNow withholds corrupt repair-state (${corruption}) and lists other Goals and Tasks`, () => {
+    using f = fixture({});
+    const otherGoal = registerFixtureGoal(f, "Goal with valid repair records");
+    const otherTask = registerFixtureTask(f, otherGoal, "Task with a repair");
+    const held = holdForDiagnosis(f, "repair-failed");
+    const otherHeld = holdForDiagnosis(f, "repair-failed", otherTask);
+    insertMalformedRepair(
+      f,
+      f.taskId,
+      corruption === "string revision"
+        ? JSON.stringify({
+            revision: String(held.revision),
+            status: "failed",
+            reason: "corrupt-revision",
+          })
+        : "{",
+    );
+    f.store.workflowWrite((_db, audit) => {
+      if (corruption === "prior JSON")
+        recordRepair(audit, held, "infrastructure", {
+          status: "failed",
+          reason: "corrupt-history",
+          action: "resume-task",
+        });
+      recordRepair(audit, otherHeld, "infrastructure", {
+        status: "failed",
+        reason: "valid-failure",
+        action: "retry-stage",
+      });
+    });
+    assert.doesNotThrow(() => {
+      const view = operatorNow({ store: f.store, target: "fixture" });
+      assert.equal(view.repairCount, 2);
+      assert.deepEqual(
+        view.repairs.map(({ taskId, status }) => [taskId, status]),
+        [
+          [otherTask, "failed"],
+          [f.taskId, "withheld"],
+        ],
+      );
+      assert.deepEqual(view.repairBanner?.failures, [
+        { reason: "valid-failure", count: 1 },
+      ]);
+      for (const [goalId, taskId] of [
+        [f.goalId, f.taskId],
+        [otherGoal, otherTask],
+      ])
+        assert.ok(
+          view.goals.entries
+            .find(({ id }) => id === goalId)
+            ?.tasks.some(({ id }) => id === taskId),
+        );
+    });
   });
 }
 

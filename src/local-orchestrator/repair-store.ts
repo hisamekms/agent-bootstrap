@@ -323,37 +323,71 @@ export function recordRepair(
   });
 }
 
+function parseRepairRecord(data: string): RepairRecord | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return null;
+  const { revision, status } = value as Record<string, unknown>;
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0
+  )
+    return null;
+  if (
+    status !== "investigating" &&
+    status !== "repairing" &&
+    status !== "fixed" &&
+    status !== "failed"
+  )
+    return null;
+  return value as RepairRecord;
+}
+
+const malformedPriorRepair = `EXISTS (
+  SELECT 1 FROM events prior WHERE prior.subject_kind = 'task'
+    AND prior.subject_id = e.subject_id AND prior.kind = 'task.repair-state'
+    AND prior.rowid < e.rowid AND NOT json_valid(prior.data)
+)`;
+
+// null marks an unreadable repair record. undefined means no repair was recorded.
 export function latestRepair(
   db: Connection,
   taskId: string,
-): RepairRecord | { status: "malformed" } | undefined {
+): RepairRecord | null | undefined {
   const row = db
-    .query<{ data: string }>(
-      `SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
-      AND kind = 'task.repair-state' ORDER BY rowid DESC LIMIT 1`,
+    .query<{ data: string; malformedHistory: number }>(
+      `SELECT e.data, ${malformedPriorRepair} AS malformedHistory FROM events e
+      WHERE e.subject_kind = 'task' AND e.subject_id = ?
+      AND e.kind = 'task.repair-state' ORDER BY e.rowid DESC LIMIT 1`,
     )
     .get(taskId);
   if (!row) return;
-  try {
-    return JSON.parse(row.data) as RepairRecord;
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return { status: "malformed" };
-  }
+  if (row.malformedHistory) return null;
+  return parseRepairRecord(row.data);
 }
 
 export function repairAttempts(db: Connection, taskId: string) {
   return db
-    .query<{ count: number }>(
-      `SELECT count(*) AS count FROM events WHERE subject_kind = 'task'
-     AND subject_id = ? AND kind = 'task.repair-state'
-     AND json_extract(data, '$.status') = 'investigating'`,
+    .query<{ count: number | null }>(
+      `SELECT CASE WHEN min(json_valid(data)) = 0 THEN NULL ELSE
+        count(*) FILTER (WHERE CASE WHEN json_valid(data) THEN
+          json_extract(data, '$.status') = 'investigating' END)
+      END AS count FROM events WHERE subject_kind = 'task'
+        AND subject_id = ? AND kind = 'task.repair-state'`,
     )
     .get(taskId)!.count;
 }
 
 export function hasRepairAttemptsRemaining(db: Connection, taskId: string) {
-  return repairAttempts(db, taskId) < maxTaskRepairs();
+  const attempts = repairAttempts(db, taskId);
+  return attempts !== null && attempts < maxTaskRepairs();
 }
 
 // A restart was authorized at the previous revision. Only actual Task
@@ -455,13 +489,21 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
     )
     .get(JSON.stringify([...stalledTaskIds]))!.count;
   const repairs = db
-    .query<{ taskId: string; taskRef: string; at: string; data: string }>(
-      `SELECT t.id AS taskId, t.ref AS taskRef, e.at, e.data ${latest}
+    .query<{
+      taskId: string;
+      taskRef: string;
+      at: string;
+      data: string;
+      malformedHistory: number;
+    }>(
+      `SELECT t.id AS taskId, t.ref AS taskRef, e.at, e.data,
+        ${malformedPriorRepair} AS malformedHistory ${latest}
      ORDER BY e.rowid DESC LIMIT 100`,
     )
     .all()
-    .map(({ data, ...row }) => {
-      const repair = JSON.parse(data) as RepairRecord;
+    .map(({ data, malformedHistory, ...row }) => {
+      const repair = malformedHistory ? null : parseRepairRecord(data);
+      if (repair === null) return { ...row, status: "withheld" as const };
       if (repair.status !== "failed") return { ...row, ...repair };
       const { draft, ...failure } = repair;
       return {
@@ -470,12 +512,15 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
         ...(draft && { draftRecorded: true as const }),
       };
     });
+  const currentFailure = `CASE WHEN json_valid(e.data) AND NOT ${malformedPriorRepair} THEN
+    json_type(e.data, '$.revision') IN ('integer', 'real')
+    AND json_extract(e.data, '$.revision') = s.revision
+    AND json_extract(e.data, '$.status') = 'failed' END`;
   const failures = db
     .query<{ reason: string; count: number }>(
       `SELECT json_extract(e.data, '$.reason') AS reason, count(*) AS count ${latest}
        AND g.status = 'active' AND s.hold_reason = 'repair-failed'
-       AND json_extract(e.data, '$.revision') = s.revision
-       AND json_extract(e.data, '$.status') = 'failed'
+       AND ${currentFailure}
      GROUP BY reason ORDER BY count DESC, reason LIMIT 20`,
     )
     .all();
@@ -483,9 +528,8 @@ export function readRepairs(db: Connection, stalledTaskIds: Iterable<string>) {
     .query<{ taskId: string; action: RepairAction }>(
       `SELECT t.id AS taskId, json_extract(e.data, '$.action') AS action ${latest}
        AND g.status = 'active' AND s.hold_reason IS NOT NULL
-       AND json_extract(e.data, '$.revision') = s.revision
-       AND json_extract(e.data, '$.status') = 'failed'
-       AND json_extract(e.data, '$.action') IS NOT NULL`,
+       AND CASE WHEN ${currentFailure} THEN
+         json_extract(e.data, '$.action') IS NOT NULL END`,
     )
     .all();
   const actionFailures = repairActions.flatMap((action) => {

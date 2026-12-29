@@ -24,6 +24,9 @@ const resumeLimitTest = "Repair stops repeated failures of resume-task";
 const stageTest = "investigator repair stage: ";
 const stageCheck = "isRepairableStage(state.stage)";
 const runnableStages = ["plan", "implement", "check", "ai-review"];
+const malformedRepairTest = "Investigator rejects malformed repair-state";
+const priorRepairTest = malformedRepairTest + " prior JSON";
+const withheldRepairTest = "operatorNow withholds corrupt repair-state";
 
 type RuleMutation = readonly [
   name: string,
@@ -159,9 +162,100 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
   [
     runtime,
     "tickInvestigator",
-    'if (lastRepair?.status === "malformed")',
+    "if (lastRepair === null)",
     "if (false)",
-    "Investigator rejects malformed repair-state JSON",
+    malformedRepairTest + " JSON",
+  ],
+  [
+    store,
+    "latestRepair",
+    "if (row.malformedHistory) return null;",
+    "",
+    priorRepairTest,
+  ],
+  [
+    store,
+    "repairAttempts",
+    "CASE WHEN min(json_valid(data)) = 0 THEN NULL ELSE",
+    "CASE WHEN false THEN NULL ELSE",
+    priorRepairTest,
+  ],
+  [
+    store,
+    "repairAttempts",
+    "CASE WHEN json_valid(data) THEN\n          json_extract(data, '$.status') = 'investigating' END",
+    "json_extract(data, '$.status') = 'investigating'",
+    priorRepairTest,
+  ],
+  [
+    store,
+    "hasRepairAttemptsRemaining",
+    "attempts !== null && ",
+    "",
+    priorRepairTest,
+  ],
+  [
+    store,
+    "parseRepairRecord",
+    "if (!(error instanceof SyntaxError)) throw error;",
+    "throw error;",
+    malformedRepairTest + " JSON",
+  ],
+  [
+    store,
+    "parseRepairRecord",
+    'if (value === null || typeof value !== "object" || Array.isArray(value))',
+    "if (false)",
+    malformedRepairTest + " null",
+  ],
+  [
+    store,
+    "parseRepairRecord",
+    'typeof revision !== "number" ||\n    !Number.isSafeInteger(revision) ||\n    revision < 0',
+    "false",
+    malformedRepairTest + " string revision",
+  ],
+  [
+    store,
+    "parseRepairRecord",
+    'status !== "investigating" &&\n    status !== "repairing" &&\n    status !== "fixed" &&\n    status !== "failed"',
+    "false",
+    malformedRepairTest + " status",
+  ],
+  [
+    store,
+    "readRepairs",
+    'if (repair === null) return { ...row, status: "withheld" as const };',
+    "",
+    withheldRepairTest,
+  ],
+  [
+    store,
+    "readRepairs",
+    "malformedHistory ? null : parseRepairRecord(data)",
+    "parseRepairRecord(data)",
+    withheldRepairTest,
+  ],
+  [
+    store,
+    "readRepairs",
+    "json_valid(e.data) AND NOT ${malformedPriorRepair}",
+    "NOT ${malformedPriorRepair}",
+    withheldRepairTest,
+  ],
+  [
+    store,
+    "readRepairs",
+    " AND NOT ${malformedPriorRepair}",
+    "",
+    withheldRepairTest,
+  ],
+  [
+    store,
+    "readRepairs",
+    "json_type(e.data, '$.revision') IN ('integer', 'real')",
+    "1",
+    withheldRepairTest,
   ],
   [
     runtime,

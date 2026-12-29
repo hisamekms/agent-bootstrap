@@ -791,7 +791,7 @@ export async function tickInvestigator(
           return [];
         }
         const lastRepair = latestRepair(db, taskId);
-        if (lastRepair?.status === "malformed") {
+        if (lastRepair === null) {
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
