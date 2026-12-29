@@ -264,9 +264,10 @@ export function interruptConductorVmWait(
   const last = db
     .query<{ kind: string; data: string }>(
       `SELECT kind, json_remove(data, '$.overtakenBy') AS data FROM events
-     WHERE subject_kind = ? AND subject_id = ? AND json_extract(data, '$.executionId') = ?
-       AND kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
-                    'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')
+     WHERE subject_kind = ? AND subject_id = ?
+       AND CASE WHEN kind IN ('conductor.vm-slot-waiting', 'conductor.vm-slot-overtaken',
+                              'conductor.vm-slot-acquired', 'conductor.vm-slot-wait-ended')
+         THEN json_extract(data, '$.executionId') = ? END
      ORDER BY rowid DESC LIMIT 1`,
     )
     .get(subject, id, executionId);

@@ -942,6 +942,85 @@ test("events filters by subject and limits the newest results", async () => {
   assert.match(invalid.stderr, /^Usage:/);
 });
 
+test("events shows headers for corrupt repair-state rows", async () => {
+  using state = orchestratorFixture("lo-cli-corrupt-repair-events-");
+  const taskId = "task-with-repair-history";
+  const anotherTaskId = "another-task";
+  const at = "2026-12-29T00:00:00.000Z";
+  const repair = "task.repair-state";
+  const data = { revision: 0, status: "fixed", cause: "infrastructure" };
+
+  function insert(id: string, subjectId: string, kind: string, body: string) {
+    state.store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+           VALUES (?, ?, ?, 'task', ?, ?)`,
+        ).run(id, at, kind, subjectId, body);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+  }
+
+  insert("other-task-event", anotherTaskId, "task.test-event", "{}");
+  insert("bad-repair-json", taskId, repair, '{"private":"broken body"');
+  insert("valid-repair", taskId, repair, JSON.stringify(data));
+  insert("nul-repair-json", taskId, repair, `${JSON.stringify(data)}\0suffix`);
+
+  const corruptHeader = {
+    kind: repair,
+    at,
+    subjectKind: "task",
+    subjectId: taskId,
+    corrupt: true,
+  };
+  const subjectArgs = ["events", "--subject", taskId];
+  for (const args of [subjectArgs, ["events"]]) {
+    const result = await cli(state, args);
+    assert.equal(result.code, 0, result.stderr);
+    const rows = JSON.parse(result.stdout);
+    assert.deepEqual(rows[0], corruptHeader);
+    assert.deepEqual(rows[1], {
+      id: "valid-repair",
+      at,
+      kind: repair,
+      subjectKind: "task",
+      subjectId: taskId,
+      sessionId: null,
+      executionId: null,
+      data,
+    });
+    assert.deepEqual(rows[2], corruptHeader);
+    assert.equal(rows.length, args === subjectArgs ? 3 : 4);
+    if (args !== subjectArgs)
+      assert.partialDeepStrictEqual(rows[3], {
+        id: "other-task-event",
+        subjectId: anotherTaskId,
+        data: {},
+      });
+  }
+
+  assert.throws(
+    () => state.store.listEvents({ subjectId: taskId, limit: 10 }),
+    {
+      code: "read-failed",
+    },
+  );
+  insert("bad-non-repair-json", anotherTaskId, "task.test-event", "{");
+  assert.equal((await cli(state, subjectArgs)).code, 0);
+  for (const args of [["events"], ["events", "--subject", anotherTaskId]]) {
+    const result = await cli(state, args);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "Local orchestrator command failed.\n");
+  }
+  assert.throws(() => state.store.listEvents({ limit: 10 }, "diagnostic"), {
+    code: "read-failed",
+  });
+});
+
 test("repair-drafts reads failed drafts in audit order without changing state", async () => {
   using state = orchestratorFixture("lo-cli-repair-drafts-");
   const { store, root, filename } = state;

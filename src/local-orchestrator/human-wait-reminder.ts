@@ -79,7 +79,7 @@ function taskWaitStart(db: Connection, taskId: string) {
     }>(
       `WITH task_events AS (
         SELECT rowid AS position, id, at, kind, data FROM events
-        WHERE subject_id = ?1 AND subject_kind = 'task'
+        WHERE subject_id = ?1 AND subject_kind = 'task' AND kind <> 'task.repair-state'
       ), goal_merge_settings AS (
         SELECT rowid AS position, id, at, json_extract(data, '$.autoMerge') AS method
         FROM events WHERE subject_kind = 'goal' AND kind = 'goal.auto-merge-set'

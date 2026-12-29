@@ -204,19 +204,21 @@ function activeGoals(
     remaining -= rows.length;
     const tasks = rows.map((row) => {
       const repair = row.stage ? latestRepair(db, row.id) : undefined;
-      const retries = row.stage
-        ? v2RecoverySnapshot(db, row.id)?.attempts.filter(
-            ({ kind, cause }) =>
-              cause.stage === row.stage &&
-              (kind === "transient-stage-retry" ||
-                kind === "investigator-stage-retry" ||
-                kind === "flaky-check-retry" ||
-                kind === "infrastructure-retry"),
-          ).length
-        : undefined;
+      const human = humanTasks.get(row.id);
+      const retries =
+        row.stage && !human
+          ? v2RecoverySnapshot(db, row.id)?.attempts.filter(
+              ({ kind, cause }) =>
+                cause.stage === row.stage &&
+                (kind === "transient-stage-retry" ||
+                  kind === "investigator-stage-retry" ||
+                  kind === "flaky-check-retry" ||
+                  kind === "infrastructure-retry"),
+            ).length
+          : undefined;
       const task = currentTask(
         retries ? { ...row, retries } : row,
-        humanTasks.get(row.id),
+        human,
         missingDependency || waitingFor.length > 0,
         stalls.tasks.get(row.id),
         stalls.outage !== null,

@@ -1,4 +1,4 @@
-// f9dcd1aa の修復の決着処理。比較用に固定する。
+// f9dcd1aa の決着の判定を比較用に固定する。修復記録は現行の latestRepair で読む。
 import {
   latestRepair,
   recordRepair,

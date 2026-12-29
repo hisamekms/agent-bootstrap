@@ -168,6 +168,47 @@ function setup(
   return { approve, goalId, task };
 }
 
+for (const [label, data] of [
+  ["invalid JSON", "{"],
+  ["NUL suffix", '{"revision":0,"status":"fixed","cause":"infrastructure"}\0x'],
+  ["deeply nested JSON", "[".repeat(20000) + "0" + "]".repeat(20000)],
+] as const) {
+  test(`operatorTask reads repair-state event metadata with ${label}`, (t) => {
+    using fixture = orchestratorFixture("lo-task-repair-detail-");
+    const { store } = fixture;
+    const { task } = setup(store);
+    const taskId = task("Task with unreadable repair history");
+    const recordedAt = store.workflowWrite((db, audit) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+           VALUES (?, ?, 'task.repair-state', 'task', ?, ?)`,
+        ).run(randomUUID(), audit.at, taskId, data);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+      return audit.at;
+    });
+
+    // Check the read path independently of the runtime's recursion limit.
+    const readEvents = t.mock.method(store, "listEvents");
+    assert.doesNotThrow(() => {
+      const detail = operatorTask(store, taskId);
+      assert.equal(detail?.id, taskId);
+      assert.deepEqual(detail?.events[0], {
+        kind: "task.repair-state",
+        at: recordedAt,
+      });
+    });
+    assert.equal(readEvents.mock.callCount(), 0);
+    if (label !== "deeply nested JSON")
+      assert.throws(() => store.listEvents({ subjectId: taskId, limit: 10 }), {
+        code: "read-failed",
+      });
+  });
+}
+
 const nowFixtureTime = (day: number, minute = 0) =>
   new Date(Date.UTC(2026, 9, day, 12, minute)).toISOString();
 
@@ -304,7 +345,7 @@ test("workplace.now keeps an active repair running and separates Task outcomes",
   const queued = f.add("Waiting for a slot", "implement", false);
   f.event(f.at, "task.repair-state", repairing, {
     revision: 0,
-    cause: "stall",
+    cause: "stalled",
     status: "repairing",
     action: "retry-stage",
   });

@@ -246,7 +246,7 @@ function fixture(sibling?: {
     s.listEvents({ subjectId: taskId, limit: 1000 });
   let auditStore = store;
   const expectedStep = (step: string) => {
-    const last = events(auditStore)[0]!;
+    const last = auditStore.listEvents({ subjectId: taskId, limit: 1 })[0]!;
     assert.equal(last.kind, "task.publish-authorized");
     assert.ok(!Object.hasOwn(last.data as object, "filename"));
     assert.partialDeepStrictEqual(last.data, {
@@ -5021,37 +5021,57 @@ for (const trigger of [
   });
 }
 
-test("publisher replaces an older observed edit with a pre-normalization digest", async () => {
-  using f = fixture();
-  f.ready();
-  const publisher = f.publisher();
-  await publisher.tick();
-  const title = "docs: edited title";
-  const body = "First line\r\nSecond line";
-  const legacyDigest = createHash("sha256")
-    .update(JSON.stringify([title, body]))
-    .digest("hex");
-  f.store.workflowWrite((_db, audit) => {
-    audit.append("task.pr-content-observed", "task", f.taskId, {
-      number: f.pr()!.number,
-      head: f.pr()!.head,
-      digest: legacyDigest,
-      title,
-      body,
+for (const malformedRepair of [false, true]) {
+  test(`publisher replaces an older observed edit with a pre-normalization digest${malformedRepair ? " after a malformed repair-state" : ""}`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    const title = "docs: edited title";
+    const body = "First line\r\nSecond line";
+    const legacyDigest = createHash("sha256")
+      .update(JSON.stringify([title, body]))
+      .digest("hex");
+    f.store.workflowWrite((db, audit) => {
+      audit.append("task.pr-content-observed", "task", f.taskId, {
+        number: f.pr()!.number,
+        head: f.pr()!.head,
+        digest: legacyDigest,
+        title,
+        body,
+      });
+      if (malformedRepair) {
+        db.exec("PRAGMA ignore_check_constraints = ON");
+        try {
+          db.query(
+            `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+             VALUES (?, ?, 'task.repair-state', 'task', ?, '{')`,
+          ).run(randomUUID(), audit.at, f.taskId);
+        } finally {
+          db.exec("PRAGMA ignore_check_constraints = OFF");
+        }
+      }
     });
+    f.editPr(title, body.replaceAll("\r\n", "\n"));
+    f.ready(main, newMain);
+    const previousMutations = f.mutations.length;
+    await assert.doesNotReject(() => publisher.tick());
+    assert.deepEqual(f.mutations.slice(previousMutations), [
+      "export",
+      "push",
+      "update-pr",
+    ]);
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(f.pr()?.head, newMain);
+    assert.ok(f.body().includes(newMain));
+    assert.equal(
+      f.store
+        .listTaskEventHeaders(f.taskId, 1000)
+        .filter(({ kind }) => kind === "task.pr-content-observed").length,
+      1,
+    );
   });
-  f.editPr(title, body.replaceAll("\r\n", "\n"));
-  f.ready(main, newMain);
-  await publisher.tick();
-  assert.equal(f.mutations.at(-1), "update-pr");
-  assert.equal(f.stage().stage, "human-review");
-  assert.equal(f.pr()?.head, newMain);
-  assert.ok(f.body().includes(newMain));
-  assert.equal(
-    f.events().filter(({ kind }) => kind === "task.pr-content-observed").length,
-    1,
-  );
-});
+}
 
 test("publisher reassesses historical text edited onto an already reviewed head", async () => {
   using f = fixture();
