@@ -2703,12 +2703,10 @@ export function v2HumanMergeAuthorization(
       reviewRulesVersion,
     );
   if (!row) return null;
-  const { method, reviewDigest, origin, carriedFrom } = row;
+  const { method, origin } = row;
   return isTaskMergeMethod(method) &&
-    (reviewDigest === null || typeof reviewDigest === "string") &&
-    (origin === "cli" || origin === "operator-ui") &&
-    (carriedFrom === null || typeof carriedFrom === "string")
-    ? { ...row, method, reviewDigest, origin, carriedFrom }
+    (origin === "cli" || origin === "operator-ui")
+    ? { ...row, method, origin }
     : null;
 }
 

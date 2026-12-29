@@ -26,6 +26,9 @@ import {
   transitionV2Task,
   v2CheckApprovalRequest,
   v2ChecksCurrent,
+  v2MergeApproval,
+  v2MergeAuthorization,
+  v2MergeTuple,
   v2RecoveryWait,
   v2ReviewTierEvidence,
   v2RecoverySnapshot,
@@ -321,6 +324,68 @@ test("a merge result retains a partial destination and an unfamiliar method", ()
     accepted: false,
   });
 });
+
+for (const [reviewDigest, carriedFrom, trigger] of [
+  [7, null, "human"],
+  ["saved-digest", 0, "carried-human"],
+] as const) {
+  test(`human merge authorization keeps a saved ${typeof reviewDigest === "number" ? "numeric review digest" : "numeric carry reference"}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const checkVersion = "c".repeat(64);
+    store.configureV2MergeVersions(
+      () => ({ checkVersion }),
+      () => undefined,
+    );
+    const current = store.knownV2Task(taskId)!;
+    const state = store.transitionV2Task(taskId, current.revision, {
+      stage: "merge-queue",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      prNumber: 4,
+      checkDigest: checkVersion,
+    });
+    assert.ok(state);
+    const versions = store.v2MergeVersions(state);
+    const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+    const origin = "operator-ui";
+    const method = "merge";
+    const { id, approvalId } = store.workflowWrite((_, audit) => {
+      const answerer = { kind: "human" };
+      const approvalId = audit.append("task.operator-action", "task", taskId, {
+        ...tuple,
+        action: "approve",
+        answerer,
+        origin,
+      });
+      const id = audit.append("task.merge-authorized", "task", taskId, {
+        approvalId,
+        answerer,
+        origin,
+        method,
+        tuple,
+        reviewDigest,
+        carriedFrom,
+      });
+      return { id, approvalId };
+    });
+    const { approval, authorization } = store.workflowRead((db) => ({
+      approval: v2MergeApproval(db, state, versions),
+      authorization: v2MergeAuthorization(db, state, versions),
+    }));
+    assert.equal(approval?.id, approvalId);
+    assert.deepEqual(authorization, {
+      id,
+      origin,
+      method,
+      reviewDigest,
+      carriedFrom,
+      trigger,
+    });
+  });
+}
 
 test("Review tier evidence preserves the fields of a malformed saved event", () => {
   using f = fixtureWithTasks();

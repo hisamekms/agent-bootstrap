@@ -6658,6 +6658,7 @@ for (const outcome of [
   "switch-off",
   "switch-during-publish",
   "human-approve-and-merge",
+  "human-approve-and-merge-old-digest",
   "human-approve-and-merge-not-strict",
   "human-approve-and-merge-unknown",
   "human-approve-only",
@@ -6673,6 +6674,7 @@ for (const outcome of [
   const humanApproval =
     outcome.startsWith("human-") && outcome !== "human-tier";
   const humanMerge = outcome.startsWith("human-approve-and-merge");
+  const oldMergeDigest = outcome === "human-approve-and-merge-old-digest";
   const approveOnly = outcome.startsWith("human-approve-only");
   const switchOffAfterApproval =
     outcome === "human-approve-only-switch-off" ||
@@ -6680,7 +6682,8 @@ for (const outcome of [
   const enforcement =
     !humanApproval ||
     outcome === "human-approve-only-strict" ||
-    outcome === "human-approve-and-merge"
+    outcome === "human-approve-and-merge" ||
+    oldMergeDigest
       ? "strict"
       : outcome === "human-approve-and-merge-unknown"
         ? "unknown"
@@ -6881,6 +6884,15 @@ for (const outcome of [
     const originalAuthorization = f
       .events()
       .find(({ kind }) => kind === "task.merge-authorized");
+    if (oldMergeDigest) {
+      assert.ok(originalAuthorization);
+      f.store.workflowWrite((db) => {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_set(data, '$.reviewDigest', 7) WHERE id = ?",
+        ).run(originalAuthorization.id);
+      });
+    }
     if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
@@ -7168,6 +7180,7 @@ for (const outcome of [
           {
             carriedFrom: originalAuthorization?.id,
             approvalId: rebound?.id,
+            ...(oldMergeDigest && { reviewDigest: 7 }),
             answerer: human,
             method: "squash",
             tuple: { base: onto, head: newHead },
