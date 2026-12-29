@@ -162,6 +162,62 @@ const settlementRules: RuleMutation[] = [
   ]),
 ];
 
+const repairCauseTest = "repair causes and prerequisites match e4539d97";
+const repairCauseRules: RuleMutation[] = [
+  ...[
+    "stalled",
+    "environment",
+    "check-command-not-found",
+    "env-build-failed",
+    "env-fetch-failed",
+    "env-missing",
+    "flaky",
+    "infrastructure",
+    "actor-unavailable",
+    "attempt-open-failed",
+    "base-import-failed",
+    "host-error",
+    "mount-busy",
+    "timed-out",
+    "verification-infrastructure",
+  ].map((code): RuleMutation => [
+    "hostRepairCause",
+    `'${code}'`,
+    `'removed-${code}'`,
+    repairCauseTest,
+  ]),
+  ...[
+    "auth-required",
+    "authentication-failed",
+    "codex-auth",
+    "siwc-missing",
+    "siwc-rejected",
+    "usage-limit",
+    "rate-limited",
+  ].map((code): RuleMutation => [
+    "humanRepairPrerequisite",
+    `'${code}'`,
+    `'removed-${code}'`,
+    repairCauseTest,
+  ]),
+  ...["Stalled", "Environment", "Flaky", "Infrastructure"].map(
+    (cause): RuleMutation => [
+      "hostRepairCause",
+      `'${cause}'`,
+      "'None'",
+      repairCauseTest,
+    ],
+  ),
+  ...["AuthRequired", "UsageLimit"].map((prerequisite): RuleMutation => [
+    "humanRepairPrerequisite",
+    `'${prerequisite}'`,
+    "'None'",
+    repairCauseTest,
+  ]),
+  ["hostRepairCause", "'None'", "'Stalled'", repairCauseTest],
+  ["humanRepairPrerequisite", "'None'", "'AuthRequired'", repairCauseTest],
+];
+
 const rules: RuleMutation[] = [
   ...[3, 5].map((limit): RuleMutation => [
     "maxTaskRepairs",
@@ -206,6 +262,7 @@ const rules: RuleMutation[] = [
     stageTest + stage,
   ]),
   ...settlementRules,
+  ...repairCauseRules,
 ];
 
 type WiringMutation = readonly [path: string, ...RuleMutation];
@@ -710,6 +767,7 @@ function run(pattern: string, label: string, index?: number) {
       "--test-name-pattern",
       pattern,
       "test/investigator-holds.test.ts",
+      "test/repair-cause-equivalence.test.ts",
       "test/conductor-runtime.test.ts",
       "test/local-orchestrator-operator-read.test.ts",
       "test/local-orchestrator-cli.test.ts",
@@ -735,6 +793,7 @@ if (import.meta.main) {
   const baseline = run(pattern, "repair limits baseline");
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
+  let detectedRepairCauseRules = 0;
   let detectedSettlementRules = 0;
   let detectedSettlementWiring = 0;
   for (const [
@@ -751,6 +810,7 @@ if (import.meta.main) {
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;
+      if (pattern === repairCauseTest) detectedRepairCauseRules++;
       if (pattern.startsWith(settlementTest)) {
         if (path === model) detectedSettlementRules++;
         else detectedSettlementWiring++;
@@ -765,6 +825,9 @@ if (import.meta.main) {
   );
   console.log(
     `実テストのみで検出した修復の決着の変異: モデル ${detectedSettlementRules}/${settlementRules.length}、配線 ${detectedSettlementWiring}/${settlementWiring.length}`,
+  );
+  console.log(
+    `等価テストで検出した修復原因・人の前提条件の変異: ${detectedRepairCauseRules}/${repairCauseRules.length}`,
   );
   assert.equal(detected, mutations.length);
 } else {

@@ -49,6 +49,8 @@ export interface $WorkflowArbitraries {
     readonly RoutedInvestigatorRouting: fc.Arbitrary<Workflow.RoutedInvestigatorRouting>;
     readonly InvestigatorRouting: fc.Arbitrary<Workflow.InvestigatorRouting>;
     readonly RepairAction: fc.Arbitrary<Workflow.RepairAction>;
+    readonly HostRepairCause: fc.Arbitrary<Workflow.HostRepairCause>;
+    readonly HumanRepairPrerequisite: fc.Arbitrary<Workflow.HumanRepairPrerequisite>;
     readonly ActiveRepairStatus: fc.Arbitrary<Workflow.ActiveRepairStatus>;
     readonly RepairSettlementHold: fc.Arbitrary<Workflow.RepairSettlementHold>;
     readonly RepairSettlement: fc.Arbitrary<Workflow.RepairSettlement>;
@@ -190,6 +192,8 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         RoutedInvestigatorRouting: () => testing.withExamples(given.RoutedInvestigatorRouting ?? testing.cast<Workflow.RoutedInvestigatorRouting>(fc.record({ state: fc.constant('Routed' as const), id: a.InvestigatorRoutingId })), options.examples?.InvestigatorRouting?.states?.Routed, () => [], 'Workflow.RoutedInvestigatorRouting'),
         InvestigatorRouting: () => given.InvestigatorRouting ?? fc.oneof(a.PendingInvestigatorRouting, a.RoutedInvestigatorRouting),
         RepairAction: () => given.RepairAction ?? fc.constantFrom<Workflow.RepairAction>('RetryStage', 'ResumeTask', 'RestartTaskVm', 'ReleaseSlot', 'RestartWorkplaceComponent'),
+        HostRepairCause: () => given.HostRepairCause ?? fc.constantFrom<Workflow.HostRepairCause>('None', 'Stalled', 'Environment', 'Flaky', 'Infrastructure'),
+        HumanRepairPrerequisite: () => given.HumanRepairPrerequisite ?? fc.constantFrom<Workflow.HumanRepairPrerequisite>('None', 'AuthRequired', 'UsageLimit'),
         ActiveRepairStatus: () => given.ActiveRepairStatus ?? fc.constantFrom<Workflow.ActiveRepairStatus>('Repairing', 'Investigating'),
         RepairSettlementHold: () => given.RepairSettlementHold ?? fc.constantFrom<Workflow.RepairSettlementHold>('NoHold', 'Recoverable', 'Diagnosable', 'LeavesConductor'),
         RepairSettlement: () => given.RepairSettlement ?? fc.constantFrom<Workflow.RepairSettlement>('Unsettled', 'Fixed', 'Superseded', 'ActionFailed'),
