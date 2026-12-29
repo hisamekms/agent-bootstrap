@@ -341,7 +341,7 @@ export const operatorOutputs = {
   },
   events: {
     usage: "events [--subject <id>] [--limit <1-1000>]",
-    json: "Array of event records. A `task.repair-state` row that fails automatic repair validation includes `corrupt: true` and its event `id`. Its `data` is included when it can be parsed as JSON.",
+    json: "Array of event records. Automatic repair stops a Task when it has an older corrupt repair record; raise `--limit` if no corrupt row appears. A `task.repair-state` row for a Task that fails automatic repair validation includes `corrupt: true` and its event `id`. Its `data` is included when it can be parsed as JSON. Rows that cannot be parsed as JSON omit `data`, `sessionId`, and `executionId`.",
     next: "Inspect a related execution with show-execution <executionId>.",
   },
   "show-execution": {

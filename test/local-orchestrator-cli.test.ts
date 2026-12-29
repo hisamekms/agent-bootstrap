@@ -951,14 +951,20 @@ test("events shows headers for corrupt repair-state rows", async () => {
   const repair = "task.repair-state";
   const data = { revision: 0, status: "fixed", cause: "infrastructure" };
 
-  function insert(id: string, subjectId: string, kind: string, body: string) {
+  function insert(
+    id: string,
+    subjectId: string,
+    kind: string,
+    body: string,
+    subjectKind = "task",
+  ) {
     state.store.workflowWrite((db) => {
       db.exec("PRAGMA ignore_check_constraints = ON");
       try {
         db.query(
           `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
-           VALUES (?, ?, ?, 'task', ?, ?)`,
-        ).run(id, at, kind, subjectId, body);
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(id, at, kind, subjectKind, subjectId, body);
       } finally {
         db.exec("PRAGMA ignore_check_constraints = OFF");
       }
@@ -966,6 +972,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
   }
 
   insert("other-task-event", anotherTaskId, "task.test-event", "{}");
+  insert("goal-repair", "goal-with-repair", repair, '{"invalid":true}', "goal");
   insert("bad-repair-json", taskId, repair, '{"private":"broken body"');
   insert("valid-repair", taskId, repair, JSON.stringify(data));
   insert("nul-repair-json", taskId, repair, `${JSON.stringify(data)}\0suffix`);
@@ -994,13 +1001,29 @@ test("events shows headers for corrupt repair-state rows", async () => {
       data,
     });
     assert.deepEqual(rows[2], { id: "bad-repair-json", ...corruptHeader });
-    assert.equal(rows.length, args === subjectArgs ? 3 : 4);
-    if (args !== subjectArgs)
-      assert.partialDeepStrictEqual(rows[3], {
+    assert.equal(rows.length, args === subjectArgs ? 3 : 5);
+    if (args !== subjectArgs) {
+      assert.deepEqual(rows[3], {
+        id: "goal-repair",
+        at,
+        kind: repair,
+        subjectKind: "goal",
+        subjectId: "goal-with-repair",
+        sessionId: null,
+        executionId: null,
+        data: { invalid: true },
+      });
+      assert.deepEqual(rows[4], {
         id: "other-task-event",
+        at,
+        kind: "task.test-event",
+        subjectKind: "task",
         subjectId: anotherTaskId,
+        sessionId: null,
+        executionId: null,
         data: {},
       });
+    }
   }
 
   assert.throws(
@@ -1010,6 +1033,7 @@ test("events shows headers for corrupt repair-state rows", async () => {
     },
   );
   insert("bad-non-repair-json", anotherTaskId, "task.test-event", "{");
+  insert("bad-goal-repair-json", "goal-with-bad-repair", repair, "{", "goal");
   insert("nul-non-repair-json", nulTaskId, "task.test-event", "{}\0suffix");
   assert.equal((await cli(state, subjectArgs)).code, 0);
   const nulOnly = await cli(state, ["events", "--subject", nulTaskId]);
@@ -1022,6 +1046,13 @@ test("events shows headers for corrupt repair-state rows", async () => {
     assert.equal(result.stdout, "");
     assert.equal(result.stderr, "Local orchestrator command failed.\n");
   }
+  const goalUnreadable = await cli(state, [
+    "events",
+    "--subject",
+    "goal-with-bad-repair",
+  ]);
+  assert.equal(goalUnreadable.code, 1);
+  assert.equal(goalUnreadable.stdout, "");
   assert.throws(() => state.store.listEvents({ limit: 10 }, "diagnostic"), {
     code: "read-failed",
   });

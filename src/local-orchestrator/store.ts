@@ -17844,7 +17844,7 @@ ${result.tail}`,
         subjectId === null ? null : this.#taskId(this.#goalId(subjectId));
       const repairValidity =
         mode === "diagnostic"
-          ? `, CASE WHEN kind = 'task.repair-state'
+          ? `, CASE WHEN kind = 'task.repair-state' AND subject_kind = 'task'
               THEN NOT (${validRepairRecord("data")}) END AS invalidRepair`
           : "";
       return freeze(
@@ -17864,6 +17864,7 @@ ${result.tail}`,
               if (
                 mode !== "diagnostic" ||
                 kind !== "task.repair-state" ||
+                row.subjectKind !== "task" ||
                 !(error instanceof SyntaxError)
               )
                 throw error;

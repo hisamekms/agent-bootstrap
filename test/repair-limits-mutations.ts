@@ -683,6 +683,21 @@ wiring.push(
   [
     orchestrator,
     "listEvents",
+    `CASE WHEN kind = 'task.repair-state' AND subject_kind = 'task'
+              THEN NOT (\${validRepairRecord("data")}) END`,
+    `NOT (\${validRepairRecord("data")})`,
+    "events shows headers for corrupt repair-state rows",
+  ],
+  [
+    orchestrator,
+    "listEvents",
+    " AND subject_kind = 'task'",
+    "",
+    "events shows headers for corrupt repair-state rows",
+  ],
+  [
+    orchestrator,
+    "listEvents",
     'NOT (${validRepairRecord("data")})',
     "0",
     "events marks invalid repair-state rows with their data and ids",
