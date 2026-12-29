@@ -91,7 +91,6 @@ import {
   hasRepairAttemptsRemaining,
   hostRepairCause,
   humanRepairPrerequisite,
-  isRepairCause,
   isRepairableStage,
   latestRepair,
   recordRepair,
@@ -766,6 +765,12 @@ export async function tickInvestigator(
             (previous && !reviewConcern))
         )
           return [];
+        // 証拠の読み出しはイベント本文を解析するため、修復記録を先に検証する。
+        const lastRepair = latestRepair(db, taskId);
+        if (lastRepair === null) {
+          rejected.push({ state, invalidRepairRecord: true });
+          return [];
+        }
         const replacedTaskDiagnosis = diagnosisOrigin(db, state);
         if (
           held.malformedRoutingRecord ||
@@ -790,33 +795,12 @@ export async function tickInvestigator(
           });
           return [];
         }
-        const lastRepair = latestRepair(db, taskId);
-        if (lastRepair === null) {
-          rejected.push({ state, invalidRepairRecord: true });
-          return [];
-        }
         const failedRepair =
           lastRepair?.status === "failed" &&
           lastRepair.revision === state.revision
             ? lastRepair
             : undefined;
-        const hasFailedRepairAction =
-          failedRepair && Object.hasOwn(failedRepair, "action");
-        const failedRepairAction = hasFailedRepairAction
-          ? repairAction(failedRepair.action)
-          : undefined;
-        if (hasFailedRepairAction && !failedRepairAction) {
-          rejected.push({ state, invalidRepairRecord: true });
-          return [];
-        }
-        if (
-          failedRepair &&
-          Object.hasOwn(failedRepair, "cause") &&
-          !isRepairCause(failedRepair.cause)
-        ) {
-          rejected.push({ state, invalidRepairRecord: true });
-          return [];
-        }
+        const failedRepairAction = failedRepair?.action;
         const repair =
           run?.repair ??
           (eligible && isRepairableStage(state.stage)

@@ -128,7 +128,9 @@ ab の修理件数と AI の稼働を札で示す。
 
 `workplace.now` では、未完了の Goal と Task は `goals.entries`、
 人の番の件数と最長待ち時間は `yourTurn`、ab の修理件数は `repairCount` に入る。
-修理の行は `repairs` に Task ごとの最新状態を最大 100 件返す。現在も解消していない
+修理の行は `repairs` に Task ごとの最新状態を最大 100 件返す。最新行または履歴に
+読めない修復記録がある Task は、`taskId`、`taskRef`、`at` と `status: "withheld"` を返す。
+現在も解消していない
 修理失敗は `repairBanner` に理由別の件数を返す。同じ操作の失敗が上限に達したときは
 `actionFailures` に操作名と失敗回数を、`message` に帯の文言を返す。下書きがある行には `draftRecorded` が
 付き、本文はローカルの監査記録に保管される。

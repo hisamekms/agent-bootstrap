@@ -15,6 +15,7 @@ import { preloadStoreHoldSource } from "./v2-store-hold-process.ts";
 const model = "src/generated/domain/Workflow.ts";
 const store = "src/local-orchestrator/repair-store.ts";
 const runtime = "src/local-orchestrator/investigator-runtime.ts";
+const orchestrator = "src/local-orchestrator/store.ts";
 const taskLimitTest =
   "Repair allows repeated failures up to a durable per-Task limit";
 const retryLimitTest = "Repair enforces the retry-stage action limit";
@@ -26,6 +27,14 @@ const stageCheck = "isRepairableStage(state.stage)";
 const runnableStages = ["plan", "implement", "check", "ai-review"];
 const malformedRepairTest = "Investigator rejects malformed repair-state";
 const priorRepairTest = malformedRepairTest + " prior JSON";
+const priorStructureTest = malformedRepairTest + " prior structure";
+const repairParityTest = "repair-state TypeScript and SQL agree";
+const abandonedRepairTest =
+  "repair-action-record refusal gives an abandoned repair";
+const repairProjectionTest =
+  "operatorNow projects only validated repair-state fields";
+const interruptedRepairTest =
+  malformedRepairTest + " with an unfinished investigation";
 const withheldRepairTest = "operatorNow withholds corrupt repair-state";
 
 type RuleMutation = readonly [
@@ -134,56 +143,113 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
   [
     runtime,
     "tickInvestigator",
-    "if (hasFailedRepairAction && !failedRepairAction)",
-    "if (false)",
-    "Investigator rejects a malformed stored repair action",
-  ],
-  [
-    runtime,
-    "tickInvestigator",
-    "lastRepair.revision === state.revision",
-    "true",
-    "Investigator repairs a Task with stored repair failure for an older revision",
-  ],
-  [
-    runtime,
-    "tickInvestigator",
-    'Object.hasOwn(failedRepair, "action")',
-    "true",
-    "Investigator repairs a Task with stored repair failure for no action",
-  ],
-  [
-    runtime,
-    "tickInvestigator",
-    "!isRepairCause(failedRepair.cause)",
-    "false",
-    "Investigator rejects malformed repair-state cause",
-  ],
-  [
-    runtime,
-    "tickInvestigator",
     "if (lastRepair === null)",
     "if (false)",
     malformedRepairTest + " JSON",
   ],
   [
+    runtime,
+    "tickInvestigator",
+    "if (lastRepair === null)",
+    "if (lastRepair === null && investigatorRecoverySnapshot(db, taskId))",
+    malformedRepairTest + " with broken recovery",
+  ],
+  [
     store,
-    "latestRepair",
-    "if (row.malformedHistory) return null;",
+    "repairInProgress",
+    '${validRepairRecord("e.data")}',
+    "json_valid(e.data)",
+    malformedRepairTest + " string revision",
+  ],
+  [
+    store,
+    "repairInProgress",
+    " AND NOT ${malformedPriorRepair}",
     "",
     priorRepairTest,
   ],
   [
     store,
-    "repairAttempts",
-    "CASE WHEN min(json_valid(data)) = 0 THEN NULL ELSE",
-    "CASE WHEN false THEN NULL ELSE",
+    "repairInProgress",
+    "json_extract(e.data, '$.revision') = ${s}.revision",
+    "1",
+    repairParityTest,
+  ],
+  [
+    store,
+    "repairOwnsHold",
+    "AND NOT ${repairHoldRejected(s)}",
+    "",
+    abandonedRepairTest,
+  ],
+  [
+    orchestrator,
+    "v2AiHold",
+    "AND NOT ${repairHoldRejected(s)}",
+    "",
+    abandonedRepairTest,
+  ],
+  [
+    orchestrator,
+    "inboxRows",
+    "if (holdReason && repairRejected)",
+    "if (false)",
+    interruptedRepairTest,
+  ],
+  [
+    orchestrator,
+    "v2AutomaticHold",
+    "NOT ${repairHoldRejected(s)} AND ",
+    "",
+    interruptedRepairTest,
+  ],
+  [
+    "src/local-orchestrator/human-wait-reminder.ts",
+    "taskWaitStart",
+    " AND kind <> 'task.repair-state'",
+    "",
+    interruptedRepairTest,
+  ],
+  [
+    "src/local-orchestrator/operator-now.ts",
+    "activeGoals",
+    "row.stage && !human",
+    "row.stage",
+    malformedRepairTest + " with broken recovery",
+  ],
+  [
+    store,
+    "latestRepair",
+    "if (!row.readable) return null;",
+    "",
+    priorRepairTest,
+  ],
+  [
+    store,
+    "malformedPriorRepair",
+    'NOT (${validRepairRecord("prior.data")})',
+    "NOT json_valid(prior.data)",
+    priorStructureTest,
+  ],
+  [
+    store,
+    "malformedPriorRepair",
+    "prior.rowid < e.rowid",
+    "prior.rowid > e.rowid",
     priorRepairTest,
   ],
   [
     store,
     "repairAttempts",
-    "CASE WHEN json_valid(data) THEN\n          json_extract(data, '$.status') = 'investigating' END",
+    '${validRepairRecord("data")}',
+    "json_valid(data)",
+    priorStructureTest,
+  ],
+  [
+    store,
+    "repairAttempts",
+    `CASE WHEN json_valid(data) THEN
+          json_extract(data, '$.status') = 'investigating' END`,
     "json_extract(data, '$.status') = 'investigating'",
     priorRepairTest,
   ],
@@ -196,31 +262,66 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
   ],
   [
     store,
-    "parseRepairRecord",
-    "if (!(error instanceof SyntaxError)) throw error;",
-    "throw error;",
-    malformedRepairTest + " JSON",
+    "validRepairRecord",
+    `\${type("revision")} IN ('integer', 'real')`,
+    "1",
+    malformedRepairTest + " boolean revision",
   ],
   [
     store,
-    "parseRepairRecord",
-    'if (value === null || typeof value !== "object" || Array.isArray(value))',
-    "if (false)",
-    malformedRepairTest + " null",
+    "validRepairRecord",
+    '${value("revision")} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}',
+    "1",
+    malformedRepairTest + " revision",
   ],
   [
     store,
-    "parseRepairRecord",
-    'typeof revision !== "number" ||\n    !Number.isSafeInteger(revision) ||\n    revision < 0',
-    "false",
-    malformedRepairTest + " string revision",
+    "validRepairRecord",
+    '${value("revision")} = CAST(${value("revision")} AS INTEGER)',
+    "1",
+    malformedRepairTest + " revision 1.5",
   ],
   [
     store,
-    "parseRepairRecord",
-    'status !== "investigating" &&\n    status !== "repairing" &&\n    status !== "fixed" &&\n    status !== "failed"',
-    "false",
-    malformedRepairTest + " status",
+    "validRepairRecord",
+    '${oneOf("status", repairStatuses)}',
+    "1",
+    priorStructureTest,
+  ],
+  [
+    store,
+    "validRepairRecord",
+    'coalesce(${oneOf("action", repairActions)}, 0)',
+    '${type("action")} IS NOT NULL',
+    "Investigator rejects a malformed stored repair action",
+  ],
+  [
+    store,
+    "validRepairRecord",
+    'coalesce(${oneOf("cause", repairCauses)}, 0)',
+    '${type("cause")} IS NOT NULL',
+    malformedRepairTest + " cause",
+  ],
+  [
+    store,
+    "validRepairRecord",
+    `\${type("reason")} IS 'text'`,
+    '${type("reason")} IS NOT NULL',
+    repairProjectionTest,
+  ],
+  [
+    store,
+    "validRepairRecord",
+    `(\${type("executionId")} IS NULL OR \${type("executionId")} IS 'text')`,
+    "1",
+    repairProjectionTest,
+  ],
+  [
+    store,
+    "validRepairRecord",
+    "NOT EXISTS (SELECT 1 FROM json_each(${data}) GROUP BY key HAVING count(*) > 1)",
+    "1",
+    malformedRepairTest + " duplicate revision",
   ],
   [
     store,
@@ -232,30 +333,26 @@ const wiring: (readonly [path: string, ...RuleMutation])[] = [
   [
     store,
     "readRepairs",
-    "malformedHistory ? null : parseRepairRecord(data)",
+    "readable ? parseRepairRecord(data) : null",
     "parseRepairRecord(data)",
+    withheldRepairTest + " prior JSON",
+  ],
+  [
+    store,
+    "readRepairs",
+    "CASE WHEN ${readableRepairRecord} THEN",
+    'CASE WHEN ${validRepairRecord("e.data")} THEN',
     withheldRepairTest,
   ],
   [
     store,
     "readRepairs",
-    "json_valid(e.data) AND NOT ${malformedPriorRepair}",
-    "NOT ${malformedPriorRepair}",
-    withheldRepairTest,
-  ],
-  [
-    store,
-    "readRepairs",
-    " AND NOT ${malformedPriorRepair}",
-    "",
-    withheldRepairTest,
-  ],
-  [
-    store,
-    "readRepairs",
-    "json_type(e.data, '$.revision') IN ('integer', 'real')",
-    "1",
-    withheldRepairTest,
+    `        ...row,
+        revision,`,
+    `        ...row,
+        ...JSON.parse(data),
+        revision,`,
+    repairProjectionTest,
   ],
   [
     runtime,
@@ -406,22 +503,40 @@ if (import.meta.main) {
   const mutation = mutations[Number(process.env.AB_REPAIR_LIMITS_MUTATION)];
   assert.ok(mutation);
   const { name, before, after, path } = mutation;
-  const declaration = new RegExp(
-    `^(?:export )?(?:(?:async )?function ${name}\\(|const ${name} = \\{)[\\s\\S]*?^}`,
-    "m",
-  );
   preloadStoreHoldSource(
     "repair-limits-mutation",
     new RegExp("/" + path.replace(".", "\\.") + "$"),
     (filename) => {
-      const source = readFileSync(filename, "utf8");
-      const match = source.match(declaration);
-      assert.ok(match, name);
-      const start = match[0].indexOf(before);
+      const contents = readFileSync(filename, "utf8");
+      const file = ts.createSourceFile(
+        filename,
+        contents,
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const declarations: ts.Node[] = [];
+      function visit(node: ts.Node) {
+        if (
+          (ts.isFunctionDeclaration(node) ||
+            ts.isVariableDeclaration(node) ||
+            ts.isMethodDeclaration(node)) &&
+          node.name?.getText(file) === name
+        )
+          declarations.push(node);
+        ts.forEachChild(node, visit);
+      }
+      visit(file);
+      assert.equal(declarations.length, 1, name);
+      const declaration = declarations[0];
+      assert.ok(declaration);
+      const original = declaration.getText(file);
+      const start = original.indexOf(before);
       assert.ok(start >= 0, before);
-      assert.equal(match[0].indexOf(before, start + before.length), -1, before);
-      return source.replace(declaration, () =>
-        match[0].replace(before, () => after),
+      assert.equal(original.indexOf(before, start + before.length), -1, before);
+      return (
+        contents.slice(0, declaration.getStart(file)) +
+        original.replace(before, () => after) +
+        contents.slice(declaration.end)
       );
     },
   );

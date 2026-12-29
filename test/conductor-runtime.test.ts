@@ -62,6 +62,7 @@ import {
   hasRepairAttemptsRemaining,
   latestRepair,
   recordRepair,
+  repairInProgress,
 } from "../src/local-orchestrator/repair-store.ts";
 import {
   operatorNow,
@@ -13944,7 +13945,7 @@ const storedRepairFailures: {
 }[] = [
   {
     label: "an older revision",
-    stored: { action: "constructor", cause: "infrastructure" },
+    stored: { action: "retry-stage", cause: "infrastructure" },
     previousRevision: true,
   },
   { label: "no action", stored: { cause: "infrastructure" } },
@@ -14005,6 +14006,9 @@ const malformedRepairCases: {
   label: string;
   data: (revision: number) => string;
   prior?: "first" | "last";
+  latest?: "investigating" | "restart";
+  brokenRecovery?: true;
+  interrupted?: true;
 }[] = [
   ...["constructor", { a: 1 }, 0, null].map((cause) => ({
     label: `cause (${JSON.stringify(cause)})`,
@@ -14028,12 +14032,65 @@ const malformedRepairCases: {
   {
     label: "string revision",
     data: (revision: number) =>
-      JSON.stringify({ revision: String(revision), status: "fixed" }),
+      JSON.stringify({
+        revision: String(revision),
+        status: "investigating",
+        cause: "infrastructure",
+      }),
   },
-  { label: "prior JSON (first)", data: () => "{", prior: "first" },
-  { label: "prior JSON (last)", data: () => "{", prior: "last" },
+  {
+    label: "boolean revision",
+    data: () => '{"revision":true,"status":"fixed","cause":"infrastructure"}',
+  },
+  ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((revision) => ({
+    label: `revision ${revision}`,
+    data: () =>
+      JSON.stringify({ revision, status: "fixed", cause: "infrastructure" }),
+  })),
+  {
+    label: "prior JSON (first)",
+    data: () => "{",
+    prior: "first",
+    latest: "investigating",
+  },
+  {
+    label: "prior JSON (last)",
+    data: () => "{",
+    prior: "last",
+    latest: "restart",
+  },
+  ...[
+    "null",
+    '"x"',
+    '{"revision":1,"status":"weird","cause":"infrastructure"}',
+    '{"revision":"1","status":"investigating","cause":"infrastructure"}',
+    '{"revision":1,"status":"failed","reason":"repair-action-failed","action":"constructor"}',
+  ].map((raw) => ({
+    label: `prior structure ${raw}`,
+    data: () => raw,
+    prior: "first" as const,
+    latest: "investigating" as const,
+  })),
+  { label: "with broken recovery", data: () => "{", brokenRecovery: true },
+  {
+    label: "with an unfinished investigation",
+    data: () => "{",
+    interrupted: true,
+  },
+  {
+    label: "duplicate revision",
+    data: (revision) =>
+      `{"revision":${revision},"revision":${revision + 1},"status":"investigating","cause":"infrastructure"}`,
+  },
 ];
-for (const { label, data, prior } of malformedRepairCases) {
+for (const {
+  label,
+  data,
+  prior,
+  latest,
+  brokenRecovery,
+  interrupted,
+} of malformedRepairCases) {
   test(`Investigator rejects malformed repair-state ${label} and repairs another Task in the same tick`, async (t) => {
     const investigated: string[] = [];
     const now = Date.now();
@@ -14053,7 +14110,10 @@ for (const { label, data, prior } of malformedRepairCases) {
       holdForDiagnosis(f, "host-error", sibling);
       t.mock.timers.setTime(now + 1000);
     }
-    const held = holdForDiagnosis(f);
+    const held = holdForDiagnosis(
+      f,
+      brokenRecovery ? "round-trip-limit" : "actor-failed",
+    );
     if (prior !== "last") {
       t.mock.timers.setTime(now + 1000);
       holdForDiagnosis(f, "host-error", sibling);
@@ -14067,9 +14127,45 @@ for (const { label, data, prior } of malformedRepairCases) {
     insertMalformedRepair(f, f.taskId, data(held.revision));
     if (prior) {
       f.store.workflowWrite((_db, audit) =>
-        recordRepair(audit, held, "infrastructure", { status: "fixed" }),
+        recordRepair(
+          audit,
+          held,
+          "infrastructure",
+          latest === "restart"
+            ? { status: "repairing", action: "restart-workplace-component" }
+            : { status: "investigating" },
+        ),
       );
     }
+    if (brokenRecovery)
+      f.store.workflowWrite((db) =>
+        db
+          .query("INSERT OR REPLACE INTO v2_recovery VALUES (?, 'null')")
+          .run(f.taskId),
+      );
+
+    if (interrupted) {
+      f.store.workflowWrite((db, audit) => {
+        const { cause } = heldDiagnosisContext(db, held, now);
+        audit.append("task.investigator-started", "task", f.taskId, {
+          executionId: randomUUID(),
+          revision: held.revision,
+          cause,
+          attachment: false,
+        });
+      });
+      assert.equal(f.store.v2HoldOwnedByAi(f.taskId), true);
+    }
+    const { repair, active } = f.store.workflowRead((db) => ({
+      repair: latestRepair(db, f.taskId),
+      active: db
+        .query<{ active: number }>(
+          `SELECT ${repairInProgress("s")} AS active FROM task_stages s WHERE s.task_id = ?`,
+        )
+        .get(f.taskId)?.active,
+    }));
+    assert.equal(repair, null);
+    assert.equal(active, 0);
 
     await assert.doesNotReject(async () => {
       assert.equal(await f.conductor().tick(), true);
@@ -14087,23 +14183,39 @@ for (const { label, data, prior } of malformedRepairCases) {
         request: { actor: "host", route: "repair-action-record" },
       },
     ]);
+    let inbox: ReturnType<typeof projectOperatorInbox> = [];
+    assert.doesNotThrow(() => {
+      inbox = projectOperatorInbox({ store: f.store, target: "fixture" });
+    });
     assert.ok(
-      projectOperatorInbox({ store: f.store, target: "fixture" }).some(
+      inbox.some(
         ({ kind, subject, weight }) =>
           kind === "task-v2-held" &&
           subject.taskId === f.taskId &&
           weight === "action",
       ),
     );
-    if (prior)
-      assert.doesNotThrow(() => {
-        assert.equal(
-          f.store.workflowRead((db) =>
-            hasRepairAttemptsRemaining(db, f.taskId),
-          ),
-          false,
-        );
-      });
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+    const readNow = () => operatorNow({ store: f.store, target: "fixture" });
+    let view: ReturnType<typeof readNow> | undefined;
+    assert.doesNotThrow(() => {
+      view = readNow();
+    });
+    const task = view?.goals.entries
+      .find(({ id }) => id === f.goalId)
+      ?.tasks.find(({ id }) => id === f.taskId);
+    assert.equal(task?.state, "human");
+    assert.notEqual(
+      task && "note" in task ? task.note : undefined,
+      "自動回復中",
+    );
+    let hasAttempts: boolean | undefined;
+    assert.doesNotThrow(() => {
+      hasAttempts = f.store.workflowRead((db) =>
+        hasRepairAttemptsRemaining(db, f.taskId),
+      );
+    });
+    assert.equal(hasAttempts, false);
   });
 }
 
@@ -14137,8 +14249,158 @@ for (const repair of [
   });
 }
 
+test("repair-action-record refusal gives an abandoned repair to the operator", () => {
+  using f = fixture({});
+  const held = holdForDiagnosis(f, "repair-failed");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.hold-command-rejected", "task", f.taskId, {
+      revision: held.revision,
+      stage: held.stage,
+      holdReason: held.holdReason,
+      request: { actor: "host", route: "repair-action-record" },
+    }),
+  );
+  assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+  assert.ok(
+    f.store
+      .inboxRows(false, at, true)
+      .some(
+        ({ kind, taskId, holdCommandRejected }) =>
+          kind === "task-v2-held" &&
+          taskId === f.taskId &&
+          holdCommandRejected === 1,
+      ),
+  );
+  assert.ok(
+    projectOperatorInbox({ store: f.store, target: "fixture" }).some(
+      ({ kind, subject, weight }) =>
+        kind === "task-v2-held" &&
+        subject.taskId === f.taskId &&
+        weight === "action",
+    ),
+  );
+});
+
+test("repair-state TypeScript and SQL agree on readable in-progress records", () => {
+  using f = fixture({});
+  const held = holdForDiagnosis(f);
+  const current = { revision: held.revision, cause: "infrastructure" };
+  for (const { data, active } of [
+    { data: { ...current, status: "investigating" }, active: true },
+    {
+      data: {
+        ...current,
+        status: "repairing",
+        action: "restart-workplace-component",
+      },
+      active: true,
+    },
+    {
+      data: { ...current, status: "repairing", action: "retry-stage" },
+      active: false,
+    },
+    { data: { ...current, status: "fixed" }, active: false },
+    {
+      data: {
+        ...current,
+        revision: held.revision - 1,
+        status: "investigating",
+      },
+      active: false,
+    },
+  ]) {
+    f.store.workflowWrite((_db, audit) =>
+      audit.append("task.repair-state", "task", f.taskId, data),
+    );
+    const { repair, fromSql } = f.store.workflowRead((db) => ({
+      repair: latestRepair(db, f.taskId),
+      fromSql: db
+        .query<{ active: number }>(
+          `SELECT ${repairInProgress("s")} AS active FROM task_stages s WHERE s.task_id = ?`,
+        )
+        .get(f.taskId)?.active,
+    }));
+    assert.ok(repair);
+    const fromTypeScript =
+      repair.revision === held.revision &&
+      (repair.status === "investigating" ||
+        (repair.status === "repairing" &&
+          repair.action === "restart-workplace-component"));
+    assert.equal(fromTypeScript, active);
+    assert.equal(fromSql, Number(active));
+  }
+});
+
+test("operatorNow projects only validated repair-state fields and authoritative metadata", () => {
+  using f = fixture({});
+  const held = holdForDiagnosis(f, "repair-failed");
+  const taskRef = f.store.getTask(f.taskId)!.ref;
+  const eventAt = f.store.workflowWrite((_db, audit) => {
+    audit.append("task.repair-state", "task", f.taskId, {
+      revision: held.revision,
+      cause: "infrastructure",
+      status: "failed",
+      reason: "valid-failure",
+      action: "retry-stage",
+      executionId: "fixture-execution",
+      taskId: "invalid-id",
+      taskRef: "invalid-ref",
+      at: "invalid-time",
+      unknown: "unexpected",
+      draftRecorded: 7,
+    });
+    return audit.at;
+  });
+  const read = () => operatorNow({ store: f.store, target: "fixture" });
+  assert.deepEqual(read().repairs, [
+    {
+      taskId: f.taskId,
+      taskRef,
+      at: eventAt,
+      revision: held.revision,
+      cause: "infrastructure",
+      status: "failed",
+      reason: "valid-failure",
+      action: "retry-stage",
+      executionId: "fixture-execution",
+    },
+  ]);
+  for (const invalid of [{ reason: 7 }, { executionId: {} }]) {
+    // Use another Task so the earlier invalid row cannot mask validation of this row.
+    const taskId = registerFixtureTask(
+      f,
+      f.goalId,
+      `Invalid ${Object.keys(invalid)[0]}`,
+    );
+    const state = holdForDiagnosis(f, "repair-failed", taskId);
+    const at = f.store.workflowWrite((_db, audit) => {
+      audit.append("task.repair-state", "task", taskId, {
+        revision: state.revision,
+        cause: "infrastructure",
+        status: "failed",
+        reason: "repair-action-failed",
+        ...invalid,
+      });
+      return audit.at;
+    });
+    const view = read();
+    assert.deepEqual(
+      view.repairs.find((row) => row.taskId === taskId),
+      {
+        taskId,
+        taskRef: f.store.getTask(taskId)!.ref,
+        at,
+        status: "withheld",
+      },
+    );
+    assert.deepEqual(view.repairBanner?.failures, [
+      { reason: "valid-failure", count: 1 },
+    ]);
+  }
+});
+
 for (const corruption of ["latest JSON", "prior JSON", "string revision"]) {
-  test(`operatorNow withholds corrupt repair-state (${corruption}) and lists other Goals and Tasks`, () => {
+  test(`operatorNow withholds corrupt repair-state ${corruption} and lists other Goals and Tasks`, () => {
     using f = fixture({});
     const otherGoal = registerFixtureGoal(f, "Goal with valid repair records");
     const otherTask = registerFixtureTask(f, otherGoal, "Task with a repair");

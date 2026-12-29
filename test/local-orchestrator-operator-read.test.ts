@@ -304,7 +304,7 @@ test("workplace.now keeps an active repair running and separates Task outcomes",
   const queued = f.add("Waiting for a slot", "implement", false);
   f.event(f.at, "task.repair-state", repairing, {
     revision: 0,
-    cause: "stall",
+    cause: "stalled",
     status: "repairing",
     action: "retry-stage",
   });

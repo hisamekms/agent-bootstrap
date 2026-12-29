@@ -76,6 +76,7 @@ import {
 import {
   listRepairDrafts,
   repairDraftForHold,
+  repairHoldRejected,
   repairInProgress,
   repairOwnsHold,
   type RepairDraftQuery,
@@ -1674,9 +1675,8 @@ const eventColumns =
   "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId, data";
 
 // A v2 hold the host or the Investigator is still working on.
-const v2AutomaticHold = (
-  s: string,
-) => `(${s}.hold_reason IN ('investigator-replan', 'scope-replan')
+const v2AutomaticHold = (s: string) => `(NOT ${repairHoldRejected(s)} AND (
+     ${s}.hold_reason IN ('investigator-replan', 'scope-replan')
   OR (${s}.stage = 'ai-review' AND ${s}.hold_reason = 'review-concern'
       AND ${s}.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${REVIEW_CONCERN_RECOVERY_MS / 1000} seconds'))
   OR ${v2PlanBaseHold(s)}
@@ -1690,9 +1690,10 @@ const v2AutomaticHold = (
         AND NOT EXISTS (SELECT 1 FROM events finished
           WHERE finished.subject_kind = 'task' AND finished.subject_id = ${s}.task_id
             AND finished.kind = 'task.investigator-finished'
-            AND json_extract(finished.data, '$.revision') = ${s}.revision)))`;
+            AND json_extract(finished.data, '$.revision') = ${s}.revision))))`;
 const v2AiHold = (s: string) =>
-  `(${s}.hold_reason = 'repair-failed' OR ${v2AutomaticHold(s)})`;
+  `((${s}.hold_reason = 'repair-failed' AND NOT ${repairHoldRejected(s)})
+    OR ${v2AutomaticHold(s)})`;
 
 // The action count and inbox share the same resolution and budget predicates.
 const laterTaskStatus = `EXISTS (
@@ -17258,11 +17259,11 @@ ${result.tail}`,
                 | "holdReason"
                 | "updatedAt"
                 | "prNumber"
-              >
+              > & { repairRejected: number }
             >(
               `SELECT s.task_id AS taskId, s.revision, s.stage,
                  s.hold_reason AS holdReason, s.updated_at AS updatedAt,
-                 s.pr_number AS prNumber
+                 s.pr_number AS prNumber, ${repairHoldRejected("s")} AS repairRejected
                FROM task_stages s
                JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
                JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
@@ -17277,7 +17278,18 @@ ${result.tail}`,
                 holdReason,
                 updatedAt,
                 prNumber,
+                repairRejected,
               }) => {
+                if (holdReason && repairRejected)
+                  return [
+                    {
+                      taskId,
+                      revision,
+                      kind: "task-v2-held",
+                      at: updatedAt,
+                      reason: holdReason,
+                    },
+                  ];
                 try {
                   const workflow = this.#v2TaskOperatorView(
                     taskId,
