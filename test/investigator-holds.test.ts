@@ -312,11 +312,21 @@ const settlementCases: SettlementCase[] = [
     }),
   ),
   {
-    label: "needs-scope supersedes a repair despite stage progress",
+    label: "scope-replan supersedes a repair despite stage progress",
+    to: "ai-review",
+    hold: "scope-replan",
+    expected: "superseded",
+  },
+  {
+    label: "needs-scope fails a repair despite stage progress",
     to: "ai-review",
     hold: "needs-scope",
-    stop: { kind: "scope-recovery", code: "needs-scope" },
-    expected: "superseded",
+    expected: "action-failed",
+  },
+  {
+    label: "needs-scope fails a repair without stage progress",
+    hold: "needs-scope",
+    expected: "action-failed",
   },
   ...(
     [

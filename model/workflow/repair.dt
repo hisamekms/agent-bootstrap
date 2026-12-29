@@ -32,7 +32,8 @@ context Workflow {
   }
 
   enum ActiveRepairStatus { Repairing Investigating }
-  // 診断できない human-only、境界違反、予算切れ、scope-recovery（needs-scope）などは LeavesConductor に含まれる。
+  // 診断できない human-only、境界違反、予算切れ、scope-recovery（scope-replan）などは LeavesConductor に含まれる。
+  // 保留コード needs-scope は Diagnosable に含まれる。
   enum RepairSettlementHold { NoHold Recoverable Diagnosable LeavesConductor }
   enum RepairSettlement { Unsettled Fixed Superseded ActionFailed }
 
@@ -48,9 +49,10 @@ context Workflow {
 
   // TypeScript は修復中だけ restartWorkplace を、取り下げ待ちの保留があるときだけ
   // withdrawPending を立てる。Investigating と restartWorkplace、NoHold と withdrawPending は同時に来ない。
-  // 人による再開や取り下げを優先する。調査中の遷移は、段階も保留も変わらない場合を含め、常に Superseded。
+  // 人による再開と、自動または人による取り下げを優先する。調査中の遷移は、段階も保留も変わらない場合を含め、常に Superseded。
   // 保留なしで修復中の段階が進めば Fixed、進行に当たらない段階変更なら Superseded。
-  // Diagnosable の保留つきで進めば ActionFailed、LeavesConductor の保留つきなら Superseded。
+  // 修復中（再起動以外）で Diagnosable の保留が付けば、段階が進んでも、変わらなくても、逆戻りでも ActionFailed。
+  // LeavesConductor の保留つきなら Superseded。
   // Workplace の再起動は finishWorkplaceRepair が自分で結果を記録するため、ActionFailed から外す。
   // Unsettled は修復中の次の三つの場合。Recoverable、再起動かつ Diagnosable、
   // または段階が変わらず保留もない場合。

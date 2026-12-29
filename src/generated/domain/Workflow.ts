@@ -1953,41 +1953,41 @@ export function isActiveRepairStatus(value: unknown): value is ActiveRepairStatu
     return ActiveRepairStatusValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:36 */
+/** @see model/workflow/repair.dt:37 */
 export type RepairSettlementHold = 'NoHold' | 'Recoverable' | 'Diagnosable' | 'LeavesConductor';
 
 /**
  * Names of RepairSettlementHold values in declaration order.
- * @see model/workflow/repair.dt:36
+ * @see model/workflow/repair.dt:37
  */
 export const RepairSettlementHoldValues = ['NoHold', 'Recoverable', 'Diagnosable', 'LeavesConductor'] as const satisfies readonly RepairSettlementHold[];
 
 /**
  * Whether the value is an exact RepairSettlementHold name.
- * @see model/workflow/repair.dt:36
+ * @see model/workflow/repair.dt:37
  */
 export function isRepairSettlementHold(value: unknown): value is RepairSettlementHold {
     return RepairSettlementHoldValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:37 */
+/** @see model/workflow/repair.dt:38 */
 export type RepairSettlement = 'Unsettled' | 'Fixed' | 'Superseded' | 'ActionFailed';
 
 /**
  * Names of RepairSettlement values in declaration order.
- * @see model/workflow/repair.dt:37
+ * @see model/workflow/repair.dt:38
  */
 export const RepairSettlementValues = ['Unsettled', 'Fixed', 'Superseded', 'ActionFailed'] as const satisfies readonly RepairSettlement[];
 
 /**
  * Whether the value is an exact RepairSettlement name.
- * @see model/workflow/repair.dt:37
+ * @see model/workflow/repair.dt:38
  */
 export function isRepairSettlement(value: unknown): value is RepairSettlement {
     return RepairSettlementValues.some((name) => name === value);
 }
 
-/** @see model/workflow/repair.dt:39 */
+/** @see model/workflow/repair.dt:40 */
 export interface RepairSettlementInput {
     readonly status: ActiveRepairStatus;
     readonly restartWorkplace: boolean;
@@ -2000,7 +2000,7 @@ export interface RepairSettlementInput {
 
 /**
  * Whether two RepairSettlementInput values are equal: by all their fields (ADR 0016).
- * @see model/workflow/repair.dt:39
+ * @see model/workflow/repair.dt:40
  */
 export function equalRepairSettlementInput(a: RepairSettlementInput, b: RepairSettlementInput): boolean {
     if (a === b) return true;
@@ -16142,7 +16142,7 @@ export function repairStageProgressed(previous: string, next: string): boolean {
 
 /**
  * @returns input.operatorResume || input.nextStage == "withdrawn" || input.withdrawPending ? RepairSettlement.Superseded : input.status == ActiveRepairStatus.Repairing && !input.restartWorkplace && input.hold == RepairSettlementHold.Diagnosable ? RepairSettlement.ActionFailed : input.status == ActiveRepairStatus.Repairing && input.nextStage != input.previousStage && input.hold == RepairSettlementHold.NoHold ? (repairStageProgressed(input.previousStage, input.nextStage) ? RepairSettlement.Fixed : RepairSettlement.Superseded) : input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.LeavesConductor ? RepairSettlement.Superseded : RepairSettlement.Unsettled
- * @see model/workflow/repair.dt:57
+ * @see model/workflow/repair.dt:59
  */
 export function repairSettlement(input: RepairSettlementInput): RepairSettlement {
     return (((input.operatorResume || (input.nextStage === 'withdrawn')) || input.withdrawPending) ? 'Superseded' : ((((input.status === 'Repairing') && !(input.restartWorkplace)) && (input.hold === 'Diagnosable')) ? 'ActionFailed' : ((((input.status === 'Repairing') && !(input.nextStage === input.previousStage)) && (input.hold === 'NoHold')) ? (repairStageProgressed(input.previousStage, input.nextStage) ? 'Fixed' : 'Superseded') : (((input.status === 'Investigating') || (input.hold === 'LeavesConductor')) ? 'Superseded' : 'Unsettled'))));

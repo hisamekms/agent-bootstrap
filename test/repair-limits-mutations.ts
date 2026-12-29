@@ -115,7 +115,7 @@ const settlementRules: RuleMutation[] = [
       [
         "(input.hold === 'NoHold')",
         "(input.hold === 'NoHold' || input.hold === 'LeavesConductor')",
-        "needs-scope supersedes a repair despite stage progress",
+        "scope-replan supersedes a repair despite stage progress",
       ],
       [
         "(input.hold === 'Diagnosable')",
