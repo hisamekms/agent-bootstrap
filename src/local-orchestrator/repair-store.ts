@@ -391,7 +391,7 @@ export function settleRepairOnTransition(
         ? "Recoverable"
         : hold.kind === "human-only" && hold.diagnosable
           ? "Diagnosable"
-          : "Other",
+          : "LeavesConductor",
     withdrawPending: next.holdReason === "withdraw-pending",
   });
   if (settlement === "Unsettled") return;
@@ -403,6 +403,7 @@ export function settleRepairOnTransition(
         ? {
             status: "failed",
             reason: "repair-action-failed",
+            // ActionFailed is only possible while repairing.
             ...(repairing && { action: repair.action }),
           }
         : { status: "failed", reason: "repair-superseded" };

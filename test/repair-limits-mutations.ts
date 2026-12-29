@@ -24,7 +24,7 @@ const resumeLimitTest = "Repair stops repeated failures of resume-task";
 const stageTest = "investigator repair stage: ";
 const stageCheck = "isRepairableStage(state.stage)";
 const runnableStages = ["plan", "implement", "check", "ai-review"];
-const settlementTest = "repair settlement matches f9dcd1aa";
+const settlementTest = "Repair settlement: ";
 
 type RuleMutation = readonly [
   name: string,
@@ -82,6 +82,12 @@ const settlementRules: RuleMutation[] = [
     "false",
     settlementTest,
   ]),
+  ...["plan", "implement", "check", "ai-review"].map((stage): RuleMutation => [
+    "repairStageProgressed",
+    `(previous === '${stage}')`,
+    "true",
+    settlementTest,
+  ]),
   ...(
     [
       ["input.operatorResume", "false"],
@@ -100,7 +106,7 @@ const settlementRules: RuleMutation[] = [
       ["!(input.nextStage === input.previousStage)", "true"],
       ["(input.hold === 'NoHold')", "true"],
       ["(input.status === 'Investigating')", "false"],
-      ["(input.hold === 'Other')", "false"],
+      ["(input.hold === 'LeavesConductor')", "false"],
       ["'Unsettled'", "'Superseded'"],
       [
         `${supersession} ? 'Superseded' : (${actionFailure} ? 'ActionFailed' :`,
@@ -161,7 +167,47 @@ const rules: RuleMutation[] = [
   ...settlementRules,
 ];
 
-const wiring: (readonly [path: string, ...RuleMutation])[] = [
+type WiringMutation = readonly [path: string, ...RuleMutation];
+
+const settlementWiring = (
+  [
+    ['? "NoHold"', '? "LeavesConductor"'],
+    ['hold.kind === "recoverable"', "false"],
+    ['hold.kind === "human-only" && hold.diagnosable', "false"],
+    ["hold.diagnosable", "true"],
+    [': "LeavesConductor"', ': "Recoverable"'],
+    ['if (settlement === "Unsettled") return;', ""],
+    ['? { status: "fixed" }', '? { status: "failed" }'],
+    ['reason: "repair-action-failed"', 'reason: "repair-superseded"'],
+    ['reason: "repair-superseded"', 'reason: "repair-action-failed"'],
+    ['? "fixed"', '? "superseded"'],
+    ['? "failed"', '? "superseded"'],
+    ['"superseded",', '"failed",'],
+    [
+      "if (repairing && !restartWorkplace && repair.executionId)",
+      "if (!restartWorkplace && repair.executionId)",
+    ],
+    [
+      "if (repairing && !restartWorkplace && repair.executionId)",
+      "if (repairing && repair.executionId)",
+    ],
+    [
+      "if (repairing && !restartWorkplace && repair.executionId)",
+      "if (repairing && !restartWorkplace)",
+    ],
+    ['next.holdReason === "withdraw-pending"', "false"],
+    ['reason === "operator-resume"', "false"],
+  ] as const
+).map(([before, after]): WiringMutation => [
+  store,
+  "settleRepairOnTransition",
+  before,
+  after,
+  settlementTest,
+]);
+
+const wiring: WiringMutation[] = [
+  ...settlementWiring,
   [
     "src/local-orchestrator/investigator.ts",
     "repairActionKinds",
@@ -322,7 +368,6 @@ function run(pattern: string, label: string, index?: number) {
       pattern,
       "test/investigator-holds.test.ts",
       "test/conductor-runtime.test.ts",
-      "test/repair-limits-equivalence.test.ts",
     ],
     {
       env: { ...process.env, AB_REPAIR_LIMITS_MUTATION: index?.toString() },
@@ -344,8 +389,13 @@ if (import.meta.main) {
   const baseline = run(pattern, "repair limits baseline");
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
-  for (const [index, { name, after, pattern }] of mutations.entries()) {
-    const label = `${name}: ${after.trim().replace(/\s+/g, " ")}`;
+  let detectedSettlementRules = 0;
+  let detectedSettlementWiring = 0;
+  for (const [
+    index,
+    { name, before, after, pattern, path },
+  ] of mutations.entries()) {
+    const label = `${name}: ${before.trim().replace(/\s+/g, " ")} → ${after.trim().replace(/\s+/g, " ")}`;
     const result = run(pattern, label, index);
     const failed = /^\(fail\) (?!<unknown>)([^\n]+)/m.exec(result.stderr)?.[1];
     if (
@@ -355,13 +405,20 @@ if (import.meta.main) {
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;
+      if (pattern === settlementTest) {
+        if (path === model) detectedSettlementRules++;
+        else detectedSettlementWiring++;
+      }
       console.log(`検出 ${label} — ${failed}`);
     } else {
       console.error(`未検出 ${label}\n${result.stdout}${result.stderr}`);
     }
   }
   console.log(
-    `${detected}/${mutations.length}（モデル ${rules.length}、うち修復の決着 ${settlementRules.length}、配線 ${wiring.length}）`,
+    `${detected}/${mutations.length}（モデル ${rules.length}、配線 ${wiring.length}）`,
+  );
+  console.log(
+    `実テストのみで検出した修復の決着の変異: モデル ${detectedSettlementRules}/${settlementRules.length}、配線 ${detectedSettlementWiring}/${settlementWiring.length}`,
   );
   assert.equal(detected, mutations.length);
 } else {

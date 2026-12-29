@@ -20,6 +20,7 @@ context Workflow {
   function repairableTaskStage(stage: String): Bool { runnableTaskStage(stage) }
 
   // 保存値との完全一致で判定する。done への遷移は元の段階を問わない。
+  // 段階の逆戻りや未知の段階への遷移は進行に含めない。
   function repairStageProgressed(previous: String, next: String): Bool {
     (previous == "plan" && next == "implement") ||
     (previous == "implement" && next == "check") ||
@@ -29,7 +30,8 @@ context Workflow {
   }
 
   enum ActiveRepairStatus { Repairing Investigating }
-  enum RepairSettlementHold { NoHold Recoverable Diagnosable Other }
+  // 診断できない human-only、境界違反、予算切れなどは LeavesConductor に含まれる。
+  enum RepairSettlementHold { NoHold Recoverable Diagnosable LeavesConductor }
   enum RepairSettlement { Unsettled Fixed Superseded ActionFailed }
 
   value RepairSettlementInput {
@@ -42,7 +44,13 @@ context Workflow {
     withdrawPending: Bool
   }
 
-  // 人による再開や取り下げを優先し、修復中は実際に段階が進んだときに成功とする。
+  // TypeScript は修復中だけ restartWorkplace を、取り下げ待ちの保留があるときだけ
+  // withdrawPending を立てる。Investigating と restartWorkplace、NoHold と withdrawPending は同時に来ない。
+  // 人による再開や取り下げを優先する。調査中の遷移（段階の変更や保留）は常に Superseded。
+  // 修復中は実際に段階が進めば Fixed、保留なしで逆戻りや未知の段階へ遷移すれば Superseded。
+  // Workplace の再起動は finishWorkplaceRepair が自分で結果を記録するため、ActionFailed から外す。
+  // Unsettled は修復中の次の三つの場合。Recoverable、再起動かつ Diagnosable、
+  // または段階が変わらず保留もない場合。
   function repairSettlement(input: RepairSettlementInput): RepairSettlement {
     input.operatorResume || input.nextStage == "withdrawn" || input.withdrawPending ? RepairSettlement.Superseded :
     input.status == ActiveRepairStatus.Repairing && !input.restartWorkplace &&
@@ -50,7 +58,7 @@ context Workflow {
     input.status == ActiveRepairStatus.Repairing && input.nextStage != input.previousStage &&
       input.hold == RepairSettlementHold.NoHold ?
         (repairStageProgressed(input.previousStage, input.nextStage) ? RepairSettlement.Fixed : RepairSettlement.Superseded) :
-    input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.Other ? RepairSettlement.Superseded :
+    input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.LeavesConductor ? RepairSettlement.Superseded :
     RepairSettlement.Unsettled
   }
 }
