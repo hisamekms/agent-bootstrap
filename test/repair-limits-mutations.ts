@@ -107,17 +107,37 @@ const settlementRules: RuleMutation[] = [
       ["(input.hold === 'NoHold')", "true"],
       ["(input.status === 'Investigating')", "false"],
       ["(input.hold === 'LeavesConductor')", "false"],
+      [
+        "(input.status === 'Investigating')",
+        "(input.status === 'Investigating' && (input.nextStage !== input.previousStage || input.hold !== 'NoHold'))",
+        "a transition without a stage or hold change supersedes an investigation",
+      ],
+      [
+        "(input.hold === 'NoHold')",
+        "(input.hold === 'NoHold' || input.hold === 'LeavesConductor')",
+        "needs-scope supersedes a repair despite stage progress",
+      ],
+      [
+        "(input.hold === 'Diagnosable')",
+        "(input.hold === 'Diagnosable' && input.nextStage === input.previousStage)",
+        "a diagnosable hold fails an ordinary repair action despite stage progress",
+      ],
+      [
+        "!(input.restartWorkplace)",
+        "(!input.restartWorkplace || input.nextStage !== input.previousStage)",
+        "the Workplace restart keeps a diagnosable hold unsettled despite stage progress",
+      ],
       ["'Unsettled'", "'Superseded'"],
       [
         `${supersession} ? 'Superseded' : (${actionFailure} ? 'ActionFailed' :`,
         `${actionFailure} ? 'ActionFailed' : (${supersession} ? 'Superseded' :`,
       ],
     ] as const
-  ).map(([before, after]): RuleMutation => [
+  ).map(([before, after, label = ""]): RuleMutation => [
     "repairSettlement",
     before,
     after,
-    settlementTest,
+    settlementTest + label,
   ]),
 ];
 
@@ -405,7 +425,7 @@ if (import.meta.main) {
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;
-      if (pattern === settlementTest) {
+      if (pattern.startsWith(settlementTest)) {
         if (path === model) detectedSettlementRules++;
         else detectedSettlementWiring++;
       }

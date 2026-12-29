@@ -218,6 +218,14 @@ const settlementCases: SettlementCase[] = [
   },
   {
     label:
+      "the Workplace restart keeps a diagnosable hold unsettled despite stage progress",
+    to: "ai-review",
+    hold: "env-missing",
+    repair: "restart-workplace-component",
+    expected: "unsettled",
+  },
+  {
+    label:
       "a settled Workplace restart leaves its action audit to the restart handler",
     to: "ai-review",
     repair: "restart-workplace-component",
@@ -249,6 +257,12 @@ const settlementCases: SettlementCase[] = [
     expected: "superseded",
   },
   {
+    label:
+      "a transition without a stage or hold change supersedes an investigation",
+    repair: "investigating",
+    expected: "superseded",
+  },
+  {
     label: "a diagnosable hold supersedes an investigation",
     hold: "env-missing",
     repair: "investigating",
@@ -263,6 +277,13 @@ const settlementCases: SettlementCase[] = [
   },
   {
     label: "a diagnosable hold fails an ordinary repair action",
+    hold: "env-missing",
+    expected: "action-failed",
+  },
+  {
+    label:
+      "a diagnosable hold fails an ordinary repair action despite stage progress",
+    to: "ai-review",
     hold: "env-missing",
     expected: "action-failed",
   },
@@ -290,6 +311,13 @@ const settlementCases: SettlementCase[] = [
       expected: "superseded",
     }),
   ),
+  {
+    label: "needs-scope supersedes a repair despite stage progress",
+    to: "ai-review",
+    hold: "needs-scope",
+    stop: { kind: "scope-recovery", code: "needs-scope" },
+    expected: "superseded",
+  },
   ...(
     [
       ["plan", "implement"],
@@ -357,14 +385,18 @@ for (const scenario of settlementCases) {
       ),
     );
     const prior = observations(f);
+    const stage = scenario.to ?? before.stage;
+    const hold = scenario.hold ?? null;
     assert.doesNotThrow(() =>
-      task(f, scenario.to ?? before.stage, scenario.hold ?? null, {
+      task(f, stage, hold, {
         reason: scenario.reason ?? "fixture-transition",
         stop: scenario.stop,
       }),
     );
     const next = f.stage();
     assert.equal(next.revision, before.revision + 1);
+    assert.equal(next.stage, stage);
+    assert.equal(next.holdReason, hold);
     const repairEvents = observations(f)
       .slice(prior.length)
       .filter(({ kind }) => kind.startsWith("task.repair-"));

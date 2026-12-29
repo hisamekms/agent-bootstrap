@@ -404,6 +404,7 @@ export function settleRepairOnTransition(
             status: "failed",
             reason: "repair-action-failed",
             // ActionFailed is only possible while repairing.
+            // The repairing check also narrows the type of repair.
             ...(repairing && { action: repair.action }),
           }
         : { status: "failed", reason: "repair-superseded" };
