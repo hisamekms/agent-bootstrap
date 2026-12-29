@@ -251,9 +251,9 @@ const wiring: WiringMutation[] = [
   ...settlementWiring,
   [
     "src/local-orchestrator/investigator.ts",
-    "repairActionKinds",
-    '"retry-stage": "RetryStage",\n  "resume-task": "ResumeTask",',
-    '"retry-stage": "ResumeTask",\n  "resume-task": "RetryStage",',
+    "repairActionNames",
+    'RetryStage: "retry-stage",\n  ResumeTask: "resume-task",',
+    'RetryStage: "resume-task",\n  ResumeTask: "retry-stage",',
     retryLimitTest,
   ],
   [

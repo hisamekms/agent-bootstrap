@@ -262,6 +262,7 @@ import {
   resumableV2Hold,
   v2TaskActionStateError,
   v2TaskCheckRequestMatches,
+  taskActionNames,
   type V2TaskAction,
 } from "./v2-task-action-rules.ts";
 import {
@@ -4778,17 +4779,7 @@ ${text}`,
     if (merge !== undefined && !isTaskMergeMethod(merge))
       throw new OrchestratorStoreError("merge-method-unsupported");
     if (merge !== undefined && action !== "approve") throw new ContractError();
-    oneOf(action, [
-      "approve",
-      "revise",
-      "rebuild",
-      "withdraw",
-      "resume",
-      "accept-merged",
-      "close-as-withdrawn",
-      "approve-checks",
-      "reject-checks",
-    ] as const);
+    oneOf(action, Object.values(taskActionNames));
     if (action === "revise") {
       const instruction = validateRetryNote(note);
       if (!instruction) throw new OrchestratorStoreError("retry-note-invalid");
