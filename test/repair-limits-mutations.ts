@@ -24,6 +24,7 @@ const resumeLimitTest = "Repair stops repeated failures of resume-task";
 const stageTest = "investigator repair stage: ";
 const stageCheck = "isRepairableStage(state.stage)";
 const runnableStages = ["plan", "implement", "check", "ai-review"];
+const settlementTest = "repair settlement matches f9dcd1aa";
 
 type RuleMutation = readonly [
   name: string,
@@ -60,6 +61,59 @@ function actionLimitMutation(
     pattern,
   ];
 }
+
+const supersession =
+  "((input.operatorResume || (input.nextStage === 'withdrawn')) || input.withdrawPending)";
+const actionFailure =
+  "(((input.status === 'Repairing') && !(input.restartWorkplace)) && (input.hold === 'Diagnosable'))";
+const progression =
+  "(((input.status === 'Repairing') && !(input.nextStage === input.previousStage)) && (input.hold === 'NoHold'))";
+const settlementRules: RuleMutation[] = [
+  ...[
+    "implement",
+    "check",
+    "ai-review",
+    "human-review",
+    "merge-queue",
+    "done",
+  ].map((stage): RuleMutation => [
+    "repairStageProgressed",
+    `(next === '${stage}')`,
+    "false",
+    settlementTest,
+  ]),
+  ...(
+    [
+      ["input.operatorResume", "false"],
+      ["(input.nextStage === 'withdrawn')", "false"],
+      ["input.withdrawPending", "false"],
+      [
+        actionFailure,
+        actionFailure.replace("(input.status === 'Repairing')", "true"),
+      ],
+      ["!(input.restartWorkplace)", "true"],
+      ["(input.hold === 'Diagnosable')", "!(input.hold === 'Diagnosable')"],
+      [
+        progression,
+        progression.replace("(input.status === 'Repairing')", "true"),
+      ],
+      ["!(input.nextStage === input.previousStage)", "true"],
+      ["(input.hold === 'NoHold')", "true"],
+      ["(input.status === 'Investigating')", "false"],
+      ["(input.hold === 'Other')", "false"],
+      ["'Unsettled'", "'Superseded'"],
+      [
+        `${supersession} ? 'Superseded' : (${actionFailure} ? 'ActionFailed' :`,
+        `${actionFailure} ? 'ActionFailed' : (${supersession} ? 'Superseded' :`,
+      ],
+    ] as const
+  ).map(([before, after]): RuleMutation => [
+    "repairSettlement",
+    before,
+    after,
+    settlementTest,
+  ]),
+];
 
 const rules: RuleMutation[] = [
   ...[3, 5].map((limit): RuleMutation => [
@@ -104,6 +158,7 @@ const rules: RuleMutation[] = [
     `return runnableTaskStage(stage) && stage !== "${stage}";`,
     stageTest + stage,
   ]),
+  ...settlementRules,
 ];
 
 const wiring: (readonly [path: string, ...RuleMutation])[] = [
@@ -267,6 +322,7 @@ function run(pattern: string, label: string, index?: number) {
       pattern,
       "test/investigator-holds.test.ts",
       "test/conductor-runtime.test.ts",
+      "test/repair-limits-equivalence.test.ts",
     ],
     {
       env: { ...process.env, AB_REPAIR_LIMITS_MUTATION: index?.toString() },
@@ -305,7 +361,7 @@ if (import.meta.main) {
     }
   }
   console.log(
-    `${detected}/${mutations.length}（モデル ${rules.length}、配線 ${wiring.length}）`,
+    `${detected}/${mutations.length}（モデル ${rules.length}、うち修復の決着 ${settlementRules.length}、配線 ${wiring.length}）`,
   );
   assert.equal(detected, mutations.length);
 } else {

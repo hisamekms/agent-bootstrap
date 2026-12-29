@@ -18,4 +18,39 @@ context Workflow {
 
   // 修復の結果を自動で実行に戻せるよう、修復はホストが走らせる段階に限る。
   function repairableTaskStage(stage: String): Bool { runnableTaskStage(stage) }
+
+  // 保存値との完全一致で判定する。done への遷移は元の段階を問わない。
+  function repairStageProgressed(previous: String, next: String): Bool {
+    (previous == "plan" && next == "implement") ||
+    (previous == "implement" && next == "check") ||
+    (previous == "check" && next == "ai-review") ||
+    (previous == "ai-review" && (next == "human-review" || next == "merge-queue")) ||
+    next == "done"
+  }
+
+  enum ActiveRepairStatus { Repairing Investigating }
+  enum RepairSettlementHold { NoHold Recoverable Diagnosable Other }
+  enum RepairSettlement { Unsettled Fixed Superseded ActionFailed }
+
+  value RepairSettlementInput {
+    status: ActiveRepairStatus
+    restartWorkplace: Bool
+    operatorResume: Bool
+    previousStage: String
+    nextStage: String
+    hold: RepairSettlementHold
+    withdrawPending: Bool
+  }
+
+  // 人による再開や取り下げを優先し、修復中は実際に段階が進んだときに成功とする。
+  function repairSettlement(input: RepairSettlementInput): RepairSettlement {
+    input.operatorResume || input.nextStage == "withdrawn" || input.withdrawPending ? RepairSettlement.Superseded :
+    input.status == ActiveRepairStatus.Repairing && !input.restartWorkplace &&
+      input.hold == RepairSettlementHold.Diagnosable ? RepairSettlement.ActionFailed :
+    input.status == ActiveRepairStatus.Repairing && input.nextStage != input.previousStage &&
+      input.hold == RepairSettlementHold.NoHold ?
+        (repairStageProgressed(input.previousStage, input.nextStage) ? RepairSettlement.Fixed : RepairSettlement.Superseded) :
+    input.status == ActiveRepairStatus.Investigating || input.hold == RepairSettlementHold.Other ? RepairSettlement.Superseded :
+    RepairSettlement.Unsettled
+  }
 }
