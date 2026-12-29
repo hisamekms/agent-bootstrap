@@ -115,6 +115,8 @@ test("repair settlement matches f9dcd1aa", () => {
       "null",
       JSON.stringify({ ...seed, status: "failed" }),
       JSON.stringify({ ...seed, status: "unknown" }),
+      JSON.stringify({ ...seed, status: "repairing", action: "constructor" }),
+      JSON.stringify({ ...seed, status: "repairing" }),
     ];
     const repairs = [
       undefined,
@@ -274,7 +276,7 @@ test("repair settlement matches f9dcd1aa", () => {
           stop,
         );
         if (!isDeepStrictEqual(current, expected))
-          assert.deepEqual(
+          assert.deepStrictEqual(
             current,
             expected,
             JSON.stringify({ repair, ...transition }),

@@ -17842,18 +17842,10 @@ ${result.tail}`,
     return this.#read(() => {
       const resolvedSubject =
         subjectId === null ? null : this.#taskId(this.#goalId(subjectId));
-      // Check the stored bytes so a NUL after valid JSON cannot be lost in
-      // SQLite text handling. Only the diagnostic read withholds that body.
-      const dataColumn =
-        mode === "diagnostic"
-          ? `CASE WHEN kind = 'task.repair-state' THEN
-             CASE WHEN instr(CAST(data AS BLOB), x'00') = 0 THEN data END
-           ELSE data END AS data`
-          : "data";
       return freeze(
         this.#db
-          .query<Omit<EventRow, "data"> & { data: string | null }>(
-            `SELECT ${eventColumns}, ${dataColumn} FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
+          .query<EventRow>(
+            `SELECT ${eventColumns}, data FROM events ${resolvedSubject === null ? "" : "WHERE subject_id = ?"} ORDER BY rowid DESC LIMIT ?`,
           )
           .all(
             ...(resolvedSubject === null ? [limit] : [resolvedSubject, limit]),
@@ -17861,7 +17853,6 @@ ${result.tail}`,
           .map(({ data, ...row }) => {
             let eventData: unknown;
             try {
-              if (data === null) throw new SyntaxError("NUL in repair-state");
               eventData = JSON.parse(data);
             } catch (error) {
               const { kind, at, subjectKind, subjectId } = row;

@@ -33,7 +33,7 @@ context Workflow {
 
   enum ActiveRepairStatus { Repairing Investigating }
   // 診断できない human-only、境界違反、予算切れ、scope-recovery（scope-replan）などは LeavesConductor に含まれる。
-  // 明示的な停止が渡されていれば、そちらを優先する。
+  // 保留があり、明示的な停止が渡されていれば、そちらを優先する。
   // 渡されていない場合、保留コード needs-scope は Diagnosable に含まれる。
   enum RepairSettlementHold { NoHold Recoverable Diagnosable LeavesConductor }
   enum RepairSettlement { Unsettled Fixed Superseded ActionFailed }

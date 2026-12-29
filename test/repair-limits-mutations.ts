@@ -673,6 +673,13 @@ wiring.push(
     "store.listEvents(options)",
     "events shows headers for corrupt repair-state rows",
   ],
+  [
+    orchestrator,
+    "listEvents",
+    'kind !== "task.repair-state" ||',
+    "",
+    "events shows headers for corrupt repair-state rows",
+  ],
 );
 
 const mutations = [
@@ -780,7 +787,7 @@ if (import.meta.main) {
         if (
           (ts.isFunctionDeclaration(node) ||
             ts.isVariableDeclaration(node) ||
-            ts.isMethodDeclaration(node)) &&
+            (ts.isMethodDeclaration(node) && node.body !== undefined)) &&
           node.name?.getText(file) === name
         )
           declarations.push(node);
