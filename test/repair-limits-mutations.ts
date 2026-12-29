@@ -37,6 +37,14 @@ const repairProjectionTest =
 const interruptedRepairTest =
   malformedRepairTest + " with an unfinished investigation";
 const withheldRepairTest = "operatorNow withholds corrupt repair-state";
+const mergeFenceTest = "merge fence ignores malformed repair-state events";
+const olderPrContentMatch = `(
+          (kind = 'task.pr-content-observed' AND json_extract(data, '$.digest') = ?4)
+          OR (kind = 'task.publish-ready' AND json_extract(data, '$.prContentDigest') = ?4)
+          OR (kind = 'task.publish-result'
+            AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
+            AND json_extract(data, '$.content') = ?4)
+        )`;
 
 type RuleMutation = readonly [
   name: string,
@@ -472,18 +480,70 @@ wiring.push(
     "operator can resume after repair-state rejection",
   ],
   [
-    orchestrator,
-    "listEvents",
-    'row.kind === "task.repair-state" &&',
-    "",
-    "listEvents opt-in handles malformed events for non-repair kind",
+    "src/publish/observed-pr.ts",
+    "wasPrContentOnOlderHead",
+    `AND CASE WHEN kind IN ('task.pr-content-observed', 'task.publish-ready', 'task.publish-result') THEN
+        json_extract(data, '$.number') = ?2
+        AND json_extract(data, '$.head') != ?3
+        AND ${olderPrContentMatch}
+      END`,
+    `AND json_extract(data, '$.number') = ?2
+      AND json_extract(data, '$.head') != ?3
+      AND ${olderPrContentMatch}`,
+    "publisher replaces an older observed edit with a pre-normalization digest after a malformed repair-state",
   ],
   [
-    orchestrator,
-    "listEvents",
-    'row.subjectKind === "task" &&',
-    "",
-    "listEvents opt-in handles malformed events for non-task subject",
+    "src/local-orchestrator/v2-host-check-store.ts",
+    "hostApprovalRebase",
+    `ON carry.subject_id = approval.subject_id AND carry.rowid > approval.rowid
+     WHERE approval.id = ? AND approval.subject_id = ?
+       AND CASE WHEN carry.subject_kind = 'task' AND carry.kind = 'host-check.v2-carried-over' THEN
+         json_extract(carry.data, '$.approvalId') = approval.id
+         AND json_extract(carry.data, '$.currentDigest') = ?
+       END`,
+    `ON carry.subject_kind = 'task' AND carry.subject_id = approval.subject_id
+       AND carry.rowid > approval.rowid AND carry.kind = 'host-check.v2-carried-over'
+     WHERE approval.id = ? AND approval.subject_id = ?
+       AND json_extract(carry.data, '$.approvalId') = approval.id
+       AND json_extract(carry.data, '$.currentDigest') = ?`,
+    "host Check rebase carries approval with malformed repair-state history",
+  ],
+  [
+    workflowStore,
+    "v2BaseFenced",
+    `WHERE CASE WHEN e.kind = 'task.publish-result' THEN
+       json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
+       AND json_extract(e.data, '$.mergeBase') = ?3 END`,
+    `WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND e.kind = 'task.publish-result'
+       AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
+       AND json_extract(e.data, '$.mergeBase') = ?3`,
+    mergeFenceTest,
+  ],
+  [
+    workflowStore,
+    "v2BaseFenced",
+    `WHERE CASE WHEN e.kind = 'task.publish-authorized' THEN
+       json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND json_extract(e.data, '$.step') = 'merge'
+       AND json_extract(e.data, '$.base') = ?3 END`,
+    `WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND e.kind = 'task.publish-authorized'
+       AND json_extract(e.data, '$.step') = 'merge'
+       AND json_extract(e.data, '$.base') = ?3`,
+    mergeFenceTest,
+  ],
+  [
+    "src/local-orchestrator/operator-read.ts",
+    "operatorTask",
+    "store.listTaskEventHeaders(id, 10)",
+    "store.listEvents({ subjectId: id, limit: 10 }).map(({ kind, at }) => ({ kind, at }))",
+    "operatorTask reads repair-state event metadata with deeply nested JSON",
   ],
 );
 
@@ -517,6 +577,7 @@ function run(pattern: string, label: string, index?: number) {
       "test/investigator-holds.test.ts",
       "test/conductor-runtime.test.ts",
       "test/local-orchestrator-operator-read.test.ts",
+      "test/task-publish.test.ts",
     ],
     {
       env: { ...process.env, AB_REPAIR_LIMITS_MUTATION: index?.toString() },

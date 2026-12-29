@@ -173,7 +173,7 @@ for (const [label, data] of [
   ["NUL suffix", '{"revision":0,"status":"fixed","cause":"infrastructure"}\0x'],
   ["deeply nested JSON", "[".repeat(20000) + "0" + "]".repeat(20000)],
 ] as const) {
-  test(`operatorTask reads repair-state event metadata with ${label}`, () => {
+  test(`operatorTask reads repair-state event metadata with ${label}`, (t) => {
     using fixture = orchestratorFixture("lo-task-repair-detail-");
     const { store } = fixture;
     const { task } = setup(store);
@@ -191,55 +191,21 @@ for (const [label, data] of [
       return audit.at;
     });
 
-    const detail = operatorTask(store, taskId);
-    assert.equal(detail?.id, taskId);
-    assert.deepEqual(detail?.events[0], {
-      kind: "task.repair-state",
-      at: recordedAt,
+    // Check the read path independently of the runtime's recursion limit.
+    const readEvents = t.mock.method(store, "listEvents");
+    assert.doesNotThrow(() => {
+      const detail = operatorTask(store, taskId);
+      assert.equal(detail?.id, taskId);
+      assert.deepEqual(detail?.events[0], {
+        kind: "task.repair-state",
+        at: recordedAt,
+      });
     });
+    assert.equal(readEvents.mock.callCount(), 0);
     if (label !== "deeply nested JSON")
       assert.throws(() => store.listEvents({ subjectId: taskId, limit: 10 }), {
         code: "read-failed",
       });
-  });
-}
-
-for (const [label, kind, subjectKind] of [
-  ["task repair-state", "task.repair-state", "task"],
-  ["non-repair kind", "task.stage-changed", "task"],
-  ["non-task subject", "task.repair-state", "goal"],
-] as const) {
-  test(`listEvents opt-in handles malformed events for ${label}`, () => {
-    using fixture = orchestratorFixture("lo-events-repair-detail-");
-    const { store } = fixture;
-    const { task } = setup(store);
-    const taskId = task("Task with unreadable event");
-    store.workflowWrite((db, audit) => {
-      audit.append("task.repair-state", "task", taskId, { revision: 0 });
-      db.exec("PRAGMA ignore_check_constraints = ON");
-      try {
-        db.query(
-          `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
-           VALUES (?, ?, ?, ?, ?, '{')`,
-        ).run(randomUUID(), audit.at, kind, subjectKind, taskId);
-      } finally {
-        db.exec("PRAGMA ignore_check_constraints = OFF");
-      }
-    });
-    const options = { subjectId: taskId, limit: 10 };
-    assert.throws(() => store.listEvents(options), { code: "read-failed" });
-    const read = () =>
-      store.listEvents({ ...options, omitMalformedRepairStates: true });
-    if (label === "task repair-state") {
-      assert.deepEqual(
-        read()
-          .filter((event) => event.kind === kind)
-          .map((event) => event.data),
-        [{ revision: 0 }],
-      );
-    } else {
-      assert.throws(read, { code: "read-failed" });
-    }
   });
 }
 

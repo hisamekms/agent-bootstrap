@@ -17768,11 +17768,15 @@ test(
 for (const movement of [
   "trigger",
   "unrelated",
+  "unrelated with malformed repair-state",
   "no triggers",
   "review rules",
 ] as const) {
+  const malformedRepair = movement === "unrelated with malformed repair-state";
   test(
-    `host Check rebase compares real Git trees with ${movement} movement`,
+    malformedRepair
+      ? "host Check rebase carries approval with malformed repair-state history"
+      : `host Check rebase compares real Git trees with ${movement} movement`,
     { timeout: 15_000 },
     async () => {
       using repo = checkRepository();
@@ -17803,20 +17807,18 @@ for (const movement of [
       const path = movement === "trigger" ? "grading/launch.sh" : "README.md";
       repo.advanceMain(path, "Moved main");
       await publishFixtureRebase(f.store, f, repo);
-      await conductor.tick();
+      if (malformedRepair) insertMalformedRepair(f, f.taskId, "{");
+      await assert.doesNotReject(() => conductor.tick());
       const renewed = f.store.v2HostCheckRequest(f.taskId);
-      const events = f.store.listEvents({ subjectId: f.taskId, limit: 100 });
-      const carry = events.find(
-        ({ kind }) => kind === "host-check.v2-carried-over",
-      );
-      if (movement === "unrelated") {
-        assert.equal(renewed, null);
+      const [carry] = recoveryEvents(f, "host-check.v2-carried-over");
+      if (movement === "unrelated" || malformedRepair) {
         assert.partialDeepStrictEqual(f.stage(), {
           stage: "ai-review",
           holdReason: null,
         });
+        assert.equal(renewed, null);
         assert.deepEqual(f.order, ["native", "native"]);
-        assert.partialDeepStrictEqual(carry?.data, {
+        assert.partialDeepStrictEqual(carry, {
           previousDigest: approved.pin.subjectDigest,
           currentDigest: approved.pin.subjectDigest,
         });

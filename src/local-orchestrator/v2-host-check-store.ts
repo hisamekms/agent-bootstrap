@@ -306,11 +306,12 @@ function hostApprovalRebase(
        json_extract(carry.data, '$.head') AS head,
        json_extract(carry.data, '$.journalAttempt') AS attempt
      FROM events approval JOIN events carry
-       ON carry.subject_kind = 'task' AND carry.subject_id = approval.subject_id
-       AND carry.rowid > approval.rowid AND carry.kind = 'host-check.v2-carried-over'
+       ON carry.subject_id = approval.subject_id AND carry.rowid > approval.rowid
      WHERE approval.id = ? AND approval.subject_id = ?
-       AND json_extract(carry.data, '$.approvalId') = approval.id
-       AND json_extract(carry.data, '$.currentDigest') = ?
+       AND CASE WHEN carry.subject_kind = 'task' AND carry.kind = 'host-check.v2-carried-over' THEN
+         json_extract(carry.data, '$.approvalId') = approval.id
+         AND json_extract(carry.data, '$.currentDigest') = ?
+       END
      ORDER BY carry.rowid DESC LIMIT 1`,
     )
     .get(approvalId, state.taskId, request.pin.subjectDigest ?? null);
