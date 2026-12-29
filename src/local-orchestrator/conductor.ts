@@ -102,12 +102,16 @@ type EveryConductorStageHasModelValue = Assert<
 const everyConductorStageHasModelValue: EveryConductorStageHasModelValue = true;
 void everyConductorStageHasModelValue;
 
-const toModelStage = Object.fromEntries(
-  Object.entries(fromModelStage).map(([modelStage, stage]) => [
-    stage,
-    modelStage,
-  ]),
-) as Record<Stage, Workflow.TaskFlow["state"]>;
+const toModelStage = {
+  plan: "Plan",
+  implement: "Implement",
+  check: "Check",
+  "ai-review": "AiReview",
+  "human-review": "HumanReview",
+  "merge-queue": "MergeQueue",
+  done: "Done",
+  withdrawn: "Withdrawn",
+} as const satisfies Record<Stage, Workflow.TaskFlow["state"]>;
 
 const commands = Workflow.anyStateTaskFlowCommands(taskFlowCommands);
 export { commands as taskFlowFromAnyState };

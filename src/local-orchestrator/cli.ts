@@ -188,15 +188,7 @@ type Command =
   | {
       kind: "task-review";
       id: string;
-      action:
-        | "approve"
-        | "revise"
-        | "rebuild"
-        | "withdraw"
-        | "accept-merged"
-        | "close-as-withdrawn"
-        | "approve-checks"
-        | "reject-checks";
+      action: (typeof v2TaskReviewActions)[number];
       noteFile?: string;
       merge?: "squash" | "merge" | "rebase";
     }

@@ -18,7 +18,16 @@ import {
   type DecisionStreak,
 } from "./decision-history.ts";
 import { decisionAskCardSchema } from "./decision-ask-card.ts";
-import { taskActionNames } from "./v2-task-action-rules.ts";
+export const operatorTaskReviewActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+] as const;
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -1034,7 +1043,7 @@ export async function taskReviewAction(
       "merge",
       "reviewDigest",
     ]);
-    const choice = oneOf(action, Object.values(taskActionNames));
+    const choice = oneOf(action, operatorTaskReviewActions);
     if (note !== undefined && choice !== "revise") throw new ContractError();
     if (merge !== undefined && choice !== "approve") throw new ContractError();
     if (merge === "rebase") return failure("merge-method-unsupported");

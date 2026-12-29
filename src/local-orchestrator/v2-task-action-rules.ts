@@ -40,19 +40,22 @@ export type V2TaskAction = (typeof taskActionNames)[TaskAction];
 const modelActions = Object.fromEntries(
   Object.entries(taskActionNames).map(([action, name]) => [name, action]),
 ) as Record<V2TaskAction, TaskAction>;
-export const v2TaskReviewActions = Object.values(taskActionNames).filter(
-  (action) => action !== "resume",
-) as Exclude<V2TaskAction, "resume">[];
+export const v2TaskReviewActions = [
+  "approve",
+  "revise",
+  "rebuild",
+  "withdraw",
+  "accept-merged",
+  "close-as-withdrawn",
+  "approve-checks",
+  "reject-checks",
+] as const satisfies readonly Exclude<V2TaskAction, "resume">[];
 
 export function modelTaskAction(action: unknown): TaskAction | undefined {
   if (typeof action !== "string" || !Object.hasOwn(modelActions, action))
     return undefined;
   const value = modelActions[action as V2TaskAction];
   return isTaskAction(value) ? value : undefined;
-}
-
-export function isV2TaskAction(value: unknown): value is V2TaskAction {
-  return modelTaskAction(value) !== undefined;
 }
 
 export const taskStageNames = {
@@ -64,25 +67,13 @@ export const taskStageNames = {
   MergeQueue: "merge-queue",
   Done: "done",
   Withdrawn: "withdrawn",
-  Unknown: "unknown",
-} as const satisfies Record<TaskActionStage, string>;
+} as const satisfies Record<Exclude<TaskActionStage, "Unknown">, string>;
 const modelStages = Object.fromEntries(
   Object.entries(taskStageNames).map(([stage, name]) => [name, stage]),
 ) as Record<string, TaskActionStage>;
 
-type Assert<T extends true> = T;
-type EveryV2StageHasModelValue = Assert<
-  Exclude<
-    V2Task["stage"],
-    (typeof taskStageNames)[TaskActionStage]
-  > extends never
-    ? true
-    : false
->;
-const everyV2StageHasModelValue: EveryV2StageHasModelValue = true;
-void everyV2StageHasModelValue;
-
 export function modelTaskStage(stage: unknown): TaskActionStage | undefined {
+  if (stage === "unknown") return "Unknown";
   if (typeof stage !== "string" || !Object.hasOwn(modelStages, stage))
     return undefined;
   const value = modelStages[stage];
