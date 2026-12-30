@@ -160,11 +160,7 @@ const wiring = [
   })),
   ...[
     ["numeric tier", '(tier !== "ai" && tier !== "human") ||'],
-    [
-      "missing reasons",
-      "!Array.isArray(reasons) ||\n    !reasons.every(knownReviewTierReason) ||",
-      "(Array.isArray(reasons) && !reasons.every(knownReviewTierReason)) ||",
-    ],
+    ["missing reasons", "!Array.isArray(reasons) ||", "false ||"],
     ["unknown reason entry", "!reasons.every(knownReviewTierReason) ||"],
     ["string paths", "!storedStrings(paths) ||"],
     ["negative outsidePredicted", "!reviewTierCount(outsidePredicted) ||"],
@@ -217,6 +213,22 @@ const wiring = [
       '(malformedReasons !== undefined && typeof malformedReasons !== "boolean")',
       "false",
     ],
+    [
+      "reason count limit",
+      "reasons.length > REVIEW_TIER_REASON_LIMIT ||",
+      "false ||",
+    ],
+    [
+      "duplicate reason check",
+      "new Set(reasons).size !== reasons.length ||",
+      "false ||",
+    ],
+    [
+      "path count limit",
+      "paths.length > REVIEW_TIER_PATH_LIMIT ||",
+      "false ||",
+    ],
+    ["plain text path check", "!paths.every(plainText) ||", "false ||"],
   ].map(([field, before, after]) => ({
     label: `saved review tier accepts ${field}`,
     path: "src/local-orchestrator/workflow-store.ts",
@@ -224,15 +236,36 @@ const wiring = [
     after: after ?? "",
     assertionFailure: true,
     test: [
-      `Review tier evidence normalizes ${field}$`,
+      field === "reason count limit"
+        ? "Review tier evidence normalizes too many review reasons$"
+        : field === "duplicate reason check"
+          ? "Review tier evidence normalizes duplicate review reasons$"
+          : field === "path count limit"
+            ? "Review tier evidence normalizes too many review paths$"
+            : field === "plain text path check"
+              ? "Review tier evidence normalizes control character review path$"
+              : `Review tier evidence normalizes ${field}$`,
       "test/db-read-boundary.test.ts",
     ],
   })),
   {
+    label: "saved review tier drops the marker from a malformed binding",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "// Preserve the marker when repairing the latest record's binding as well.\n  if (!saved || !validReviewTierBinding(saved))\n    return malformedReviewTier(saved?.malformedReasons === true);",
+    after:
+      "// Preserve the marker when repairing the latest record's binding as well.\n  if (!saved || !validReviewTierBinding(saved))\n    return malformedReviewTier();",
+    assertionFailure: true,
+    test: [
+      "Review tier evidence normalizes malformed binding with marker$",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
     label: "review tier skips the latest binding check for a nonmatching tuple",
     path: "src/local-orchestrator/workflow-store.ts",
     before:
-      "if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
+      "if (!saved || !validReviewTierBinding(saved))\n    return malformedReviewTier(saved?.malformedReasons === true);\n  if (!latest.matchesTuple) {",
     after:
       "if (!saved) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
     assertionFailure: true,
@@ -245,11 +278,24 @@ const wiring = [
     label: "Publisher marks every malformed review tier record",
     path: "src/publish/tasks.ts",
     before:
-      "malformedAuditExists ? evidence : { ...evidence, malformedReasons: true }",
+      "malformedAuditExists && !preserveMarker\n        ? evidence\n        : { ...evidence, malformedReasons: true }",
     after: "{ ...evidence, malformedReasons: true }",
     assertionFailure: true,
     test: [
       "multiple malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher drops an existing malformed marker during binding repair",
+    path: "src/publish/tasks.ts",
+    before:
+      "malformedAuditExists && !preserveMarker\n        ? evidence\n        : { ...evidence, malformedReasons: true }",
+    after:
+      "malformedAuditExists\n        ? evidence\n        : { ...evidence, malformedReasons: true }",
+    assertionFailure: true,
+    test: [
+      "malformed binding preserves its saved marker during repair",
       "test/task-publish.test.ts",
     ],
   },

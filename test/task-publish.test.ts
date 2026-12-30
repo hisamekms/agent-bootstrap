@@ -37,6 +37,7 @@ import {
   type IntegrationEvent,
 } from "../src/integration-journal.ts";
 import assert from "node:assert/strict";
+import { validReviewTier } from "../src/operator-ui/web/protocol.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -4736,6 +4737,7 @@ for (const scenario of [
   ".github/CODEOWNERS",
   ".github/dependabot.yml",
   ".github/actions/ci/action.yml",
+  ".github/a\tb.yml",
   ".gitmodules",
   ".gitattributes",
   "CODEOWNERS",
@@ -4843,8 +4845,11 @@ for (const scenario of [
             : scenario;
     assert.equal(tier?.tier, "human");
     assert.ok(Array.isArray(tier.reasons));
-    assert.ok(tier.reasons.includes(code), JSON.stringify(tier));
-    if (path || scenario.startsWith("rename-")) {
+    assert.ok(
+      tier.reasons.some((reason) => reason === code),
+      JSON.stringify(tier),
+    );
+    if ((path && !path.includes("\t")) || scenario.startsWith("rename-")) {
       assert.ok(Array.isArray(tier.paths));
       assert.ok(tier.paths.includes(path ?? githubPath));
     }
@@ -4854,6 +4859,18 @@ for (const scenario of [
     );
     assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
     assert.deepEqual(f.mergeCalls, []);
+    if (path?.includes("\t")) {
+      const revision = f.stage().revision;
+      await publisher.tick();
+      assert.equal(f.stage().revision, revision);
+      assert.equal(
+        f.events().filter(({ kind }) => kind === "task.review-tier").length,
+        1,
+      );
+      assert.ok(
+        validReviewTier(f.store.v2TaskOperatorView(f.taskId)?.reviewTier),
+      );
+    }
     f.action("approve");
     await publisher.tick();
     assert.deepEqual(f.mergeCalls, [{ number: 7, method: "merge", head }]);
@@ -4931,6 +4948,7 @@ function damageSavedReviewTier(
   f: ReturnType<typeof fixture>,
   changes: Record<string, unknown>,
 ) {
+  // listEvents は新しい順なので、.at(-1) は最初の AI 階層の記録を取る。
   const prior = f
     .events()
     .filter(({ kind }) => kind === "task.review-tier")
@@ -4971,6 +4989,101 @@ function assertMalformedReviewTierRepaired(
     0,
   );
 }
+
+for (const [label, changes] of [
+  [
+    "more than 12 reasons",
+    {
+      reasons: [
+        "project-human-only",
+        "goal-auto-merge-off",
+        "human-review-paths",
+        "repository-control-paths",
+        "protected-paths",
+        "check-approval",
+        "size-limit",
+        "diff-unavailable",
+        "rule-approval-void",
+        "rebase-collision",
+        "human-approval-not-carried",
+        "carry-source-unverified",
+        "review-tier-reasons-invalid",
+      ],
+    },
+  ],
+  ["more than 32 paths", { paths: Array(33).fill("src/file.ts") }],
+  ["control character path", { paths: ["src/\u0001file.ts"] }],
+] as const) {
+  test(`saved review tier ${label} is normalized for display and stays human`, async () => {
+    using f = fixture();
+    await prepareAiTier(f);
+    const publisher = f.publisher();
+    await publisher.tick();
+    const { revision } = f.stage();
+    damageSavedReviewTier(f, changes);
+
+    const displayed = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
+    assert.deepEqual(displayed, {
+      tier: "human",
+      reasons: ["review-tier-reasons-invalid"],
+      paths: [],
+    });
+    assert.ok(validReviewTier(displayed));
+    await publisher.tick();
+    assertMalformedReviewTierRepaired(f, revision);
+  });
+}
+
+test("a malformed marker on damaged saved evidence stays on the repaired record", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  const publisher = f.publisher();
+  await publisher.tick();
+  damageSavedReviewTier(f, { reasons: "broken", malformedReasons: true });
+
+  await publisher.tick();
+
+  const repaired = f.events().find(({ kind }) => kind === "task.review-tier");
+  assert.ok(repaired);
+  assert.equal(
+    (repaired.data as Record<string, unknown>).malformedReasons,
+    true,
+  );
+  assert.ok(
+    ((repaired.data as Record<string, unknown>).reasons as string[]).includes(
+      "review-tier-reasons-invalid",
+    ),
+  );
+  assert.equal(f.stage().stage, "human-review");
+  assert.deepEqual(f.mergeCalls, []);
+});
+
+test("a malformed binding preserves its saved marker during repair", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  const publisher = f.publisher();
+  await publisher.tick();
+  damageSavedReviewTier(f, { head: 7, malformedReasons: true });
+  const revision = f.stage().revision;
+
+  await publisher.tick();
+  const repaired = f.events().find(({ kind }) => kind === "task.review-tier");
+  assert.ok(repaired);
+  assert.equal(
+    (repaired.data as Record<string, unknown>).malformedReasons,
+    true,
+  );
+  assert.equal(f.stage().revision, revision + 1);
+  const repairRevision = f.stage().revision;
+
+  await publisher.tick();
+  assert.equal(f.stage().revision, repairRevision);
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.review-tier").length,
+    3,
+  );
+  assert.deepEqual(f.mergeCalls, []);
+});
 
 test(
   "multiple malformed saved review records for one Task are repaired and reported once",
