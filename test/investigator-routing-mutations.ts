@@ -839,9 +839,20 @@ if (import.meta.main) {
   for (const [index, mutation] of entries) {
     const result = run(index);
     const output = result.stdout + result.stderr;
-    if (mutation.expectPass && result.status === 0) {
-      detected++;
-      console.log("SAFE UNDER MODEL DRIFT " + mutation.label);
+    if (mutation.expectPass) {
+      if (result.status === 0) {
+        detected++;
+        console.log("SAFE UNDER MODEL DRIFT " + mutation.label);
+      } else {
+        notDetected.push(mutation.label);
+        console.error(
+          "UNSAFE UNDER MODEL DRIFT " +
+            mutation.label +
+            "\n" +
+            result.stdout +
+            result.stderr,
+        );
+      }
       continue;
     }
     const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(output)?.[1];
