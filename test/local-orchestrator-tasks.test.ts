@@ -168,6 +168,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -232,6 +233,7 @@ import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
   createV2HostCheckInputs,
+  ensurePrivateRepository,
   importGoalBase,
   localGit,
   runTask,
@@ -261,6 +263,52 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 };
 
 const budgets = { maxExecutionMs: 300_000, maxRetries: 5, maxTokens: 50 };
+
+test("concurrent Task setup publishes only a fully initialized repository", async () => {
+  using root = mkdtempDisposableSync(join(realpathSync(tmpdir()), "lo-repo-"));
+  const repository = join(root.path, "repository.git");
+  const firstReady = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "rename",
+    ): {
+      mockImplementation(implementation: typeof fs.rename): void;
+      mockRestore(): void;
+    };
+  };
+  const rename = fs.rename;
+  const spy = spyOn(fs, "rename");
+  let firstPublication = true;
+  spy.mockImplementation(async (source, destination) => {
+    if (destination === repository && firstPublication) {
+      firstPublication = false;
+      firstReady.resolve();
+      await releaseFirst.promise;
+    }
+    return rename(source, destination);
+  });
+  const first = ensurePrivateRepository(root.path);
+  try {
+    await Promise.race([firstReady.promise, first]);
+    await assert.rejects(fs.lstat(repository), { code: "ENOENT" });
+    assert.equal(await ensurePrivateRepository(root.path), repository);
+    const published = await fs.lstat(repository);
+    releaseFirst.resolve();
+    assert.equal(await first, repository);
+    assert.equal((await fs.lstat(repository)).ino, published.ino);
+    assert.equal(
+      typeof (await localGit(root.path, "lo/task-12345678").targetId()),
+      "string",
+    );
+    assert.deepEqual(await fs.readdir(root.path), ["repository.git"]);
+  } finally {
+    releaseFirst.resolve();
+    await first.catch(() => {});
+    spy.mockRestore();
+  }
+});
 
 test("a Task command follows the approved budget up to the Task ceiling", () => {
   assert.equal(TASK_EXECUTION_LIMIT_MS, 3_600_000);
