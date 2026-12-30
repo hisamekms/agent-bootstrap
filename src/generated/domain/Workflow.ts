@@ -885,28 +885,26 @@ export function isPlanningAdmission(value: unknown): value is PlanningAdmission 
 /**
  * @invariant integer.registered: registered contains only integers
  * @invariant integer.released: released contains only integers
- * @see model/workflow/goal-slots.dt:7
+ * @see model/workflow/goal-slots.dt:8
  */
 export interface GoalSlot {
     readonly registered: number;
     readonly released?: number;
-    readonly active: boolean;
-    readonly started: boolean;
-    readonly question: boolean;
+    readonly taskState: GoalSlotTaskState;
 }
 
 /**
  * Whether two GoalSlot values are equal: by all their fields (ADR 0016).
- * @see model/workflow/goal-slots.dt:7
+ * @see model/workflow/goal-slots.dt:8
  */
 export function equalGoalSlot(a: GoalSlot, b: GoalSlot): boolean {
     if (a === b) return true;
-    return a.registered === b.registered && sameOptional(a.released, b.released, ($12: number, $13: number) => $12 === $13) && a.active === b.active && a.started === b.started && a.question === b.question;
+    return a.registered === b.registered && sameOptional(a.released, b.released, ($12: number, $13: number) => $12 === $13) && equalGoalSlotTaskState(a.taskState, b.taskState);
 }
 
 /**
  * The invariants of GoalSlot that a value violates, in declaration order; empty when it holds them all.
- * @see model/workflow/goal-slots.dt:7
+ * @see model/workflow/goal-slots.dt:8
  */
 export function checkGoalSlot(goalSlot: GoalSlot): readonly ('integer.registered' | 'integer.released')[] {
     const violated: ('integer.registered' | 'integer.released')[] = [];
@@ -915,31 +913,7 @@ export function checkGoalSlot(goalSlot: GoalSlot): readonly ('integer.registered
     return violated;
 }
 
-/** @see model/workflow/goal-slots.dt:51 */
-export type GoalSlotEvent =
-    | { readonly kind: 'Reacquired'; }
-    | { readonly kind: 'Released'; }
-    | { readonly kind: 'StageRecorded'; }
-    | {
-          readonly kind: 'Registered';
-          readonly returned: boolean;
-      };
-
-/**
- * Whether two GoalSlotEvent values are equal: by `kind` and the fields of the variant (ADR 0016).
- * @see model/workflow/goal-slots.dt:51
- */
-export function equalGoalSlotEvent(a: GoalSlotEvent, b: GoalSlotEvent): boolean {
-    if (a === b) return true;
-    if (a.kind !== b.kind) return false;
-    if (a.kind === 'Registered') {
-        const y = b as Extract<GoalSlotEvent, { readonly kind: 'Registered' }>;
-        return a.returned === y.returned;
-    }
-    return true;
-}
-
-/** @see model/workflow/goal-slots.dt:59 */
+/** @see model/workflow/goal-slots.dt:17 */
 export interface GoalSlotTaskState {
     readonly active: boolean;
     readonly started: boolean;
@@ -948,11 +922,28 @@ export interface GoalSlotTaskState {
 
 /**
  * Whether two GoalSlotTaskState values are equal: by all their fields (ADR 0016).
- * @see model/workflow/goal-slots.dt:59
+ * @see model/workflow/goal-slots.dt:17
  */
 export function equalGoalSlotTaskState(a: GoalSlotTaskState, b: GoalSlotTaskState): boolean {
     if (a === b) return true;
     return a.active === b.active && a.started === b.started && a.question === b.question;
+}
+
+/** @see model/workflow/goal-slots.dt:57 */
+export type GoalSlotEvent = 'Reacquired' | 'Released' | 'StageRecorded';
+
+/**
+ * Names of GoalSlotEvent values in declaration order.
+ * @see model/workflow/goal-slots.dt:57
+ */
+export const GoalSlotEventValues = ['Reacquired', 'Released', 'StageRecorded'] as const satisfies readonly GoalSlotEvent[];
+
+/**
+ * Whether the value is an exact GoalSlotEvent name.
+ * @see model/workflow/goal-slots.dt:57
+ */
+export function isGoalSlotEvent(value: unknown): value is GoalSlotEvent {
+    return GoalSlotEventValues.some((name) => name === value);
 }
 
 /** @see model/workflow/goal-status.dt:2 */
@@ -16123,40 +16114,40 @@ export function planningAdmission(settled: boolean, blocked: boolean, attempts: 
 }
 
 /**
- * @returns slot.started && slot.released == null
- * @see model/workflow/goal-slots.dt:21
+ * @returns slot.taskState.started && slot.released == null
+ * @see model/workflow/goal-slots.dt:27
  */
 export function startedWithoutGoalSlotRelease(slot: GoalSlot): boolean {
-    return (slot.started && !(slot.released != null));
+    return (slot.taskState.started && !(slot.released != null));
 }
 
 /**
- * @returns slot.active && startedWithoutGoalSlotRelease(slot)
- * @see model/workflow/goal-slots.dt:26
+ * @returns slot.taskState.active && startedWithoutGoalSlotRelease(slot)
+ * @see model/workflow/goal-slots.dt:32
  */
 export function holdsGoalSlot(slot: GoalSlot): boolean {
-    return (slot.active && startedWithoutGoalSlotRelease(slot));
+    return (slot.taskState.active && startedWithoutGoalSlotRelease(slot));
 }
 
 /**
  * @returns slot.released ?? slot.registered
- * @see model/workflow/goal-slots.dt:31
+ * @see model/workflow/goal-slots.dt:37
  */
 export function goalSlotPosition(slot: GoalSlot): number {
     return (slot.released ?? slot.registered);
 }
 
 /**
- * @returns sibling.active && !sibling.question && (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
- * @see model/workflow/goal-slots.dt:36
+ * @returns sibling.taskState.active && !sibling.taskState.question && (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
+ * @see model/workflow/goal-slots.dt:42
  */
 export function countsAheadOf(sibling: GoalSlot, candidatePosition: number): boolean {
-    return ((sibling.active && !(sibling.question)) && (holdsGoalSlot(sibling) || (goalSlotPosition(sibling) < candidatePosition)));
+    return ((sibling.taskState.active && !(sibling.taskState.question)) && (holdsGoalSlot(sibling) || (goalSlotPosition(sibling) < candidatePosition)));
 }
 
 /**
  * @returns startedWithoutGoalSlotRelease(candidate) || ahead < limit
- * @see model/workflow/goal-slots.dt:43
+ * @see model/workflow/goal-slots.dt:49
  */
 export function goalSlotEligible(candidate: GoalSlot, ahead: number, limit: number): boolean {
     return (startedWithoutGoalSlotRelease(candidate) || (ahead < limit));
@@ -16164,7 +16155,7 @@ export function goalSlotEligible(candidate: GoalSlot, ahead: number, limit: numb
 
 /**
  * @returns "investigator-release-slot"
- * @see model/workflow/goal-slots.dt:48
+ * @see model/workflow/goal-slots.dt:54
  */
 export function investigatorReleaseSlotReason(): string {
     return 'investigator-release-slot';
@@ -16172,34 +16163,34 @@ export function investigatorReleaseSlotReason(): string {
 
 /**
  * @returns current ?. registered ?? position
- * @see model/workflow/goal-slots.dt:66
+ * @see model/workflow/goal-slots.dt:67
  */
 export function goalSlotRegistrationPosition(current: GoalSlot | undefined, position: number): number {
     return (current?.registered ?? position);
 }
 
 /**
- * @returns match (event) { Reacquired => false, Released => true, StageRecorded => current ?. released != null, Registered { returned } => returned }
- * @see model/workflow/goal-slots.dt:71
+ * @returns match (event) { Reacquired => false, Released => true, StageRecorded => current ?. released != null }
+ * @see model/workflow/goal-slots.dt:72
  */
-export function goalSlotIsReturned(current: GoalSlot | undefined, event: GoalSlotEvent): boolean {
-    return (() => { const $31 = event; return $31?.kind === 'Reacquired' ? false : $31?.kind === 'Released' ? true : $31?.kind === 'StageRecorded' ? (current?.released != null) : $31?.kind === 'Registered' ? $31.returned : $unexpectedMatch('Workflow.GoalSlotEvent', $31, 'kind'); })();
+export function goalSlotIsReleased(current: GoalSlot | undefined, event: GoalSlotEvent): boolean {
+    return (() => { const $31 = event as GoalSlotEvent; switch ($31) { case 'Reacquired': return false; case 'Released': return true; case 'StageRecorded': return (current?.released != null); default: return $unexpectedMatch('Workflow.GoalSlotEvent', $31); } })();
 }
 
 /**
- * @returns match (event) { StageRecorded => current ?. released ?? position, Reacquired | Released | Registered => position }
- * @see model/workflow/goal-slots.dt:81
+ * @returns match (event) { Reacquired | Released => position, StageRecorded => current ?. released }
+ * @see model/workflow/goal-slots.dt:83
  */
-export function goalSlotReturnPosition(current: GoalSlot | undefined, event: GoalSlotEvent, position: number): number {
-    return (() => { const $32 = event; return $32?.kind === 'StageRecorded' ? (current?.released ?? position) : $32?.kind === 'Reacquired' || $32?.kind === 'Released' || $32?.kind === 'Registered' ? position : $unexpectedMatch('Workflow.GoalSlotEvent', $32, 'kind'); })();
+export function goalSlotReleasePosition(current: GoalSlot | undefined, event: GoalSlotEvent, position: number): number | undefined {
+    return (() => { const $32 = event as GoalSlotEvent; switch ($32) { case 'Reacquired': case 'Released': return position; case 'StageRecorded': return current?.released; default: return $unexpectedMatch('Workflow.GoalSlotEvent', $32); } })();
 }
 
 /**
- * @returns match (event) { Reacquired => current ?? recorded, Released | StageRecorded | Registered => recorded }
- * @see model/workflow/goal-slots.dt:89
+ * @returns match (event) { Reacquired => current ?. taskState ?? recorded, Released | StageRecorded => recorded }
+ * @see model/workflow/goal-slots.dt:93
  */
-export function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlotTaskState | undefined): GoalSlotTaskState {
-    return (() => { const $33 = event; return $33?.kind === 'Reacquired' ? (current ?? recorded) : $33?.kind === 'Released' || $33?.kind === 'StageRecorded' || $33?.kind === 'Registered' ? recorded : $unexpectedMatch('Workflow.GoalSlotEvent', $33, 'kind'); })();
+export function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlot | undefined): GoalSlotTaskState {
+    return (() => { const $33 = event as GoalSlotEvent; switch ($33) { case 'Reacquired': return (current?.taskState ?? recorded); case 'Released': case 'StageRecorded': return recorded; default: return $unexpectedMatch('Workflow.GoalSlotEvent', $33); } })();
 }
 
 /**

@@ -1,14 +1,20 @@
 context Workflow {
   // 記録をたどり、Task が枠を使えるようになった時刻と Pacing の枠が空いた時刻を決める。
-  // 開始の関門を決める SQL とは既知のずれが三つある。
+  // 開始の関門を決める SQL とは既知のずれが四つある。
   // ・拒否された段階記録も再生する。
   // ・段階が終われば、実行が残っていてもその枠を数えない。
   // ・候補自身が終わったかどうかは開始可能の判定に使わない。
+  // ・移動先を欠く段階記録を、既知の Task なら取り直しとして再生する。
   value GoalSlot {
     // Task が最初に登録された順番。
     registered: Int
     // 枠を最後に返した順番。枠を取り直すと消える。
     released: Int?
+    taskState: GoalSlotTaskState
+  }
+
+  // 段階の記録から分かる Task の状態。
+  value GoalSlotTaskState {
     // Task が終端に達していなければ真。
     active: Bool
     // Task が開始に使う base を持っていれば真。
@@ -19,12 +25,12 @@ context Workflow {
 
   // 開始済みで、現在は枠を返していない Task を判定する。
   function startedWithoutGoalSlotRelease(slot: GoalSlot): Bool {
-    slot.started && slot.released == null
+    slot.taskState.started && slot.released == null
   }
 
   // 終わっていない Task のうち、開始済みで枠を返していないものが枠を持つ。
   function holdsGoalSlot(slot: GoalSlot): Bool {
-    slot.active && startedWithoutGoalSlotRelease(slot)
+    slot.taskState.active && startedWithoutGoalSlotRelease(slot)
   }
 
   // 枠を返した Task は返した位置に並び直し、それ以外は登録位置に並ぶ。
@@ -34,7 +40,7 @@ context Workflow {
 
   // 終わった Task と質問待ちを除き、枠を持つか候補より先に並ぶ Task を数える。
   function countsAheadOf(sibling: GoalSlot, candidatePosition: Int): Bool {
-    sibling.active && !sibling.question &&
+    sibling.taskState.active && !sibling.taskState.question &&
       (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
   }
 
@@ -47,19 +53,14 @@ context Workflow {
   // Investigator が枠を返した段階変更に付ける理由。
   function investigatorReleaseSlotReason(): String { "investigator-release-slot" }
 
-  // 登録時点で枠を返したことも分かっている場合は、登録と同じ位置を返却位置にする。
-  union GoalSlotEvent {
+  // Task の初回記録は現在の状態がない（current が null）ことで表す。
+  enum GoalSlotEvent {
+    // 枠を取り直した記録。移動先のない既知の Task の記録もここに当たる。
     Reacquired
+    // 枠の返却理由を伴う段階記録。初回なら登録と同じ位置で返却する。
     Released
+    // 返却を伴わない段階記録。移動先のない初回記録もここに当たる。
     StageRecorded
-    Registered { returned: Bool }
-  }
-
-  // 段階の記録から分かる Task の状態。
-  value GoalSlotTaskState {
-    active: Bool
-    started: Bool
-    question: Bool
   }
 
   // 登録位置は最初の出来事で決まり、以後は引き継ぐ。
@@ -68,28 +69,31 @@ context Workflow {
   }
 
   // 取り直しは返却を消し、段階記録は返却の有無を引き継ぐ。
-  function goalSlotIsReturned(current: GoalSlot?, event: GoalSlotEvent): Bool {
+  function goalSlotIsReleased(current: GoalSlot?, event: GoalSlotEvent): Bool {
     match (event) {
       Reacquired => false,
       Released => true,
-      StageRecorded => current?.released != null,
-      Registered { returned } => returned
+      StageRecorded => current?.released != null
     }
   }
 
-  // 返却済みなら、段階記録では以前の返却位置を使い、返却と登録では今回の位置を使う。
-  function goalSlotReturnPosition(current: GoalSlot?, event: GoalSlotEvent, position: Int): Int {
+  // 返却済みの Task だけが返却位置を持つ。返し直したときも今回の位置を使う。
+  // dt 0.21 は null を返せないため、goalSlotIsReleased が真のときだけ呼ぶ。
+  // したがって取り直しの枝には届かず、段階記録には以前の返却位置がある。
+  function goalSlotReleasePosition(current: GoalSlot?, event: GoalSlotEvent, position: Int): Int? {
     match (event) {
-      StageRecorded => current?.released ?? position,
-      Reacquired | Released | Registered => position
+      Reacquired | Released => position,
+      StageRecorded => current?.released
     }
   }
 
   // 枠の取り直しは段階を変えない。それ以外の出来事では、記録された Task の状態を採用する。
-  function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlotTaskState?): GoalSlotTaskState {
+  // 取り直しは既知の Task に限る。dt 0.21 では出来事と current の有無を引数の型で結び付けられず、
+  // 取り直しの枝を GoalSlotTaskState にするため、再生では届かない recorded を補う。
+  function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlot?): GoalSlotTaskState {
     match (event) {
-      Reacquired => current ?? recorded,
-      Released | StageRecorded | Registered => recorded
+      Reacquired => current?.taskState ?? recorded,
+      Released | StageRecorded => recorded
     }
   }
 }

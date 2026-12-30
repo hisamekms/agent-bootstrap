@@ -59,10 +59,10 @@ import {
   countsAheadOf,
   executorQuestionHold,
   goalSlotEligible,
-  goalSlotIsReturned,
+  goalSlotIsReleased,
   goalSlotPosition,
   goalSlotRegistrationPosition,
-  goalSlotReturnPosition,
+  goalSlotReleasePosition,
   goalSlotTaskState,
   holdsGoalSlot,
   humanApprovalRecorded,
@@ -803,6 +803,8 @@ export function recordTaskPacingProposal(
   );
 }
 
+// 開始判定の SQL は task.repair-slot-acquired だけを取り直しとみなす。
+// 再生は、既知の Task の段階記録で to が欠けていても取り直しとして読む。
 const releasedV2Slot = (taskId: string) => `(
   SELECT CASE WHEN kind = 'task.stage-changed' THEN rowid END
   FROM events WHERE subject_kind = 'task' AND subject_id = ${taskId}
@@ -3557,36 +3559,31 @@ function v2SlotEvents(db: Connection, goalId: string, taskId?: string) {
 
 function updateGoalSlot(event: SlotEvent, previous?: GoalSlot): GoalSlot {
   const stage = String(event.stage || "");
-  const returned = event.reason === investigatorReleaseSlotReason();
-  // 取り直しの記録には移動先がない。移動先を欠く段階変更も同じ形で読む。
-  // 初回は取り直す枠がまだないため、返却理由があれば返却済みとして登録する。
+  const hasReleaseReason = event.reason === investigatorReleaseSlotReason();
+  // 取り直しの記録と、既知の Task の移動先を欠く段階記録は同じ形で読む。
+  // 初回は返却理由があれば返却、それ以外は通常の段階記録として読む。
   const change: GoalSlotEvent =
     stage === "" && previous !== undefined
-      ? { kind: "Reacquired" }
-      : previous === undefined
-        ? { kind: "Registered", returned }
-        : returned
-          ? { kind: "Released" }
-          : { kind: "StageRecorded" };
+      ? "Reacquired"
+      : hasReleaseReason
+        ? "Released"
+        : "StageRecorded";
   const position = event.eventOrder;
-  const returnedSlot = goalSlotIsReturned(previous, change);
-  const { active, started, question } = goalSlotTaskState(
-    change,
-    {
-      active: !terminalTaskStage(stage),
-      started: event.base !== null,
-      question: event.hold === executorQuestionHold(),
-    },
-    previous,
-  );
+  const releasePosition = goalSlotIsReleased(previous, change)
+    ? goalSlotReleasePosition(previous, change, position)
+    : undefined;
   return {
     registered: goalSlotRegistrationPosition(previous, position),
-    ...(returnedSlot && {
-      released: goalSlotReturnPosition(previous, change, position),
-    }),
-    active,
-    started,
-    question,
+    ...(releasePosition !== undefined && { released: releasePosition }),
+    taskState: goalSlotTaskState(
+      change,
+      {
+        active: !terminalTaskStage(stage),
+        started: event.base !== null,
+        question: event.hold === executorQuestionHold(),
+      },
+      previous,
+    ),
   };
 }
 

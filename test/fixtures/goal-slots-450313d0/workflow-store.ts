@@ -1,4 +1,4 @@
-// 66264ac9 の枠の再生処理。記録の読み方も当時のまま固定する。
+// 450313d0 の枠の再生処理。記録の読み方も当時のまま固定する。
 import type { Connection } from "../../../src/local-orchestrator/store.ts";
 import type { V2Task } from "../../../src/local-orchestrator/workflow-store.ts";
 

@@ -10,9 +10,10 @@ import {
   startableV2TaskIds,
   v2GoalSlotReadyEvent,
   v2PacingTargetRelease,
+  v2SlotReleased,
   type V2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
-import * as previous from "./fixtures/goal-slots-66264ac9/workflow-store.ts";
+import * as previous from "./fixtures/goal-slots-450313d0/workflow-store.ts";
 
 const goalId = "goal";
 const taskIds = ["a", "b", "c"];
@@ -59,8 +60,8 @@ function captureSql(run: (db: Connection) => unknown) {
   return queries[0]!;
 }
 
-test("枠を判定する 3 つの SQL が 66264ac9 と一文字ずつ一致する", () => {
-  // 312c0c70 で保存したクエリ本体は 66264ac9 でも同じ。
+test("枠を判定する 3 つの SQL が 450313d0 と一文字ずつ一致する", () => {
+  // 312c0c70 で保存したクエリ本体は 450313d0 でも同じ。
   const slots = readFileSync(
     new URL(
       "./fixtures/runnable-task-stage-312c0c70/first-v2-tasks.sql",
@@ -211,8 +212,22 @@ test("枠の再生を 3 Task の記録の全順序で比較する", { timeout: 3
             compareHistory([...registration, first, second, third]);
     }
   }
-  assert.equal(histories, 168_553);
-  assert.equal(comparisons, 1_516_977);
+
+  // A → B → A も調べる。質問待ちによる除外は上で比較済みなので、ここでは返却位置に絞る。
+  const interleavedAt = (id: string, order: number) =>
+    representativeAt(id, order).filter(({ hold }) => hold === null);
+  for (const firstId of taskIds) {
+    for (const secondId of taskIds.filter((id) => id !== firstId)) {
+      const secondEvents = interleavedAt(secondId, 5);
+      const thirdEvents = interleavedAt(firstId, 6);
+      for (const first of interleavedAt(firstId, 4))
+        for (const second of secondEvents)
+          for (const third of thirdEvents)
+            compareHistory([...registration, first, second, third]);
+    }
+  }
+  assert.equal(histories, 172_927);
+  assert.equal(comparisons, 1_556_343);
   console.log(`枠の再生 ${histories} 履歴、比較 ${comparisons} 件、差分 0 件`);
 });
 
@@ -250,7 +265,7 @@ function slotDatabase() {
   };
 }
 
-test("拒否された段階記録による SQL と再生のずれが 66264ac9 と一致する", () => {
+test("拒否された段階記録による SQL と再生のずれが 450313d0 と一致する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   const waiting = task("b");
@@ -289,7 +304,7 @@ test("拒否された段階記録による SQL と再生のずれが 66264ac9 �
   assert.equal(ready()?.at, at(5));
 });
 
-test("壊れた base と移動先の欠けた段階記録の扱いが 66264ac9 と一致する", () => {
+test("壊れた base と移動先の欠けた段階記録の扱いが 450313d0 と一致する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   const release = () => {
@@ -319,13 +334,39 @@ test("壊れた base と移動先の欠けた段階記録の扱いが 66264ac9 �
       reason: "investigator-release-slot",
     });
     assert.equal(release(), undefined);
+    // SQL は返却理由を読み、取り直しの記録種別が来るまでは返却済みと判定する。
+    assert.equal(v2SlotReleased(db, "a"), true);
+    assert.equal(v2SlotReleased(db, "a"), previous.v2SlotReleased(db, "a"));
     const candidate = task("a", base);
     const actual = v2GoalSlotReadyEvent(db, candidate, 1);
     assert.deepEqual(actual, previous.v2GoalSlotReadyEvent(db, candidate, 1));
     assert.equal(actual?.eventOrder, 1);
     record("a", 4, { to: "done" });
     assert.equal(release()?.eventOrder, 4);
+    record("a", 5, {}, "task.repair-slot-acquired");
+    assert.equal(v2SlotReleased(db, "a"), false);
+    assert.equal(v2SlotReleased(db, "a"), previous.v2SlotReleased(db, "a"));
   }
+});
+
+test("枠を返し直すと今回の返却位置で候補が開始可能になる", () => {
+  using fixture = slotDatabase();
+  const { db, record } = fixture;
+  const candidate = task("b");
+  const released = { to: "plan", reason: "investigator-release-slot" };
+  const readyOrder = () => {
+    const ready = v2GoalSlotReadyEvent(db, candidate, 1);
+    assert.deepEqual(ready, previous.v2GoalSlotReadyEvent(db, candidate, 1));
+    return ready?.eventOrder;
+  };
+  record("a", 1, { to: "plan" });
+  record("b", 2, { to: "plan" });
+  record("a", 3, released);
+  assert.equal(readyOrder(), 3);
+  record("b", 4, released);
+  assert.equal(readyOrder(), undefined);
+  record("a", 5, released);
+  assert.equal(readyOrder(), 5);
 });
 
 test("移動先のない初回記録でも返却理由があれば返却済みで登録する", () => {
@@ -340,7 +381,7 @@ test("移動先のない初回記録でも返却理由があれば返却済み�
   assert.equal(ready, undefined);
 });
 
-test("返却位置の引き継ぎと取り直しによる Pacing の枠の復帰を 66264ac9 と比較する", () => {
+test("返却位置の引き継ぎと取り直しによる Pacing の枠の復帰を 450313d0 と比較する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   record("a", 1, { to: "implement", base });
