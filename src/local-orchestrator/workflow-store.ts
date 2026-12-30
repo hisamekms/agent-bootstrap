@@ -23,7 +23,11 @@ import {
 } from "../publish/port.ts";
 import type { PacingCandidate } from "./pacing.ts";
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
-import { carrySourceUnverified } from "./review-reasons.ts";
+import {
+  carrySourceUnverified,
+  knownReviewTierReason,
+  reviewTierReasonsInvalid,
+} from "./review-reasons.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
 import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
@@ -2779,39 +2783,94 @@ export function v2MergeApproval(
     : null;
 }
 
-export type RecordedReviewTier = { [Field in keyof ReviewTier]: unknown };
+function reviewTierCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validReviewTierBinding(saved: Record<string, unknown>) {
+  const {
+    head,
+    base,
+    journalAttempt,
+    reviewRulesVersion,
+    goalAutoMergeRevision,
+    checkConfigVersion,
+    checkVersion,
+    checksCurrent,
+  } = saved;
+  if (
+    typeof head !== "string" ||
+    typeof base !== "string" ||
+    !reviewTierCount(journalAttempt) ||
+    typeof reviewRulesVersion !== "string" ||
+    !reviewTierCount(goalAutoMergeRevision) ||
+    (checkConfigVersion !== null && typeof checkConfigVersion !== "string") ||
+    (checkVersion !== null && typeof checkVersion !== "string") ||
+    typeof checksCurrent !== "boolean"
+  )
+    return false;
+  return true;
+}
+
+function malformedReviewTier(): { review: ReviewTier; malformed: true } {
+  return {
+    malformed: true,
+    review: {
+      tier: "human",
+      reasons: [reviewTierReasonsInvalid],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+    },
+  };
+}
 
 export function v2ReviewTierEvidence(
   db: Connection,
   state: V2Task,
   versions: MergeVersions & { pinnedChecks?: { configVersion: string } },
-): RecordedReviewTier | null {
-  const row = db
-    .query<{ data: string }>(
-      `SELECT data FROM events WHERE subject_id = ?
-    AND kind = 'task.review-tier' AND json_extract(data, '$.head') = ?
-    AND json_extract(data, '$.base') = ? AND json_extract(data, '$.journalAttempt') = ?
-    AND json_extract(data, '$.reviewRulesVersion') = ?
-    AND json_extract(data, '$.goalAutoMergeRevision') = ?
-    AND json_extract(data, '$.checkConfigVersion') IS ?
-    AND json_extract(data, '$.checkVersion') IS ?
-    AND json_extract(data, '$.checksCurrent') = ?
-    ORDER BY rowid DESC LIMIT 1`,
+): { review: ReviewTier; malformed: boolean } | null {
+  const taskEvents = `FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
+    AND kind = 'task.review-tier'`;
+  const matchesTuple = `json_extract(data, '$.head') = ?2
+    AND json_extract(data, '$.base') = ?3 AND json_extract(data, '$.journalAttempt') = ?4
+    AND json_extract(data, '$.reviewRulesVersion') = ?5
+    AND json_extract(data, '$.goalAutoMergeRevision') = ?6
+    AND json_extract(data, '$.checkConfigVersion') IS ?7
+    AND json_extract(data, '$.checkVersion') IS ?8
+    AND json_extract(data, '$.checksCurrent') = ?9`;
+  const args = [
+    state.taskId,
+    state.candidateCommit,
+    state.baseMainCommit,
+    state.journalAttempt,
+    versions.reviewRulesVersion,
+    versions.goalAutoMerge?.revision ?? 0,
+    versions.pinnedChecks?.configVersion ?? null,
+    state.checkDigest,
+    Number(v2ChecksCurrent(db, state, versions)),
+  ] as const;
+  const latest = db
+    .query<{ data: string; matchesTuple: number | null }>(
+      `SELECT data, (${matchesTuple}) AS matchesTuple
+       ${taskEvents} ORDER BY rowid DESC LIMIT 1`,
     )
-    .get(
-      state.taskId,
-      state.candidateCommit,
-      state.baseMainCommit,
-      state.journalAttempt,
-      versions.reviewRulesVersion,
-      versions.goalAutoMerge?.revision ?? 0,
-      versions.pinnedChecks?.configVersion ?? null,
-      state.checkDigest,
-      Number(v2ChecksCurrent(db, state, versions)),
-    );
-  if (!row) return null;
-  const saved = storedJsonObject(row.data);
-  if (!saved) return null;
+    .get(...args);
+  if (!latest) return null;
+
+  // A broken binding must not hide the newest record behind an older match.
+  let saved = storedJsonObject(latest.data);
+  if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();
+  if (!latest.matchesTuple) {
+    const matching = db
+      .query<{ data: string }>(
+        `SELECT data ${taskEvents} AND (${matchesTuple}) ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(...args);
+    if (!matching) return null;
+    saved = storedJsonObject(matching.data);
+    if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();
+  }
   const {
     tier,
     reasons,
@@ -2820,15 +2879,33 @@ export function v2ReviewTierEvidence(
     outsidePredictedPaths,
     changedFiles,
     changedLines,
+    prNumber,
+    malformedReasons,
   } = saved;
+  if (
+    (tier !== "ai" && tier !== "human") ||
+    !Array.isArray(reasons) ||
+    !reasons.every(knownReviewTierReason) ||
+    !storedStrings(paths) ||
+    !reviewTierCount(outsidePredicted) ||
+    !storedStrings(outsidePredictedPaths) ||
+    (changedFiles !== undefined && !reviewTierCount(changedFiles)) ||
+    (changedLines !== undefined && !reviewTierCount(changedLines)) ||
+    (prNumber !== null && !reviewTierCount(prNumber)) ||
+    (malformedReasons !== undefined && typeof malformedReasons !== "boolean")
+  )
+    return malformedReviewTier();
   return {
-    tier,
-    reasons,
-    paths,
-    outsidePredicted,
-    outsidePredictedPaths,
-    ...(changedFiles !== undefined && { changedFiles }),
-    ...(changedLines !== undefined && { changedLines }),
+    malformed: false,
+    review: {
+      tier,
+      reasons,
+      paths,
+      outsidePredicted,
+      outsidePredictedPaths,
+      ...(changedFiles !== undefined && { changedFiles }),
+      ...(changedLines !== undefined && { changedLines }),
+    },
   };
 }
 

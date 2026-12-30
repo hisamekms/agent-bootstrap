@@ -1,8 +1,5 @@
 import { acceptedUnknownVerdictRefLimit } from "../../local-orchestrator/review-criteria.ts";
-import {
-  carrySourceUnverified,
-  reviewTierReasonsInvalid,
-} from "../../local-orchestrator/review-reasons.ts";
+import { knownReviewTierReason } from "../../local-orchestrator/review-reasons.ts";
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type {
   ConciergeDraftFailureReason,
@@ -1549,25 +1546,7 @@ export function validReviewTier(value: unknown): value is {
     choice(value.tier, ["human", "ai"]) &&
     Array.isArray(value.reasons) &&
     value.reasons.length <= 12 &&
-    value.reasons.every((reason) =>
-      choice(reason, [
-        "project-human-only",
-        "goal-auto-merge-off",
-        "human-review-paths",
-        "repository-control-paths",
-        "protected-paths",
-        "check-approval",
-        "size-limit",
-        "diff-unavailable",
-        "rule-approval-void",
-        "rebase-collision",
-        "human-approval-not-carried",
-        carrySourceUnverified,
-        reviewTierReasonsInvalid,
-        "ai-review-unavailable",
-        "check-evidence-unavailable",
-      ]),
-    ) &&
+    value.reasons.every(knownReviewTierReason) &&
     Array.isArray(value.paths) &&
     value.paths.length <= 32 &&
     value.paths.every(plainText)
