@@ -885,7 +885,7 @@ export function isPlanningAdmission(value: unknown): value is PlanningAdmission 
 /**
  * @invariant integer.registered: registered contains only integers
  * @invariant integer.released: released contains only integers
- * @see model/workflow/goal-slots.dt:2
+ * @see model/workflow/goal-slots.dt:7
  */
 export interface GoalSlot {
     readonly registered: number;
@@ -897,7 +897,7 @@ export interface GoalSlot {
 
 /**
  * Whether two GoalSlot values are equal: by all their fields (ADR 0016).
- * @see model/workflow/goal-slots.dt:2
+ * @see model/workflow/goal-slots.dt:7
  */
 export function equalGoalSlot(a: GoalSlot, b: GoalSlot): boolean {
     if (a === b) return true;
@@ -906,7 +906,7 @@ export function equalGoalSlot(a: GoalSlot, b: GoalSlot): boolean {
 
 /**
  * The invariants of GoalSlot that a value violates, in declaration order; empty when it holds them all.
- * @see model/workflow/goal-slots.dt:2
+ * @see model/workflow/goal-slots.dt:7
  */
 export function checkGoalSlot(goalSlot: GoalSlot): readonly ('integer.registered' | 'integer.released')[] {
     const violated: ('integer.registered' | 'integer.released')[] = [];
@@ -915,21 +915,44 @@ export function checkGoalSlot(goalSlot: GoalSlot): readonly ('integer.registered
     return violated;
 }
 
-/** @see model/workflow/goal-slots.dt:36 */
-export type GoalSlotUpdate = 'Reacquired' | 'Released' | 'StageObserved';
+/** @see model/workflow/goal-slots.dt:51 */
+export type GoalSlotEvent =
+    | { readonly kind: 'Reacquired'; }
+    | { readonly kind: 'Released'; }
+    | { readonly kind: 'StageRecorded'; }
+    | {
+          readonly kind: 'Registered';
+          readonly returned: boolean;
+      };
 
 /**
- * Names of GoalSlotUpdate values in declaration order.
- * @see model/workflow/goal-slots.dt:36
+ * Whether two GoalSlotEvent values are equal: by `kind` and the fields of the variant (ADR 0016).
+ * @see model/workflow/goal-slots.dt:51
  */
-export const GoalSlotUpdateValues = ['Reacquired', 'Released', 'StageObserved'] as const satisfies readonly GoalSlotUpdate[];
+export function equalGoalSlotEvent(a: GoalSlotEvent, b: GoalSlotEvent): boolean {
+    if (a === b) return true;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'Registered') {
+        const y = b as Extract<GoalSlotEvent, { readonly kind: 'Registered' }>;
+        return a.returned === y.returned;
+    }
+    return true;
+}
+
+/** @see model/workflow/goal-slots.dt:59 */
+export interface GoalSlotTaskState {
+    readonly active: boolean;
+    readonly started: boolean;
+    readonly question: boolean;
+}
 
 /**
- * Whether the value is an exact GoalSlotUpdate name.
- * @see model/workflow/goal-slots.dt:36
+ * Whether two GoalSlotTaskState values are equal: by all their fields (ADR 0016).
+ * @see model/workflow/goal-slots.dt:59
  */
-export function isGoalSlotUpdate(value: unknown): value is GoalSlotUpdate {
-    return GoalSlotUpdateValues.some((name) => name === value);
+export function equalGoalSlotTaskState(a: GoalSlotTaskState, b: GoalSlotTaskState): boolean {
+    if (a === b) return true;
+    return a.active === b.active && a.started === b.started && a.question === b.question;
 }
 
 /** @see model/workflow/goal-status.dt:2 */
@@ -16101,7 +16124,7 @@ export function planningAdmission(settled: boolean, blocked: boolean, attempts: 
 
 /**
  * @returns slot.started && slot.released == null
- * @see model/workflow/goal-slots.dt:11
+ * @see model/workflow/goal-slots.dt:21
  */
 export function startedWithoutGoalSlotRelease(slot: GoalSlot): boolean {
     return (slot.started && !(slot.released != null));
@@ -16109,7 +16132,7 @@ export function startedWithoutGoalSlotRelease(slot: GoalSlot): boolean {
 
 /**
  * @returns slot.active && startedWithoutGoalSlotRelease(slot)
- * @see model/workflow/goal-slots.dt:15
+ * @see model/workflow/goal-slots.dt:26
  */
 export function holdsGoalSlot(slot: GoalSlot): boolean {
     return (slot.active && startedWithoutGoalSlotRelease(slot));
@@ -16117,7 +16140,7 @@ export function holdsGoalSlot(slot: GoalSlot): boolean {
 
 /**
  * @returns slot.released ?? slot.registered
- * @see model/workflow/goal-slots.dt:19
+ * @see model/workflow/goal-slots.dt:31
  */
 export function goalSlotPosition(slot: GoalSlot): number {
     return (slot.released ?? slot.registered);
@@ -16125,34 +16148,58 @@ export function goalSlotPosition(slot: GoalSlot): number {
 
 /**
  * @returns sibling.active && !sibling.question && (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
- * @see model/workflow/goal-slots.dt:23
+ * @see model/workflow/goal-slots.dt:36
  */
 export function countsAheadOf(sibling: GoalSlot, candidatePosition: number): boolean {
     return ((sibling.active && !(sibling.question)) && (holdsGoalSlot(sibling) || (goalSlotPosition(sibling) < candidatePosition)));
 }
 
 /**
- * @returns candidateHoldsSlot || ahead < limit
- * @see model/workflow/goal-slots.dt:28
+ * @returns startedWithoutGoalSlotRelease(candidate) || ahead < limit
+ * @see model/workflow/goal-slots.dt:43
  */
-export function goalSlotEligible(candidateHoldsSlot: boolean, ahead: number, limit: number): boolean {
-    return (candidateHoldsSlot || (ahead < limit));
+export function goalSlotEligible(candidate: GoalSlot, ahead: number, limit: number): boolean {
+    return (startedWithoutGoalSlotRelease(candidate) || (ahead < limit));
 }
 
 /**
- * @returns reason == "investigator-release-slot"
- * @see model/workflow/goal-slots.dt:32
+ * @returns "investigator-release-slot"
+ * @see model/workflow/goal-slots.dt:48
  */
-export function slotReleaseReason(reason: string | undefined): boolean {
-    return (sameOptional(reason, 'investigator-release-slot', ($31: string, $32: string) => $31 === $32));
+export function investigatorReleaseSlotReason(): string {
+    return 'investigator-release-slot';
 }
 
 /**
- * @returns hasPrevious && !hasStage ? GoalSlotUpdate.Reacquired : slotReleaseReason(reason) ? GoalSlotUpdate.Released : GoalSlotUpdate.StageObserved
- * @see model/workflow/goal-slots.dt:40
+ * @returns current ?. registered ?? position
+ * @see model/workflow/goal-slots.dt:66
  */
-export function goalSlotUpdate(hasPrevious: boolean, hasStage: boolean, reason: string | undefined): GoalSlotUpdate {
-    return ((hasPrevious && !(hasStage)) ? 'Reacquired' : (slotReleaseReason(reason) ? 'Released' : 'StageObserved'));
+export function goalSlotRegistrationPosition(current: GoalSlot | undefined, position: number): number {
+    return (current?.registered ?? position);
+}
+
+/**
+ * @returns match (event) { Reacquired => false, Released => true, StageRecorded => current ?. released != null, Registered { returned } => returned }
+ * @see model/workflow/goal-slots.dt:71
+ */
+export function goalSlotIsReturned(current: GoalSlot | undefined, event: GoalSlotEvent): boolean {
+    return (() => { const $31 = event; return $31?.kind === 'Reacquired' ? false : $31?.kind === 'Released' ? true : $31?.kind === 'StageRecorded' ? (current?.released != null) : $31?.kind === 'Registered' ? $31.returned : $unexpectedMatch('Workflow.GoalSlotEvent', $31, 'kind'); })();
+}
+
+/**
+ * @returns match (event) { StageRecorded => current ?. released ?? position, Reacquired | Released | Registered => position }
+ * @see model/workflow/goal-slots.dt:81
+ */
+export function goalSlotReturnPosition(current: GoalSlot | undefined, event: GoalSlotEvent, position: number): number {
+    return (() => { const $32 = event; return $32?.kind === 'StageRecorded' ? (current?.released ?? position) : $32?.kind === 'Reacquired' || $32?.kind === 'Released' || $32?.kind === 'Registered' ? position : $unexpectedMatch('Workflow.GoalSlotEvent', $32, 'kind'); })();
+}
+
+/**
+ * @returns match (event) { Reacquired => current ?? recorded, Released | StageRecorded | Registered => recorded }
+ * @see model/workflow/goal-slots.dt:89
+ */
+export function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlotTaskState | undefined): GoalSlotTaskState {
+    return (() => { const $33 = event; return $33?.kind === 'Reacquired' ? (current ?? recorded) : $33?.kind === 'Released' || $33?.kind === 'StageRecorded' || $33?.kind === 'Registered' ? recorded : $unexpectedMatch('Workflow.GoalSlotEvent', $33, 'kind'); })();
 }
 
 /**
@@ -16184,7 +16231,7 @@ export function goalIsActive(status: GoalStatus): boolean {
  * @see model/workflow/goal-status.dt:21
  */
 export function goalAllowsExecutionCreation(status: GoalStatus): boolean {
-    return (() => { const $33 = status as GoalStatus; switch ($33) { case 'Active': case 'Done': return true; case 'Cancelled': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.GoalStatus', $33); } })();
+    return (() => { const $34 = status as GoalStatus; switch ($34) { case 'Active': case 'Done': return true; case 'Cancelled': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.GoalStatus', $34); } })();
 }
 
 /**
@@ -16192,7 +16239,7 @@ export function goalAllowsExecutionCreation(status: GoalStatus): boolean {
  * @see model/workflow/goal-status.dt:28
  */
 export function goalAllowsDiscardRequest(status: GoalStatus, authorized: boolean): boolean {
-    return (() => { const $34 = status as GoalStatus; switch ($34) { case 'Active': return true; case 'Done': case 'Cancelled': return authorized; case 'Unknown': return false; default: return $unexpectedMatch('Workflow.GoalStatus', $34); } })();
+    return (() => { const $35 = status as GoalStatus; switch ($35) { case 'Active': return true; case 'Done': case 'Cancelled': return authorized; case 'Unknown': return false; default: return $unexpectedMatch('Workflow.GoalStatus', $35); } })();
 }
 
 /**
@@ -16264,7 +16311,7 @@ export function validInvestigatorCount(count: number | undefined): boolean {
  * @see model/workflow/investigator-routing.dt:84
  */
 export function investigatorHardStop(stop: InvestigatorStop, answer: InvestigatorAnswer): boolean {
-    return ((() => { const $35 = answer; return $35?.kind === 'Invalid' ? $35.credentialLeak : $35?.kind === 'Failed' ? false : $35?.kind === 'Diagnosed' ? false : $unexpectedMatch('Workflow.InvestigatorAnswer', $35, 'kind'); })() || (() => { const $36 = stop; return $36?.kind === 'Boundary' ? true : $36?.kind === 'Open' ? false : $36?.kind === 'HumanOnly' ? false : $36?.kind === 'Exhausted' ? false : $36?.kind === 'Recoverable' ? false : $unexpectedMatch('Workflow.InvestigatorStop', $36, 'kind'); })());
+    return ((() => { const $36 = answer; return $36?.kind === 'Invalid' ? $36.credentialLeak : $36?.kind === 'Failed' ? false : $36?.kind === 'Diagnosed' ? false : $unexpectedMatch('Workflow.InvestigatorAnswer', $36, 'kind'); })() || (() => { const $37 = stop; return $37?.kind === 'Boundary' ? true : $37?.kind === 'Open' ? false : $37?.kind === 'HumanOnly' ? false : $37?.kind === 'Exhausted' ? false : $37?.kind === 'Recoverable' ? false : $unexpectedMatch('Workflow.InvestigatorStop', $37, 'kind'); })());
 }
 
 /**
@@ -16272,7 +16319,7 @@ export function investigatorHardStop(stop: InvestigatorStop, answer: Investigato
  * @see model/workflow/investigator-routing.dt:99
  */
 export function investigatorCommonRoute(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits): string {
-    return (investigatorHardStop(stop, answer) ? 'hard-stop' : (() => { const $37 = stop; return $37?.kind === 'Boundary' ? 'hard-stop' : $37?.kind === 'HumanOnly' ? ($37.diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : 'human-only-stop') : $37?.kind === 'Exhausted' ? 'recorded-budget-stop' : $37?.kind === 'Recoverable' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : $37?.kind === 'Open' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : $unexpectedMatch('Workflow.InvestigatorStop', $37, 'kind'); })());
+    return (investigatorHardStop(stop, answer) ? 'hard-stop' : (() => { const $38 = stop; return $38?.kind === 'Boundary' ? 'hard-stop' : $38?.kind === 'HumanOnly' ? ($38.diagnosable ? investigatorBudgetRoute(budgetExhausted, counts, limits) : 'human-only-stop') : $38?.kind === 'Exhausted' ? 'recorded-budget-stop' : $38?.kind === 'Recoverable' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : $38?.kind === 'Open' ? investigatorBudgetRoute(budgetExhausted, counts, limits) : $unexpectedMatch('Workflow.InvestigatorStop', $38, 'kind'); })());
 }
 
 /**
@@ -16288,7 +16335,7 @@ export function investigatorBudgetRoute(exhausted: boolean, counts: Investigator
  * @see model/workflow/investigator-routing.dt:116
  */
 export function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, stageRetryLimit: number | undefined, consecutiveReplans: number | undefined): string {
-    return (repeatHold ? 'repeat-hold' : (() => { const $38 = answer; return $38?.kind === 'Failed' ? 'investigator-failed' : $38?.kind === 'Invalid' ? 'invalid-diagnosis' : $38?.kind === 'Diagnosed' ? ((($38.classification != null) && ($38.classification === 'unknown')) ? 'unknown-class' : ((($38.classification != null) && ($38.classification === '')) ? 'invalid-diagnosis' : (repeatedReplacement ? 'repeat-replacement-class' : (!($38.classification != null) ? 'invalid-diagnosis' : (($38.recommended === 'executor-fix') ? 'recommended-executor-fix' : (($38.recommended === 'replan') ? (((consecutiveReplans != null) && (consecutiveReplans >= diagnosisReplanLimit())) ? 'replan-limit' : (mayReplaceTask ? 'recommended-replan' : 'replacement-requires-human')) : (($38.recommended === 'retry-stage') ? ((((stageRetries != null) && (stageRetryLimit != null)) && (stageRetries >= stageRetryLimit)) ? stageRetryLimitHold() : 'recommended-retry-stage') : (($38.recommended === 'human') ? 'recommended-human' : 'repair-action-rejected')))))))) : $unexpectedMatch('Workflow.InvestigatorAnswer', $38, 'kind'); })());
+    return (repeatHold ? 'repeat-hold' : (() => { const $39 = answer; return $39?.kind === 'Failed' ? 'investigator-failed' : $39?.kind === 'Invalid' ? 'invalid-diagnosis' : $39?.kind === 'Diagnosed' ? ((($39.classification != null) && ($39.classification === 'unknown')) ? 'unknown-class' : ((($39.classification != null) && ($39.classification === '')) ? 'invalid-diagnosis' : (repeatedReplacement ? 'repeat-replacement-class' : (!($39.classification != null) ? 'invalid-diagnosis' : (($39.recommended === 'executor-fix') ? 'recommended-executor-fix' : (($39.recommended === 'replan') ? (((consecutiveReplans != null) && (consecutiveReplans >= diagnosisReplanLimit())) ? 'replan-limit' : (mayReplaceTask ? 'recommended-replan' : 'replacement-requires-human')) : (($39.recommended === 'retry-stage') ? ((((stageRetries != null) && (stageRetryLimit != null)) && (stageRetries >= stageRetryLimit)) ? stageRetryLimitHold() : 'recommended-retry-stage') : (($39.recommended === 'human') ? 'recommended-human' : 'repair-action-rejected')))))))) : $unexpectedMatch('Workflow.InvestigatorAnswer', $39, 'kind'); })());
 }
 
 /**
@@ -16296,7 +16343,7 @@ export function investigatorAnswerRoute(answer: InvestigatorAnswer, repeatHold: 
  * @see model/workflow/investigator-routing.dt:136
  */
 export function investigatorRouteReason(stop: InvestigatorStop, answer: InvestigatorAnswer, budgetExhausted: boolean, counts: InvestigatorRoutingCounts, limits: InvestigatorRoutingLimits, repeatHold: boolean, repeatedReplacement: boolean, mayReplaceTask: boolean, stageRetries: number | undefined, consecutiveReplans: number | undefined): string {
-    return (!(investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) === '') ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : (() => { const $39 = stop; return $39?.kind === 'Recoverable' ? 'recoverable-stop' : $39?.kind === 'Open' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : $39?.kind === 'HumanOnly' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : $39?.kind === 'Boundary' ? 'hard-stop' : $39?.kind === 'Exhausted' ? 'recorded-budget-stop' : $unexpectedMatch('Workflow.InvestigatorStop', $39, 'kind'); })());
+    return (!(investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) === '') ? investigatorCommonRoute(stop, answer, budgetExhausted, counts, limits) : (() => { const $40 = stop; return $40?.kind === 'Recoverable' ? 'recoverable-stop' : $40?.kind === 'Open' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : $40?.kind === 'HumanOnly' ? investigatorAnswerRoute(answer, repeatHold, repeatedReplacement, mayReplaceTask, stageRetries, limits.stageRetries, consecutiveReplans) : $40?.kind === 'Boundary' ? 'hard-stop' : $40?.kind === 'Exhausted' ? 'recorded-budget-stop' : $unexpectedMatch('Workflow.InvestigatorStop', $40, 'kind'); })());
 }
 
 /**
@@ -16304,7 +16351,7 @@ export function investigatorRouteReason(stop: InvestigatorStop, answer: Investig
  * @see model/workflow/investigator-routing.dt:153
  */
 export function investigatorReplanningHold(hold: string | undefined): boolean {
-    return ((sameOptional(hold, investigatorReplanHold(), ($40: string, $41: string) => $40 === $41)) || (sameOptional(hold, 'scope-replan', ($42: string, $43: string) => $42 === $43)));
+    return ((sameOptional(hold, investigatorReplanHold(), ($41: string, $42: string) => $41 === $42)) || (sameOptional(hold, 'scope-replan', ($43: string, $44: string) => $43 === $44)));
 }
 
 /**
@@ -16312,7 +16359,7 @@ export function investigatorReplanningHold(hold: string | undefined): boolean {
  * @see model/workflow/investigator-routing.dt:162
  */
 export function investigatorHoldKind(hold: string | undefined, planning: boolean): InvestigatorHoldKind {
-    return (((sameOptional(hold, 'replan-retry-limit', ($44: string, $45: string) => $44 === $45)) || (sameOptional(hold, 'repeated-scope-request', ($46: string, $47: string) => $46 === $47))) ? 'OperatorOnly' : ((sameOptional(hold, 'replan-limit', ($48: string, $49: string) => $48 === $49)) ? 'ScopeReplanLimit' : (investigatorReplanningHold(hold) ? 'Replanning' : ((((((planning && (sameOptional(hold, 'base-unavailable', ($50: string, $51: string) => $50 === $51))) || (sameOptional(hold, 'check-retry', ($52: string, $53: string) => $52 === $53))) || (sameOptional(hold, 'goal-note-scan-retry', ($54: string, $55: string) => $54 === $55))) || (sameOptional(hold, 'host-recovery-resumed', ($56: string, $57: string) => $56 === $57))) || (sameOptional(hold, 'recovery-resumed', ($58: string, $59: string) => $58 === $59))) ? 'HostRecovery' : 'Other'))));
+    return (((sameOptional(hold, 'replan-retry-limit', ($45: string, $46: string) => $45 === $46)) || (sameOptional(hold, 'repeated-scope-request', ($47: string, $48: string) => $47 === $48))) ? 'OperatorOnly' : ((sameOptional(hold, 'replan-limit', ($49: string, $50: string) => $49 === $50)) ? 'ScopeReplanLimit' : (investigatorReplanningHold(hold) ? 'Replanning' : ((((((planning && (sameOptional(hold, 'base-unavailable', ($51: string, $52: string) => $51 === $52))) || (sameOptional(hold, 'check-retry', ($53: string, $54: string) => $53 === $54))) || (sameOptional(hold, 'goal-note-scan-retry', ($55: string, $56: string) => $55 === $56))) || (sameOptional(hold, 'host-recovery-resumed', ($57: string, $58: string) => $57 === $58))) || (sameOptional(hold, 'recovery-resumed', ($59: string, $60: string) => $59 === $60))) ? 'HostRecovery' : 'Other'))));
 }
 
 /**
@@ -16328,7 +16375,7 @@ export function scopeReplanLimitNeedsOperator(currentRoutedToHuman: boolean, pre
  * @see model/workflow/investigator-routing.dt:178
  */
 export function investigatorReviewConcernHold(hold: string | undefined, reviewing: boolean): boolean {
-    return (reviewing && (sameOptional(hold, 'review-concern', ($60: string, $61: string) => $60 === $61)));
+    return (reviewing && (sameOptional(hold, 'review-concern', ($61: string, $62: string) => $61 === $62)));
 }
 
 /**
@@ -16368,7 +16415,7 @@ export function investigatorNewDiagnosisDeferred(hold: InvestigatorHoldKind, wai
  * @see model/workflow/investigator-routing.dt:203
  */
 export function investigatorDiagnosableStop(stop: StopKind | undefined): boolean {
-    return (sameOptional(stop, 'Diagnosable', ($62: string, $63: string) => $62 === $63));
+    return (sameOptional(stop, 'Diagnosable', ($63: string, $64: string) => $63 === $64));
 }
 
 /**
@@ -16376,7 +16423,7 @@ export function investigatorDiagnosableStop(stop: StopKind | undefined): boolean
  * @see model/workflow/investigator-routing.dt:208
  */
 export function investigatorAttachmentStop(stop: StopKind | undefined, code: string): boolean {
-    return ((sameOptional(stop, 'BudgetExhausted', ($64: string, $65: string) => $64 === $65)) && !(code === taskBudgetHold()));
+    return ((sameOptional(stop, 'BudgetExhausted', ($65: string, $66: string) => $65 === $66)) && !(code === taskBudgetHold()));
 }
 
 /**
@@ -16424,7 +16471,7 @@ export function maxTaskRepairs(): number {
  * @see model/workflow/repair.dt:9
  */
 export function repairActionLimit(action: RepairAction): number {
-    return (() => { const $66 = action as RepairAction; switch ($66) { case 'RetryStage': return maxTaskRepairs(); case 'ResumeTask': return 2; case 'RestartTaskVm': return 2; case 'ReleaseSlot': return 2; case 'RestartWorkplaceComponent': return 2; default: return $unexpectedMatch('Workflow.RepairAction', $66); } })();
+    return (() => { const $67 = action as RepairAction; switch ($67) { case 'RetryStage': return maxTaskRepairs(); case 'ResumeTask': return 2; case 'RestartTaskVm': return 2; case 'ReleaseSlot': return 2; case 'RestartWorkplaceComponent': return 2; default: return $unexpectedMatch('Workflow.RepairAction', $67); } })();
 }
 
 /**
@@ -16448,7 +16495,7 @@ export function repairStageProgressed(previous: string, next: string): boolean {
  * @see model/workflow/repair.dt:38
  */
 export function hostRepairCause(hold: string | undefined): HostRepairCause {
-    return ((sameOptional(hold, 'stalled', ($67: string, $68: string) => $67 === $68)) ? 'Stalled' : ((((((sameOptional(hold, 'environment', ($69: string, $70: string) => $69 === $70)) || (sameOptional(hold, 'check-command-not-found', ($71: string, $72: string) => $71 === $72))) || (sameOptional(hold, 'env-build-failed', ($73: string, $74: string) => $73 === $74))) || (sameOptional(hold, 'env-fetch-failed', ($75: string, $76: string) => $75 === $76))) || (sameOptional(hold, 'env-missing', ($77: string, $78: string) => $77 === $78))) ? 'Environment' : ((sameOptional(hold, 'flaky', ($79: string, $80: string) => $79 === $80)) ? 'Flaky' : (((((((((sameOptional(hold, 'infrastructure', ($81: string, $82: string) => $81 === $82)) || (sameOptional(hold, 'actor-unavailable', ($83: string, $84: string) => $83 === $84))) || (sameOptional(hold, 'attempt-open-failed', ($85: string, $86: string) => $85 === $86))) || (sameOptional(hold, 'base-import-failed', ($87: string, $88: string) => $87 === $88))) || (sameOptional(hold, 'host-error', ($89: string, $90: string) => $89 === $90))) || (sameOptional(hold, 'mount-busy', ($91: string, $92: string) => $91 === $92))) || (sameOptional(hold, 'timed-out', ($93: string, $94: string) => $93 === $94))) || (sameOptional(hold, 'verification-infrastructure', ($95: string, $96: string) => $95 === $96))) ? 'Infrastructure' : 'None'))));
+    return ((sameOptional(hold, 'stalled', ($68: string, $69: string) => $68 === $69)) ? 'Stalled' : ((((((sameOptional(hold, 'environment', ($70: string, $71: string) => $70 === $71)) || (sameOptional(hold, 'check-command-not-found', ($72: string, $73: string) => $72 === $73))) || (sameOptional(hold, 'env-build-failed', ($74: string, $75: string) => $74 === $75))) || (sameOptional(hold, 'env-fetch-failed', ($76: string, $77: string) => $76 === $77))) || (sameOptional(hold, 'env-missing', ($78: string, $79: string) => $78 === $79))) ? 'Environment' : ((sameOptional(hold, 'flaky', ($80: string, $81: string) => $80 === $81)) ? 'Flaky' : (((((((((sameOptional(hold, 'infrastructure', ($82: string, $83: string) => $82 === $83)) || (sameOptional(hold, 'actor-unavailable', ($84: string, $85: string) => $84 === $85))) || (sameOptional(hold, 'attempt-open-failed', ($86: string, $87: string) => $86 === $87))) || (sameOptional(hold, 'base-import-failed', ($88: string, $89: string) => $88 === $89))) || (sameOptional(hold, 'host-error', ($90: string, $91: string) => $90 === $91))) || (sameOptional(hold, 'mount-busy', ($92: string, $93: string) => $92 === $93))) || (sameOptional(hold, 'timed-out', ($94: string, $95: string) => $94 === $95))) || (sameOptional(hold, 'verification-infrastructure', ($96: string, $97: string) => $96 === $97))) ? 'Infrastructure' : 'None'))));
 }
 
 /**
@@ -16456,7 +16503,7 @@ export function hostRepairCause(hold: string | undefined): HostRepairCause {
  * @see model/workflow/repair.dt:60
  */
 export function humanRepairPrerequisite(code: string | undefined): HumanRepairPrerequisite {
-    return ((((((sameOptional(code, 'auth-required', ($97: string, $98: string) => $97 === $98)) || (sameOptional(code, 'authentication-failed', ($99: string, $100: string) => $99 === $100))) || (sameOptional(code, 'codex-auth', ($101: string, $102: string) => $101 === $102))) || (sameOptional(code, 'siwc-missing', ($103: string, $104: string) => $103 === $104))) || (sameOptional(code, 'siwc-rejected', ($105: string, $106: string) => $105 === $106))) ? 'AuthRequired' : (((sameOptional(code, 'usage-limit', ($107: string, $108: string) => $107 === $108)) || (sameOptional(code, 'rate-limited', ($109: string, $110: string) => $109 === $110))) ? 'UsageLimit' : 'None'));
+    return ((((((sameOptional(code, 'auth-required', ($98: string, $99: string) => $98 === $99)) || (sameOptional(code, 'authentication-failed', ($100: string, $101: string) => $100 === $101))) || (sameOptional(code, 'codex-auth', ($102: string, $103: string) => $102 === $103))) || (sameOptional(code, 'siwc-missing', ($104: string, $105: string) => $104 === $105))) || (sameOptional(code, 'siwc-rejected', ($106: string, $107: string) => $106 === $107))) ? 'AuthRequired' : (((sameOptional(code, 'usage-limit', ($108: string, $109: string) => $108 === $109)) || (sameOptional(code, 'rate-limited', ($110: string, $111: string) => $110 === $111))) ? 'UsageLimit' : 'None'));
 }
 
 /**
@@ -16520,7 +16567,7 @@ export function recoveryDeadlinePassed(nowMs: number | undefined, deadlineMs: nu
  * @see model/workflow/stop-reasons.dt:219
  */
 export function recoveryDeadlineStatus(nowMs: number | undefined, deadline: RecoveryDeadline): RecoveryDeadlineStatus {
-    return (() => { const $111 = deadline; return $111?.kind === 'Missing' ? 'Missing' : $111?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $111.deadlineMs) ? 'Expired' : 'Open') : $111?.kind === 'Invalid' ? 'Expired' : $unexpectedMatch('Workflow.RecoveryDeadline', $111, 'kind'); })();
+    return (() => { const $112 = deadline; return $112?.kind === 'Missing' ? 'Missing' : $112?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $112.deadlineMs) ? 'Expired' : 'Open') : $112?.kind === 'Invalid' ? 'Expired' : $unexpectedMatch('Workflow.RecoveryDeadline', $112, 'kind'); })();
 }
 
 /**
@@ -16528,7 +16575,7 @@ export function recoveryDeadlineStatus(nowMs: number | undefined, deadline: Reco
  * @see model/workflow/stop-reasons.dt:227
  */
 export function recoverableStopDecision(code: string, family: RecoveryCodeFamily, nowMs: number | undefined, deadline: RecoveryDeadline, hasHostResponse: boolean, retryAtMs: number | undefined, hasOutageEvent: boolean): RecoverableStopDecision {
-    return (() => { const $112 = deadline; return $112?.kind === 'Missing' ? 'UnverifiedResume' : $112?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $112.deadlineMs) ? 'DeadlineExpired' : (() => { const $113 = family as RecoveryCodeFamily; switch ($113) { case 'Timed': return (((hasHostResponse && (retryAtMs != null)) && ((code === 'transient-stage-retry') || (((nowMs != null) && (nowMs < retryAtMs)) && (retryAtMs < $112.deadlineMs)))) ? 'Recoverable' : 'UnverifiedResume'); case 'Outage': return (hasOutageEvent ? 'Recoverable' : 'UnverifiedResume'); case 'Other': return 'UnverifiedResume'; default: return $unexpectedMatch('Workflow.RecoveryCodeFamily', $113); } })()) : $112?.kind === 'Invalid' ? 'DeadlineExpired' : $unexpectedMatch('Workflow.RecoveryDeadline', $112, 'kind'); })();
+    return (() => { const $113 = deadline; return $113?.kind === 'Missing' ? 'UnverifiedResume' : $113?.kind === 'At' ? (recoveryDeadlinePassed(nowMs, $113.deadlineMs) ? 'DeadlineExpired' : (() => { const $114 = family as RecoveryCodeFamily; switch ($114) { case 'Timed': return (((hasHostResponse && (retryAtMs != null)) && ((code === 'transient-stage-retry') || (((nowMs != null) && (nowMs < retryAtMs)) && (retryAtMs < $113.deadlineMs)))) ? 'Recoverable' : 'UnverifiedResume'); case 'Outage': return (hasOutageEvent ? 'Recoverable' : 'UnverifiedResume'); case 'Other': return 'UnverifiedResume'; default: return $unexpectedMatch('Workflow.RecoveryCodeFamily', $114); } })()) : $113?.kind === 'Invalid' ? 'DeadlineExpired' : $unexpectedMatch('Workflow.RecoveryDeadline', $113, 'kind'); })();
 }
 
 /**
@@ -16568,7 +16615,7 @@ export function stopDeadlineLimitMs(): number {
  * @see model/workflow/task-actions.dt:29
  */
 export function taskActionHoldMatches(hold: TaskActionHold, expectedCode: string): boolean {
-    return (() => { const $114 = hold; return $114?.kind === 'Held' ? ($114.code === expectedCode) : $114?.kind === 'NoHold' ? false : $114?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $114, 'kind'); })();
+    return (() => { const $115 = hold; return $115?.kind === 'Held' ? ($115.code === expectedCode) : $115?.kind === 'NoHold' ? false : $115?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $115, 'kind'); })();
 }
 
 /**
@@ -16592,7 +16639,7 @@ export function runningTaskActionHostCheck(running: boolean, workflowPresent: bo
  * @see model/workflow/task-actions.dt:41
  */
 export function taskActionBlockedByGoalDiscard(action: TaskAction): boolean {
-    return (() => { const $115 = action as TaskAction; switch ($115) { case 'Withdraw': case 'Resume': case 'AcceptMerged': case 'CloseAsWithdrawn': return false; case 'Approve': case 'Revise': case 'Rebuild': case 'ApproveChecks': case 'RejectChecks': return true; default: return $unexpectedMatch('Workflow.TaskAction', $115); } })();
+    return (() => { const $116 = action as TaskAction; switch ($116) { case 'Withdraw': case 'Resume': case 'AcceptMerged': case 'CloseAsWithdrawn': return false; case 'Approve': case 'Revise': case 'Rebuild': case 'ApproveChecks': case 'RejectChecks': return true; default: return $unexpectedMatch('Workflow.TaskAction', $116); } })();
 }
 
 /**
@@ -16600,7 +16647,7 @@ export function taskActionBlockedByGoalDiscard(action: TaskAction): boolean {
  * @see model/workflow/task-actions.dt:48
  */
 export function taskActionStateDecision(action: TaskAction, state: TaskActionState, revisionMatches: boolean, goalDiscarding: boolean, hostCheckPresent: boolean): TaskActionResult {
-    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((state.hold.kind === 'Invalid') || !(revisionMatches)) || (() => { const $116 = state.stage as TaskActionStage; switch ($116) { case 'Done': case 'Withdrawn': case 'Unknown': return true; case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'HumanReview': case 'MergeQueue': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $116); } })()) || ((action === 'Rebuild') && (!(taskActionHoldMatches(state.hold, 'collision-limit')) || (state.stage === 'Plan')))) || taskActionHoldMatches(state.hold, 'withdraw-pending')) || (taskActionHoldMatches(state.hold, 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
+    return ((goalDiscarding && taskActionBlockedByGoalDiscard(action)) ? 'GoalDiscarding' : ((((((((state.hold.kind === 'Invalid') || !(revisionMatches)) || (() => { const $117 = state.stage as TaskActionStage; switch ($117) { case 'Done': case 'Withdrawn': case 'Unknown': return true; case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'HumanReview': case 'MergeQueue': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $117); } })()) || ((action === 'Rebuild') && (!(taskActionHoldMatches(state.hold, 'collision-limit')) || (state.stage === 'Plan')))) || taskActionHoldMatches(state.hold, 'withdraw-pending')) || (taskActionHoldMatches(state.hold, 'planner-overturn-pending') && !(action === 'Withdraw'))) || hostCheckPresent) ? 'InvalidTransition' : 'Allowed'));
 }
 
 /**
@@ -16632,7 +16679,7 @@ export function taskHoldAllowsOperatorResume(code: string, checking: boolean, pl
  * @see model/workflow/task-actions.dt:81
  */
 export function resumableTaskActionHold(state: TaskActionState, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (validTaskActionState(state) && (() => { const $117 = state.hold; return $117?.kind === 'Held' ? taskHoldAllowsOperatorResume($117.code, (state.stage === 'Check'), plannerOverturnBoundaryHeld) : $117?.kind === 'NoHold' ? false : $117?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $117, 'kind'); })());
+    return (validTaskActionState(state) && (() => { const $118 = state.hold; return $118?.kind === 'Held' ? taskHoldAllowsOperatorResume($118.code, (state.stage === 'Check'), plannerOverturnBoundaryHeld) : $118?.kind === 'NoHold' ? false : $118?.kind === 'Invalid' ? false : $unexpectedMatch('Workflow.TaskActionHold', $118, 'kind'); })());
 }
 
 /**
@@ -16640,7 +16687,7 @@ export function resumableTaskActionHold(state: TaskActionState, plannerOverturnB
  * @see model/workflow/task-actions.dt:89
  */
 export function taskActionReviewReady(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean): boolean {
-    return (((state.hold.kind === 'NoHold') && hasPr) && (() => { const $118 = state.stage as TaskActionStage; switch ($118) { case 'HumanReview': return publishReady; case 'MergeQueue': return (((action === 'Revise') && (latestReviewKind === 'rule')) && !(unresolvedMerge)); case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'Done': case 'Withdrawn': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $118); } })());
+    return (((state.hold.kind === 'NoHold') && hasPr) && (() => { const $119 = state.stage as TaskActionStage; switch ($119) { case 'HumanReview': return publishReady; case 'MergeQueue': return (((action === 'Revise') && (latestReviewKind === 'rule')) && !(unresolvedMerge)); case 'Plan': case 'Implement': case 'Check': case 'AiReview': case 'Done': case 'Withdrawn': case 'Unknown': return false; default: return $unexpectedMatch('Workflow.TaskActionStage', $119); } })());
 }
 
 /**
@@ -16648,7 +16695,7 @@ export function taskActionReviewReady(action: TaskAction, state: TaskActionState
  * @see model/workflow/task-actions.dt:98
  */
 export function taskActionResolvesMerge(action: TaskAction): boolean {
-    return (() => { const $119 = action as TaskAction; switch ($119) { case 'AcceptMerged': case 'CloseAsWithdrawn': return true; case 'Approve': case 'Revise': case 'Rebuild': case 'Withdraw': case 'Resume': case 'ApproveChecks': case 'RejectChecks': return false; default: return $unexpectedMatch('Workflow.TaskAction', $119); } })();
+    return (() => { const $120 = action as TaskAction; switch ($120) { case 'AcceptMerged': case 'CloseAsWithdrawn': return true; case 'Approve': case 'Revise': case 'Rebuild': case 'Withdraw': case 'Resume': case 'ApproveChecks': case 'RejectChecks': return false; default: return $unexpectedMatch('Workflow.TaskAction', $120); } })();
 }
 
 /**
@@ -16656,7 +16703,7 @@ export function taskActionResolvesMerge(action: TaskAction): boolean {
  * @see model/workflow/task-actions.dt:105
  */
 export function taskActionAllowed(action: TaskAction, state: TaskActionState, hasPr: boolean, publishReady: boolean, latestReviewKind: string, unresolvedMerge: boolean, checkRequestMatches: boolean, checkConfigurationCurrent: boolean, heldMergeObserved: boolean, plannerOverturnBoundaryHeld: boolean): boolean {
-    return (((validTaskActionState(state) && (() => { const $120 = action as TaskAction; switch ($120) { case 'Approve': case 'Revise': return taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge); case 'ApproveChecks': return (checkRequestMatches && checkConfigurationCurrent); case 'RejectChecks': return checkRequestMatches; case 'Resume': return resumableTaskActionHold(state, plannerOverturnBoundaryHeld); case 'Rebuild': case 'Withdraw': case 'AcceptMerged': case 'CloseAsWithdrawn': return true; default: return $unexpectedMatch('Workflow.TaskAction', $120); } })()) && (taskActionResolvesMerge(action) === taskActionHoldMatches(state.hold, 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
+    return (((validTaskActionState(state) && (() => { const $121 = action as TaskAction; switch ($121) { case 'Approve': case 'Revise': return taskActionReviewReady(action, state, hasPr, publishReady, latestReviewKind, unresolvedMerge); case 'ApproveChecks': return (checkRequestMatches && checkConfigurationCurrent); case 'RejectChecks': return checkRequestMatches; case 'Resume': return resumableTaskActionHold(state, plannerOverturnBoundaryHeld); case 'Rebuild': case 'Withdraw': case 'AcceptMerged': case 'CloseAsWithdrawn': return true; default: return $unexpectedMatch('Workflow.TaskAction', $121); } })()) && (taskActionResolvesMerge(action) === taskActionHoldMatches(state.hold, 'merged-unbound'))) && (!(taskActionResolvesMerge(action)) || heldMergeObserved));
 }
 
 /**
@@ -16736,7 +16783,7 @@ export function automaticRecoveryHoldMatches(hold: string, wait: AutomaticRecove
  * @see model/workflow/task-flow.dt:61
  */
 export function automaticWaitIsDue(wait: AutomaticRecoveryWait, nowMs: number | undefined): boolean {
-    return ((((nowMs != null) && (nowMs >= wait.startedAtMs)) && (nowMs < wait.deadlineMs)) && (() => { const $121 = wait.condition; return $121?.kind === 'Timed' ? (!($121.hostResponseId === '') && (nowMs >= $121.retryAtMs)) : $121?.kind === 'Outage' ? (!($121.outageEventId === '') && $121.recovered) : $unexpectedMatch('Workflow.AutomaticRecoveryCondition', $121, 'kind'); })());
+    return ((((nowMs != null) && (nowMs >= wait.startedAtMs)) && (nowMs < wait.deadlineMs)) && (() => { const $122 = wait.condition; return $122?.kind === 'Timed' ? (!($122.hostResponseId === '') && (nowMs >= $122.retryAtMs)) : $122?.kind === 'Outage' ? (!($122.outageEventId === '') && $122.recovered) : $unexpectedMatch('Workflow.AutomaticRecoveryCondition', $122, 'kind'); })());
 }
 
 /**
@@ -16840,7 +16887,7 @@ export function investigatorReplanFailureHold(hold: string, reason: string): str
  * @see model/workflow/task-flow.dt:652
  */
 export function blockedHostCheckHold(block: HostCheckBlock): string {
-    return (() => { const $122 = block as HostCheckBlock; switch ($122) { case 'Interrupted': return 'host-check-interrupted'; case 'Tampered': return 'host-check-tampered'; case 'Fault': return 'host-check-fault'; default: return $unexpectedMatch('Workflow.HostCheckBlock', $122); } })();
+    return (() => { const $123 = block as HostCheckBlock; switch ($123) { case 'Interrupted': return 'host-check-interrupted'; case 'Tampered': return 'host-check-tampered'; case 'Fault': return 'host-check-fault'; default: return $unexpectedMatch('Workflow.HostCheckBlock', $123); } })();
 }
 
 /**
@@ -17128,7 +17175,7 @@ export function interruptionLimitReached(interruptedInRound: number, lastReasonI
  * @see model/workflow/task-flow.dt:778
  */
 export function collisionRebuildPending(implementing: boolean, latest: CollisionRebuildEvidence): boolean {
-    return (implementing && (() => { const $123 = latest as CollisionRebuildEvidence; switch ($123) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; default: return $unexpectedMatch('Workflow.CollisionRebuildEvidence', $123); } })());
+    return (implementing && (() => { const $124 = latest as CollisionRebuildEvidence; switch ($124) { case 'None': return false; case 'Requested': return true; case 'Carried': return true; case 'BasePinned': return false; default: return $unexpectedMatch('Workflow.CollisionRebuildEvidence', $124); } })());
 }
 /** Aggregates of Workflow. */
 export type Aggregate = MergeApprovalGate | GoalLifecycle | InvestigatorRouting | TaskFlow;

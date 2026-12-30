@@ -59,13 +59,17 @@ import {
   countsAheadOf,
   executorQuestionHold,
   goalSlotEligible,
+  goalSlotIsReturned,
   goalSlotPosition,
-  goalSlotUpdate,
+  goalSlotRegistrationPosition,
+  goalSlotReturnPosition,
+  goalSlotTaskState,
   holdsGoalSlot,
   humanApprovalRecorded,
   humanReviewApprovalRecorded,
   interruptionLimitReached,
   interruptionRetryReason,
+  investigatorReleaseSlotReason,
   journalAttemptLimitExceeded,
   journalAttemptLimitHold,
   makeMergeApprovalId,
@@ -74,7 +78,6 @@ import {
   maxStoredJournalAttempt,
   maxTaskCollisions,
   runnableTaskStage,
-  startedWithoutGoalSlotRelease,
   stageRetryReason,
   terminalTaskStage,
   validCheckApprovalAnchor,
@@ -84,6 +87,7 @@ import {
   validStageText,
   type CollisionRebuildEvidence,
   type GoalSlot,
+  type GoalSlotEvent,
   type MergeApprovalId,
   type MergeApprovalTuple,
 } from "../generated/domain/Workflow.ts";
@@ -3553,20 +3557,36 @@ function v2SlotEvents(db: Connection, goalId: string, taskId?: string) {
 
 function updateGoalSlot(event: SlotEvent, previous?: GoalSlot): GoalSlot {
   const stage = String(event.stage || "");
-  const reason = typeof event.reason === "string" ? event.reason : undefined;
-  const update = goalSlotUpdate(previous !== undefined, stage !== "", reason);
-  if (update === "Reacquired" && previous) {
-    const { released: _, ...reacquired } = previous;
-    return reacquired;
-  }
-  const released =
-    update === "Released" ? event.eventOrder : previous?.released;
+  const returned = event.reason === investigatorReleaseSlotReason();
+  // 取り直しの記録には移動先がない。移動先を欠く段階変更も同じ形で読む。
+  // 初回は取り直す枠がまだないため、返却理由があれば返却済みとして登録する。
+  const change: GoalSlotEvent =
+    stage === "" && previous !== undefined
+      ? { kind: "Reacquired" }
+      : previous === undefined
+        ? { kind: "Registered", returned }
+        : returned
+          ? { kind: "Released" }
+          : { kind: "StageRecorded" };
+  const position = event.eventOrder;
+  const returnedSlot = goalSlotIsReturned(previous, change);
+  const { active, started, question } = goalSlotTaskState(
+    change,
+    {
+      active: !terminalTaskStage(stage),
+      started: event.base !== null,
+      question: event.hold === executorQuestionHold(),
+    },
+    previous,
+  );
   return {
-    registered: previous?.registered ?? event.eventOrder,
-    ...(released !== undefined && { released }),
-    active: !terminalTaskStage(stage),
-    started: event.base !== null,
-    question: event.hold === executorQuestionHold(),
+    registered: goalSlotRegistrationPosition(previous, position),
+    ...(returnedSlot && {
+      released: goalSlotReturnPosition(previous, change, position),
+    }),
+    active,
+    started,
+    question,
   };
 }
 
@@ -3588,11 +3608,7 @@ export function v2GoalSlotReadyEvent(
     const ahead = [...slots.entries()].filter(
       ([id, slot]) => id !== task.taskId && countsAheadOf(slot, position),
     ).length;
-    const eligible = goalSlotEligible(
-      startedWithoutGoalSlotRelease(candidate),
-      ahead,
-      maxActiveTasksPerGoal,
-    );
+    const eligible = goalSlotEligible(candidate, ahead, maxActiveTasksPerGoal);
     if (eligible && !ready) since = event;
     ready = eligible;
   }

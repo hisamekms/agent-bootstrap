@@ -163,6 +163,7 @@ import {
   conductorErrorHold,
   environmentResolutionHold,
   hostOutageHold,
+  investigatorReleaseSlotReason,
   journalAttemptLimitHold,
   questionAnswerCredentialHold,
   stageRetryLimitHold,
@@ -2973,7 +2974,7 @@ export class Conductor {
         recoveryReason === "investigator-stage-retry" ||
         recoveryReason === "investigator-restart-task-vm" ||
         recoveryReason === "investigator-resume-task" ||
-        recoveryReason === "investigator-release-slot" ||
+        recoveryReason === investigatorReleaseSlotReason() ||
         (rebasedCandidate &&
           rebase.stage === "merge-queue" &&
           (state.stage === "check" || state.stage === "ai-review")));
@@ -2995,7 +2996,7 @@ export class Conductor {
         "investigator-stage-retry",
         "investigator-restart-task-vm",
         "investigator-resume-task",
-        "investigator-release-slot",
+        investigatorReleaseSlotReason(),
       ].includes(lastStageReason ?? "");
     const implementationFeedback =
       state.stage === "implement"

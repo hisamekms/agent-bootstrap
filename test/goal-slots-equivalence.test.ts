@@ -12,7 +12,7 @@ import {
   v2PacingTargetRelease,
   type V2Task,
 } from "../src/local-orchestrator/workflow-store.ts";
-import * as previous from "./fixtures/goal-slots-343be943/workflow-store.ts";
+import * as previous from "./fixtures/goal-slots-66264ac9/workflow-store.ts";
 
 const goalId = "goal";
 const taskIds = ["a", "b", "c"];
@@ -59,8 +59,8 @@ function captureSql(run: (db: Connection) => unknown) {
   return queries[0]!;
 }
 
-test("枠を判定する 3 つの SQL が 343be943 と一文字ずつ一致する", () => {
-  // 312c0c70 で保存したクエリ本体は 343be943 でも同じ。
+test("枠を判定する 3 つの SQL が 66264ac9 と一文字ずつ一致する", () => {
+  // 312c0c70 で保存したクエリ本体は 66264ac9 でも同じ。
   const slots = readFileSync(
     new URL(
       "./fixtures/runnable-task-stage-312c0c70/first-v2-tasks.sql",
@@ -111,7 +111,7 @@ function replayEvent(
   return { taskId, eventOrder, at: at(eventOrder), ...fields };
 }
 
-test("枠の再生を 3 Task の記録の全順序で比較する", () => {
+test("枠の再生を 3 Task の記録の全順序で比較する", { timeout: 30_000 }, () => {
   const registration = taskIds.map((id, index) =>
     replayEvent(id, index + 1, {
       stage: "plan",
@@ -250,7 +250,7 @@ function slotDatabase() {
   };
 }
 
-test("拒否された段階記録による SQL と再生のずれが 343be943 と一致する", () => {
+test("拒否された段階記録による SQL と再生のずれが 66264ac9 と一致する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   const waiting = task("b");
@@ -289,7 +289,7 @@ test("拒否された段階記録による SQL と再生のずれが 343be943 �
   assert.equal(ready()?.at, at(5));
 });
 
-test("壊れた base と移動先の欠けた段階記録の扱いが 343be943 と一致する", () => {
+test("壊れた base と移動先の欠けた段階記録の扱いが 66264ac9 と一致する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   const release = () => {
@@ -328,19 +328,40 @@ test("壊れた base と移動先の欠けた段階記録の扱いが 343be943 �
   }
 });
 
-test("取り直しの実記録で Pacing の枠が戻ることを 343be943 と比較する", () => {
+test("移動先のない初回記録でも返却理由があれば返却済みで登録する", () => {
+  using fixture = slotDatabase();
+  const { db, record } = fixture;
+  record("b", 1, { to: "plan" });
+  record("a", 2, { base, reason: "investigator-release-slot" });
+  const candidate = task("a");
+  const ready = v2GoalSlotReadyEvent(db, candidate, 1);
+  assert.deepEqual(ready, previous.v2GoalSlotReadyEvent(db, candidate, 1));
+  // a は開始済みでも、返却したので先に並ぶ b が空けるまで待つ。
+  assert.equal(ready, undefined);
+});
+
+test("返却位置の引き継ぎと取り直しによる Pacing の枠の復帰を 66264ac9 と比較する", () => {
   using fixture = slotDatabase();
   const { db, record } = fixture;
   record("a", 1, { to: "implement", base });
-  record("a", 2, {
+  record("b", 2, { to: "plan" });
+  record("a", 3, {
     to: "implement",
     base,
     reason: "investigator-release-slot",
   });
-  assert.equal(v2PacingTargetRelease(db, goalId, "a")?.eventOrder, 2);
-  record("a", 3, {}, "task.repair-slot-acquired");
-  const ready = v2GoalSlotReadyEvent(db, task("a", base), 1);
-  assert.equal(ready, previous.v2GoalSlotReadyEvent(db, task("a", base), 1));
+  assert.equal(v2PacingTargetRelease(db, goalId, "a")?.eventOrder, 3);
+  record("b", 4, { to: "plan", reason: "investigator-release-slot" });
+  record("a", 5, { to: "check", base });
+  const candidate = task("a", base);
+  const afterStage = v2GoalSlotReadyEvent(db, candidate, 1);
+  assert.deepEqual(afterStage, previous.v2GoalSlotReadyEvent(db, candidate, 1));
+  // a は 5 で並び直さず、b が返した 4 から開始できる。
+  assert.equal(afterStage?.eventOrder, 4);
+
+  record("a", 6, {}, "task.repair-slot-acquired");
+  const ready = v2GoalSlotReadyEvent(db, candidate, 1);
+  assert.equal(ready, previous.v2GoalSlotReadyEvent(db, candidate, 1));
   assert.equal(ready, undefined);
   const release = v2PacingTargetRelease(db, goalId, "a");
   assert.equal(release, previous.v2PacingTargetRelease(db, goalId, "a"));

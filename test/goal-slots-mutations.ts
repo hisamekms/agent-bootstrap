@@ -65,11 +65,11 @@ const regressions = [
     "slot.registered",
   ),
   mutation(
-    "取り直しを無視する",
+    "初回の移動先なしを取り直しと読む",
     workflow,
     "updateGoalSlot",
-    "return reacquired;",
-    "return previous;",
+    'stage === "" && previous !== undefined',
+    'stage === ""',
   ),
   mutation(
     "終わった Task を数える",
@@ -78,21 +78,91 @@ const regressions = [
     "sibling.active && ",
     "",
   ),
+  mutation(
+    "終わった候補の開始済みを無視する",
+    model,
+    "goalSlotEligible",
+    "startedWithoutGoalSlotRelease(candidate)",
+    "(candidate.active && startedWithoutGoalSlotRelease(candidate))",
+  ),
 ];
 
 const wiring = [
   mutation(
-    "記録の処理でモデルを呼ばない",
+    "登録位置の決め方でモデルを呼ばない",
     workflow,
     "updateGoalSlot",
-    'goalSlotUpdate(previous !== undefined, stage !== "", reason)',
-    '"StageObserved"',
+    "goalSlotRegistrationPosition(previous, position)",
+    "position",
+  ),
+  mutation(
+    "返却状態の決め方でモデルを呼ばない",
+    workflow,
+    "updateGoalSlot",
+    "goalSlotIsReturned(previous, change)",
+    "returned",
+  ),
+  mutation(
+    "返却位置の決め方でモデルを呼ばない",
+    workflow,
+    "updateGoalSlot",
+    "goalSlotReturnPosition(previous, change, position)",
+    "position",
+  ),
+  mutation(
+    "Task の状態を決めるモデルに現在の状態を渡さない",
+    workflow,
+    "updateGoalSlot",
+    "    previous,\n  );",
+    "    undefined,\n  );",
+  ),
+  mutation(
+    "終端段階をモデルに伝えない",
+    workflow,
+    "updateGoalSlot",
+    "!terminalTaskStage(stage)",
+    "true",
+  ),
+  mutation(
+    "質問待ちをモデルに伝えない",
+    workflow,
+    "updateGoalSlot",
+    "event.hold === executorQuestionHold()",
+    "false",
+  ),
+  mutation(
+    "開始済みをモデルに伝えない",
+    workflow,
+    "updateGoalSlot",
+    "event.base !== null",
+    "false",
+  ),
+  mutation(
+    "記録の順番を逆にしてモデルに渡す",
+    workflow,
+    "updateGoalSlot",
+    "event.eventOrder",
+    "-event.eventOrder",
+  ),
+  mutation(
+    "先に並ぶ Task の判定でモデルを呼ばない",
+    workflow,
+    "v2GoalSlotReadyEvent",
+    "countsAheadOf(slot, position)",
+    "slot.active",
+  ),
+  mutation(
+    "候補の位置の決め方でモデルを呼ばない",
+    workflow,
+    "v2GoalSlotReadyEvent",
+    "goalSlotPosition(candidate)",
+    "candidate.registered",
   ),
   mutation(
     "開始可能の判定でモデルを呼ばない",
     workflow,
     "v2GoalSlotReadyEvent",
-    "goalSlotEligible(\n      startedWithoutGoalSlotRelease(candidate),\n      ahead,\n      maxActiveTasksPerGoal,\n    )",
+    "goalSlotEligible(candidate, ahead, maxActiveTasksPerGoal)",
     "ahead < maxActiveTasksPerGoal",
   ),
   mutation(
@@ -110,7 +180,6 @@ const inversions: Mutation[] = [
     "holdsGoalSlot",
     "countsAheadOf",
     "goalSlotEligible",
-    "slotReleaseReason",
   ].map((name) =>
     mutation(`${name} の真偽を反転`, model, name, "return (", "return !("),
   ),
@@ -121,23 +190,76 @@ const inversions: Mutation[] = [
     "return (",
     "return -(",
   ),
-  {
-    label: "goalSlotUpdate の判定先を入れ替える",
-    path: model,
-    name: "goalSlotUpdate",
-    edit(body) {
-      assert.match(body, /'Reacquired'.*'Released'.*'StageObserved'/);
-      return body.replace(
-        /'Reacquired'|'Released'|'StageObserved'/g,
-        (value) =>
-          value === "'Released'"
-            ? "'StageObserved'"
-            : value === "'StageObserved'"
-              ? "'Reacquired'"
-              : "'Released'",
-      );
-    },
-  },
+  mutation(
+    "返却の理由を入れ替える",
+    model,
+    "investigatorReleaseSlotReason",
+    "'investigator-release-slot'",
+    "'other'",
+  ),
+  mutation(
+    "登録位置の優先順を反転",
+    model,
+    "goalSlotRegistrationPosition",
+    "current?.registered ?? position",
+    "position ?? current?.registered",
+  ),
+  mutation(
+    "取り直しで返却を消さない",
+    model,
+    "goalSlotIsReturned",
+    "'Reacquired' ? false",
+    "'Reacquired' ? (current?.released != null)",
+  ),
+  mutation(
+    "枠を返しても返却済みにしない",
+    model,
+    "goalSlotIsReturned",
+    "'Released' ? true",
+    "'Released' ? false",
+  ),
+  mutation(
+    "段階記録で返却の有無を反転",
+    model,
+    "goalSlotIsReturned",
+    "current?.released != null",
+    "current?.released == null",
+  ),
+  mutation(
+    "返却済みの登録を未返却として扱う",
+    model,
+    "goalSlotIsReturned",
+    ".returned :",
+    ".returned === false :",
+  ),
+  mutation(
+    "返却に登録位置を使う",
+    model,
+    "goalSlotReturnPosition",
+    "? position :",
+    "? (current?.registered ?? -position) :",
+  ),
+  mutation(
+    "段階記録で返却位置を更新する",
+    model,
+    "goalSlotReturnPosition",
+    "current?.released ?? position",
+    "position",
+  ),
+  mutation(
+    "取り直しで記録された Task の状態を採用する",
+    model,
+    "goalSlotTaskState",
+    "current ?? recorded",
+    "recorded",
+  ),
+  mutation(
+    "段階の記録で Task の状態を引き継ぐ",
+    model,
+    "goalSlotTaskState",
+    "? recorded :",
+    "? (current ?? recorded) :",
+  ),
 ];
 const mutations = [...regressions, ...wiring, ...inversions];
 
