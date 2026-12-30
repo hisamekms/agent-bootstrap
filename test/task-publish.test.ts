@@ -101,6 +101,7 @@ import {
   v2CleanRebaseReruns,
   v2LatestReviewDecision,
   v2MergeApproval,
+  v2MergeTuple,
   v2RecordedRecoveryUsage,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -6687,6 +6688,93 @@ for (const reason of [
       since: wait.at,
       thresholdMs: hour,
     });
+  });
+}
+
+for (const [stage, action] of [
+  ["merge-queue", "approve"],
+  ["human-review", "approve"],
+  ["human-review", "revise"],
+] as const) {
+  test(`Publisher waits for renewed human review after an unverified carry in ${stage} until ${action}`, async () => {
+    using f = fixture();
+    const aiTier = stage === "human-review" ? await prepareAiTier(f) : null;
+    if (!aiTier) f.ready();
+    goalSwitch(f, "squash");
+    f.provider.baseEnforcement = async () => "strict";
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (stage === "merge-queue") f.action("approve");
+    else
+      assert.equal(
+        f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
+        "ai",
+      );
+    const approvalId = f.store.workflowWrite((_db, audit) =>
+      audit.append("task.operator-action", "task", f.taskId, {
+        ...v2MergeTuple(
+          f.stage(),
+          f.store.v2MergeVersions(f.stage()).reviewRulesVersion,
+        ),
+        action: "approve",
+        origin: "operator-ui",
+        answerer: { ...human, carried: true },
+        carriedFrom: "missing-approval",
+      }),
+    );
+    await publisher.tick();
+    await publisher.tick();
+    assert.deepEqual(f.mergeCalls, []);
+    assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(f.pr()?.state, "open");
+    const invalidations = f
+      .events()
+      .filter(({ kind }) => kind === "task.approval-invalidated");
+    assert.equal(invalidations.length, 1);
+    assert.partialDeepStrictEqual(invalidations[0]?.data, {
+      approvalId,
+      reason: "carry-source-unverified",
+    });
+    assert.match(
+      projectInbox({ store: f.store, target: "test" }).find(
+        ({ kind }) => kind === "task-v2-review",
+      )?.title ?? "",
+      /再承認待ち/,
+    );
+    if (action === "revise") {
+      assert.ok(aiTier);
+      const attempt = f.stage().journalAttempt;
+      f.action("revise", "Add an example.");
+      assert.equal(f.stage().journalAttempt, attempt + 1);
+      aiTier.repo.write("guide", "new with an example\n");
+      const head = aiTier.repo.commit(subject);
+      await importGoalBase(
+        aiTier.repo.checkout,
+        aiTier.configuration.gitDir,
+        head,
+      );
+      f.ready(aiTier.base, head);
+      recordConfiguredCheck(f);
+      recordReviewPass(f);
+      await publisher.tick();
+      assert.equal(
+        f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
+        "ai",
+      );
+      assert.ok(
+        !projectInbox({ store: f.store, target: "test" }).some(
+          ({ kind }) => kind === "task-v2-review",
+        ),
+      );
+      await publisher.tick();
+      assert.ok(f.events().some(({ kind }) => kind === "task.rule-approval"));
+    } else {
+      f.action("approve");
+      f.authorizeMerge();
+    }
+    await publisher.tick();
+    assert.equal(f.mergeCalls.length, 1);
   });
 }
 

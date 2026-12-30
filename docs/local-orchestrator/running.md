@@ -1662,6 +1662,15 @@ valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
 
+引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
+確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を
+照合します。出所を確認できない場合、ホストは承認 ID と
+`carry-source-unverified` を `task.approval-invalidated` に記録し、
+Goal の自動マージが有効でも、受付箱に再承認待ちとして表示します。
+現在の PR を確認して改めて `approve` してください。承認後に明示的に
+マージを許可するには `task.merge` を使います。続けない場合は
+`withdraw` で取り下げられます。
+
 When a clean rebase from the merge queue requires another Check run, the host
 charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time
 spent running Check and AI review for that rerun also uses the budget. Before a

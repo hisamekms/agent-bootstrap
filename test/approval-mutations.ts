@@ -189,6 +189,28 @@ const wiring = [
     test: ["carried-source-missing", "test/task-publish.test.ts"],
   },
   {
+    label: "store skips verification of carried human approvals",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;\n  const id =",
+    after: "const id =",
+    test: [
+      "human approval carry verifies its source: missing rebase",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "Goal auto-merge accepts an unverified carried human approval",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;\n  const human =",
+    after: "const human =",
+    test: [
+      "human approval carry verifies its source: missing rebase",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
     label: "store accepts a carried human authorization without its source",
     path: "src/local-orchestrator/workflow-store.ts",
     before: "if (carriedFrom !== null) {",
@@ -357,6 +379,7 @@ const testArgs = [
     "carried-source-missing",
     "clean sibling rebase uses the correct review path for (carry|human-approve-and-merge)$",
     "human merge authorization validates the saved carry reference",
+    "human approval carry verifies its source",
     "a malformed saved AI review run",
   ].join("|"),
   "test/approval-equivalence.test.ts",

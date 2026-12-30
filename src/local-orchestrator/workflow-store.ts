@@ -2590,6 +2590,89 @@ function v2ApprovalCarrySource(
   return validDecision ? { id: sourceId, data: source, tuple } : null;
 }
 
+type ReviewDecision = NonNullable<ReturnType<typeof v2LatestReviewDecision>>;
+
+function humanApprovalHasCarry(data: RecordedReviewDecision) {
+  return (
+    storedObject(data.answerer)?.carried === true ||
+    data.carriedFrom !== undefined
+  );
+}
+
+function v2HumanApprovalCarryVerified(
+  db: Connection,
+  taskId: string,
+  approval: ReviewDecision,
+) {
+  if (approval.kind !== "human") return true;
+  let current: Pick<ReviewDecision, "id" | "data"> = approval;
+  while (humanApprovalHasCarry(current.data)) {
+    const source = v2ApprovalCarrySource(db, taskId, current, "human");
+    if (!source || source.data.origin !== current.data.origin) return false;
+    // 承認だけを引き継ぐ場合もある。マージ許可の参照があれば、その記録も照合する。
+    const carriedAuthorization = db
+      .query<{ id: string }>(
+        `SELECT id FROM events WHERE subject_id = ? AND subject_kind = 'task'
+           AND kind = 'task.merge-authorized'
+           AND json_extract(data, '$.approvalId') = ?
+           AND json_extract(data, '$.carriedFrom') IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(taskId, current.id);
+    if (
+      carriedAuthorization &&
+      !readV2HumanMergeAuthorization(db, taskId, current, carriedAuthorization)
+    )
+      return false;
+    current = source;
+  }
+  return true;
+}
+
+export function v2UnverifiedHumanApprovalCarry(db: Connection, taskId: string) {
+  const approval = v2LatestReviewDecision(db, taskId);
+  return approval?.data.action === "approve" &&
+    storedObject(approval.data.answerer)?.kind === "human" &&
+    !v2HumanApprovalCarryVerified(db, taskId, approval)
+    ? approval
+    : null;
+}
+
+export const carrySourceUnverified = "carry-source-unverified";
+
+export function v2CarrySourceRequiresHumanReview(
+  db: Connection,
+  state: V2Task,
+) {
+  return (
+    db
+      .query<{ kind: string }>(
+        `SELECT kind FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
+         AND (
+           (kind = 'task.approval-invalidated' AND json_extract(data, '$.reason') = ?2
+             AND json_extract(data, '$.tuple.base') = ?3
+             AND json_extract(data, '$.tuple.head') = ?4
+             AND json_extract(data, '$.tuple.journalAttempt') = ?5)
+           OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
+             AND json_extract(data, '$.answerer.kind') = 'human'
+             AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
+             AND json_type(data, '$.answerer.carried') IS NOT 'true'
+             AND json_type(data, '$.carriedFrom') IS NULL
+             AND json_extract(data, '$.base') = ?3
+             AND json_extract(data, '$.head') = ?4
+             AND json_extract(data, '$.journalAttempt') = ?5)
+         ) ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(
+        state.taskId,
+        carrySourceUnverified,
+        state.baseMainCommit,
+        state.candidateCommit,
+        state.journalAttempt,
+      )?.kind === "task.approval-invalidated"
+  );
+}
+
 // レビューは、引き継ぎ元をたどって最初に承認された候補に照合する。
 export function v2CarriedRuleReviewTuple(
   db: Connection,
@@ -2612,6 +2695,7 @@ export function v2MergeApproval(
 ) {
   const approval = v2LatestReviewDecision(db, state.taskId);
   if (!approval) return null;
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const id = makeMergeApprovalId(approval.id);
   if (!id.ok) return null;
   const { data } = approval;
@@ -2800,6 +2884,7 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
   const data = { ...approval.data, aiReviewRunId, patchId };
   if (approval.kind === "rule")
     return { ...approval, kind: "rule" as const, data };
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const answerer = storedObject(data.answerer);
   return humanReviewApprovalRecorded(
     approvalText(action) ?? "",
@@ -2845,7 +2930,7 @@ function readV2HumanMergeAuthorization(
   db: Connection,
   taskId: string,
   approval: { id: string; data: RecordedReviewDecision },
-  reference?: { id: MergeApprovalId; before: number },
+  reference?: { id: string; before?: number },
 ): HumanMergeAuthorization | null {
   const { data: tuple } = approval;
   const {
@@ -2943,6 +3028,7 @@ export function v2MergeAuthorization(
   humanOnly = false,
 ) {
   if (!approval) return null;
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const human = v2HumanMergeAuthorization(db, state.taskId, approval);
   if (human)
     return {
