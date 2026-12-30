@@ -796,7 +796,10 @@ async function execute(
         "cli",
         scan,
       );
-      if ("error" in reply) return refuse(io, reply.error.code);
+      if ("error" in reply) {
+        const { code, reason } = reply.error;
+        return refuse(io, reason ? `${code}: ${reason}` : code);
+      }
       await writeCheckedJson(reply.result);
       return 0;
     }

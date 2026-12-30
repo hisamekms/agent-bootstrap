@@ -122,12 +122,14 @@ import {
   parsePanelAnswer,
 } from "./proposal-answer.ts";
 import {
+  OperatorApprovalRejected,
   OrchestratorStoreError,
   validateRetryNote,
   type GoalDiscardBinding,
   type OrchestratorStore,
   type StoreErrorCode,
 } from "./store.ts";
+import type { ApprovalRejectionReason } from "./task-hold-rejection.ts";
 import { localMainCommit, readGoalBranchHead } from "./tasks.ts";
 import {
   WorkplaceEnvironmentError,
@@ -270,7 +272,14 @@ type ErrorCode =
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
 type Reply =
-  { result: unknown } | { error: { code: ErrorCode; message?: string } };
+  | { result: unknown }
+  | {
+      error: {
+        code: ErrorCode;
+        message?: string;
+        reason?: ApprovalRejectionReason;
+      };
+    };
 
 function withoutPlannerAsk(
   note: NonNullable<OperatorGoalDetail["goalNote"]>,
@@ -1076,6 +1085,8 @@ export async function taskReviewAction(
       ),
     };
   } catch (error) {
+    if (error instanceof OperatorApprovalRejected && error.reason)
+      return { error: { code: error.code, reason: error.reason } };
     if (error instanceof OrchestratorStoreError) return failure(error.code);
     if (error instanceof ContractError) return failure("invalid-params");
     if (error instanceof ClaudeRunError && error.code === "credential-leak")
