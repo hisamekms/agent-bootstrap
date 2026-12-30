@@ -577,22 +577,27 @@ test("investigator routing target selection: host guards reject one corrupt Task
           { hold: "actor-failed", stop: diagnosableStop },
           { taskId: sibling.taskId },
         );
-        const result = selectInvestigatorTargets(
-          { ...options, testTargetRecordDecision: driftedTargetRecordDecision },
-          budget,
-          clock,
-          busy,
-        );
-        assert.deepEqual(
-          result.rejected.map(({ state }) => state.taskId),
-          [f.taskId],
-        );
-        assert.deepEqual(
-          result.candidates.map(({ state }) => state.taskId),
-          [sibling.taskId],
-        );
-        assert.equal(result.rejected[0]?.evidence !== undefined, true);
-        return result.rejected[0]?.evidence;
+        let evidence: unknown;
+        assert.doesNotThrow(() => {
+          const result = selectInvestigatorTargets(
+            options,
+            budget,
+            clock,
+            busy,
+            driftedTargetRecordDecision,
+          );
+          assert.deepEqual(
+            result.rejected.map(({ state }) => state.taskId),
+            [f.taskId],
+          );
+          assert.deepEqual(
+            result.candidates.map(({ state }) => state.taskId),
+            [sibling.taskId],
+          );
+          assert.equal(result.rejected[0]?.evidence !== undefined, true);
+          evidence = result.rejected[0]?.evidence;
+        });
+        return evidence;
       },
       { ...(sourceTask && { sourceTask }) },
     );

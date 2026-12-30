@@ -761,15 +761,6 @@ const targetRules: Mutation[] = [
     "false",
     "^investigator routing target selection: record decision truth table",
   ),
-  {
-    label: "モデルが Accept を返すずれでも壊れた Task だけを拒否する",
-    path: model,
-    before: targetRecordFunction,
-    after: targetRecordFunction.replace(/return [^\n]+/, "return 'Accept';"),
-    pattern:
-      "^investigator routing target selection: host guards reject one corrupt Task",
-    expectPass: true,
-  },
   targetRule(
     "正常な記録を振り分け拒否にする",
     "investigatorTargetRecordDecision",

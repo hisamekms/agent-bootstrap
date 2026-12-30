@@ -169,8 +169,6 @@ export interface InvestigatorOptions {
   goalPlanner?: GoalPlanner;
   hasHostOutage?: () => boolean;
   canResumeRepairAttempt?: (state: V2Task) => Promise<boolean>;
-  /** テスト専用。モデル判定とホストガードのずれを検証する。 */
-  testTargetRecordDecision?: typeof investigatorTargetRecordDecision;
   workplaceRepair?: {
     available(): boolean;
     restart(executionId: string): Promise<boolean>;
@@ -569,15 +567,11 @@ async function readScreenedInvestigatorEvidence(
 
 // 保留中の Task を選定する。拒否の監査と対象への処理は tick で行う。
 export function selectInvestigatorTargets(
-  {
-    store,
-    investigate,
-    goalPlanner,
-    testTargetRecordDecision,
-  }: InvestigatorOptions,
+  { store, investigate, goalPlanner }: InvestigatorOptions,
   budget: TaskRecoveryBudget,
   now: () => number,
   taskBusy?: (taskId: string) => boolean,
+  testTargetRecordDecision: typeof investigatorTargetRecordDecision = investigatorTargetRecordDecision,
 ) {
   const rejected: {
     state: V2Task;
@@ -720,9 +714,7 @@ export function selectInvestigatorTargets(
         const lastRepair = latestRepair(db, taskId);
         const replacedTaskDiagnosis =
           lastRepair === null ? undefined : diagnosisOrigin(db, state);
-        const records = (
-          testTargetRecordDecision ?? investigatorTargetRecordDecision
-        )(
+        const records = testTargetRecordDecision(
           interrupted,
           lastRepair === null,
           held.malformedRoutingRecord,
@@ -733,7 +725,7 @@ export function selectInvestigatorTargets(
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
-        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけで、壊れた保存履歴と修復記録はモデルの判定に頼る。
+        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけ。モデルとずれても、拒否を Task 単位に留めるため。壊れた保存履歴と修復記録はモデルの判定に頼る。
         if (
           records === "RejectRoutingRecord" ||
           run === null ||
