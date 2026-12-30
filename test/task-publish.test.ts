@@ -5005,6 +5005,39 @@ test("two malformed saved review records for one Task are repaired and reported 
   );
 });
 
+test("same-tuple malformed review reasons are repaired when the open PR is recorded again", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const { revision } = f.stage();
+  damageSavedReviewReasons(f, "broken");
+
+  await publisher.tick();
+
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.stage().revision, revision + 1);
+  const invalidEvents = f
+    .events()
+    .filter(
+      ({ kind, data }) =>
+        kind === "task.review-tier" &&
+        (data as Record<string, unknown>).malformedReasons === true,
+    );
+  assert.equal(invalidEvents.length, 1);
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ kind, data }) =>
+          kind === "task.stage-changed" &&
+          (data as Record<string, unknown>).reason ===
+            "review-tier-reasons-invalid",
+      ).length,
+    1,
+  );
+});
+
 test("malformed saved review reasons require human review after approval invalidation", async () => {
   using f = fixture();
   await prepareAiTier(f);
@@ -7356,6 +7389,7 @@ for (const outcome of [
   "human-approve-only",
   "human-approve-only-strict",
   "human-approve-only-switch-off",
+  "human-malformed-reasons",
   "human-changed-patch",
   "human-review-concern",
   "human-newer-revise",
@@ -7374,6 +7408,7 @@ for (const outcome of [
   const enforcement =
     !humanApproval ||
     outcome === "human-approve-only-strict" ||
+    outcome === "human-malformed-reasons" ||
     outcome === "human-approve-and-merge" ||
     oldMergeDigest
       ? "strict"
@@ -7573,6 +7608,15 @@ for (const outcome of [
     const originalHuman = f
       .events()
       .find(({ kind }) => kind === "task.operator-action");
+    if (outcome === "human-malformed-reasons") {
+      assert.ok(originalHuman);
+      f.store.workflowWrite((db) => {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_set(data, '$.humanReasons', json_array('review-tier-reasons-invalid')) WHERE id = ?",
+        ).run(originalHuman.id);
+      });
+    }
     const originalAuthorization = f
       .events()
       .find(({ kind }) => kind === "task.merge-authorized");
@@ -7701,6 +7745,70 @@ for (const outcome of [
         !f.events().some(({ kind }) => kind === "task.approval-carried"),
       );
       assert.deepEqual(f.mergeCalls, []);
+      return;
+    }
+
+    if (outcome === "human-malformed-reasons") {
+      assert.equal(f.stage().stage, "human-review");
+      const before = f.events().length;
+      const state = f.stage();
+      const versions = f.store.v2MergeVersions(state);
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.review-tier", "task", f.taskId, {
+          ...v2MergeTuple(state, versions.reviewRulesVersion),
+          tier: "human",
+          reasons: "broken carry reasons",
+          goalAutoMergeRevision: versions.goalAutoMerge.revision,
+          checksCurrent: true,
+          checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+        }),
+      );
+      const revision = f.stage().revision;
+      await publisher.tick();
+      const newEvents = f.events().slice(0, f.events().length - before);
+      assert.equal(f.stage().stage, "human-review");
+      assert.equal(f.stage().revision, revision + 1);
+      assert.equal(
+        f.events().filter(({ kind }) => kind === "task.approval-carried")
+          .length,
+        0,
+      );
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.stage-changed")?.data,
+        {
+          reason: "review-tier-reasons-invalid",
+          from: "human-review",
+          to: "human-review",
+        },
+      );
+      assert.equal(
+        newEvents.filter(
+          ({ kind, data }) =>
+            kind === "task.publish-ready" &&
+            (data as Record<string, unknown>).awaitingHuman === true,
+        ).length,
+        1,
+      );
+      const normalized = newEvents.filter(
+        ({ kind, data }) =>
+          kind === "task.review-tier" &&
+          (data as Record<string, unknown>).malformedReasons === true,
+      );
+      assert.equal(normalized.length, 1);
+      assert.ok(
+        !JSON.stringify(normalized[0]?.data).includes("broken carry reasons"),
+      );
+      assert.equal(
+        f
+          .events()
+          .filter(
+            ({ kind, data }) =>
+              kind === "task.stage-changed" &&
+              (data as Record<string, unknown>).reason ===
+                "review-tier-reasons-invalid",
+          ).length,
+        1,
+      );
       return;
     }
 

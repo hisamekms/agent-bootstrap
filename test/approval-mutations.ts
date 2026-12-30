@@ -194,6 +194,35 @@ const wiring = [
     ],
   },
   {
+    label: "Publisher carries a malformed saved reason into human approval",
+    path: "src/publish/tasks.ts",
+    before: "!evaluation.reasonsInvalid &&",
+    after: "true &&",
+    assertionFailure: true,
+    test: [
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher skips malformed review repair during PR recording",
+    path: "src/publish/tasks.ts",
+    before: "if (evaluation.malformedReasons) {",
+    after: "if (false) {",
+    also: [
+      {
+        before:
+          'state.stage === "human-review" && evaluation?.malformedReasons',
+        after: "false",
+      },
+    ],
+    assertionFailure: true,
+    test: [
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label:
       "Publisher skips the transition when repairing malformed review reasons",
     path: "src/publish/tasks.ts",
