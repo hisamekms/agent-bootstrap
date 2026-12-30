@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { investigatorHoldKind } from "../src/generated/domain/Workflow.ts";
+import {
+  investigatorHoldKind,
+  reviewConcernCanExpire,
+  investigatorTargetRecordDecision,
+} from "../src/generated/domain/Workflow.ts";
 import {
   selectInvestigatorTargets,
   type InvestigatorOptions,
@@ -69,7 +73,11 @@ type Case = {
 };
 
 type Fixture = ReturnType<typeof fixture>;
-type RelatedRecords = { sourceTask?: string; dependencyGoal?: string };
+type RelatedRecords = {
+  sourceTask?: string;
+  dependencyGoal?: string;
+  taskId?: string;
+};
 
 function registerDependency(f: Fixture) {
   const proposal = f.store.proposeGoal(
@@ -90,11 +98,18 @@ function seed(
   db: Connection,
   audit: WorkflowAudit,
   input: Case,
-  { sourceTask, dependencyGoal }: RelatedRecords,
+  { sourceTask, dependencyGoal, taskId: targetTaskId }: RelatedRecords,
 ) {
-  const { taskId, goalId } = f;
+  const { goalId } = f;
+  const taskId = targetTaskId ?? f.taskId;
   const stage = input.stage ?? "implement";
-  for (let prior = f.stage().revision; prior < revision - 1; prior++)
+  const currentRevision =
+    db
+      .query<{ revision: number }>(
+        "SELECT revision FROM task_stages WHERE task_id = ?",
+      )
+      .get(taskId)?.revision ?? f.stage().revision;
+  for (let prior = currentRevision; prior < revision - 1; prior++)
     db.query(
       "UPDATE task_stages SET revision = revision + 1 WHERE task_id = ?",
     ).run(taskId);
@@ -265,6 +280,7 @@ function compareOnSavedTask<T>(
     options: InvestigatorOptions,
     clock: () => number,
     taskBusy: (id: string) => boolean,
+    audit: WorkflowAudit,
   ) => T,
   related: RelatedRecords = {},
 ) {
@@ -295,6 +311,7 @@ function compareOnSavedTask<T>(
           },
           () => input.now ?? time,
           (id) => input.busy === true && id === f.taskId,
+          audit,
         ),
       };
     } catch (error) {
@@ -461,6 +478,120 @@ test("investigator routing target hold classification accepts unknown and empty 
       Reflect.apply(investigatorHoldKind, undefined, [hold, false]),
       "Other",
     );
+});
+
+test("investigator routing target selection: record decision truth table", () => {
+  for (const interrupted of ["None", "Corrupt", "Resumable"] as const)
+    for (const invalidRepair of [false, true])
+      for (const invalidRouting of [false, true])
+        for (const invalidOrigin of [false, true])
+          for (const invalidRecovery of [false, true]) {
+            const expected = invalidRepair
+              ? "RejectRepairRecord"
+              : invalidRouting ||
+                  invalidOrigin ||
+                  invalidRecovery ||
+                  interrupted === "Corrupt"
+                ? "RejectRoutingRecord"
+                : "Accept";
+            assert.equal(
+              investigatorTargetRecordDecision(
+                interrupted,
+                invalidRepair,
+                invalidRouting,
+                invalidOrigin,
+                invalidRecovery,
+              ),
+              expected,
+              JSON.stringify({
+                interrupted,
+                invalidRepair,
+                invalidRouting,
+                invalidOrigin,
+                invalidRecovery,
+              }),
+            );
+          }
+});
+
+test("investigator routing target selection: review concern expiry truth table", () => {
+  for (const interrupted of ["None", "Corrupt", "Resumable"] as const)
+    assert.equal(
+      reviewConcernCanExpire(interrupted),
+      interrupted !== "Resumable",
+    );
+});
+
+test("investigator routing target selection: model drift rejects one Task and keeps its sibling", () => {
+  using f = fixture();
+  const content = f.store.getTask(f.taskId)!.content;
+  const source = f.store.proposeTask(
+    { ...content, title: "Replacement origin" },
+    { kind: "host" },
+  );
+  const sibling = f.store.proposeTask(
+    { ...content, title: "Eligible sibling" },
+    { kind: "host" },
+  );
+  assert.equal(source.status, "registered");
+  assert.equal(sibling.status, "registered");
+
+  let expectedEvidence: unknown;
+  const cases: { input: Case; sourceTask?: string }[] = [
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        interrupted: "invalid-cause",
+      },
+    },
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        repair: "failed",
+        origin: "corrupt",
+        recovery: "before-limit",
+      },
+      sourceTask: source.taskId,
+    },
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        recovery: "corrupt",
+      },
+    },
+  ];
+  for (const { input, sourceTask } of cases) {
+    const evidence: unknown = compareOnSavedTask<unknown>(
+      f,
+      input,
+      (db, options, clock, busy, audit) => {
+        seed(
+          f,
+          db,
+          audit,
+          { hold: "actor-failed", stop: diagnosableStop },
+          { taskId: sibling.taskId },
+        );
+        const result = selectInvestigatorTargets(options, budget, clock, busy);
+        assert.deepEqual(
+          result.rejected.map(({ state }) => state.taskId),
+          [f.taskId],
+        );
+        assert.deepEqual(
+          result.candidates.map(({ state }) => state.taskId),
+          [sibling.taskId],
+        );
+        assert.equal(result.rejected[0]?.evidence !== undefined, true);
+        return result.rejected[0]?.evidence;
+      },
+      { ...(sourceTask && { sourceTask }) },
+    );
+    if (expectedEvidence === undefined) expectedEvidence = evidence;
+    else assert.deepEqual(evidence, expectedEvidence);
+  }
 });
 
 test("investigator routing target selection, rejections and SQL match cbf701d0", () => {
