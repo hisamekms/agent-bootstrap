@@ -198,8 +198,7 @@ function prDescriptionEvidence(
 }
 
 function reviewReasonList(reasons: unknown): string | unknown[] {
-  if (typeof reasons === "string" || Array.isArray(reasons)) return reasons;
-  throw new TypeError("Invalid saved review tier reasons");
+  return Array.isArray(reasons) ? reasons : [];
 }
 
 async function screen(
