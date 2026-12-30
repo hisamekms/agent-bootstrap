@@ -13,9 +13,11 @@ export const defaultReviewAutoMerge: ReviewAutoMerge = Object.freeze({
   sampleRate: 0,
 });
 
+import type { ReviewTierReason } from "./review-reasons.ts";
+
 export interface ReviewTier {
   tier: "human" | "ai";
-  reasons: string[];
+  reasons: ReviewTierReason[];
   paths: string[];
   outsidePredicted: number;
   outsidePredictedPaths: string[];

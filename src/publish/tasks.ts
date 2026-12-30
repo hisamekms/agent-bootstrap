@@ -1819,6 +1819,7 @@ export class TaskPublisher {
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
     const previous = saved?.review;
     const malformedReasons = saved?.malformed ?? false;
+    const malformedReasonsMarked = saved?.marked ?? false;
     const previousReasons = previous?.reasons ?? [];
     const reasonsInvalid =
       malformedReasons || previousReasons.includes(reviewTierReasonsInvalid);
@@ -1845,6 +1846,7 @@ export class TaskPublisher {
         repository: undefined,
         tier: previous,
         malformedReasons,
+        malformedReasonsMarked,
         reasonsInvalid,
         previous,
       };
@@ -1873,10 +1875,14 @@ export class TaskPublisher {
         ? {
             ...tier,
             tier: "human" as const,
-            reasons: [...tier.reasons, reviewTierReasonsInvalid],
+            reasons: [
+              ...tier.reasons,
+              reviewTierReasonsInvalid as ReviewTier["reasons"][number],
+            ],
           }
         : tier,
       malformedReasons,
+      malformedReasonsMarked,
       reasonsInvalid,
       previous,
     };
@@ -1938,7 +1944,13 @@ export class TaskPublisher {
       const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
       const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (evaluation.malformedReasons)
-        this.#recordMalformedReviewTier(db, audit, state.taskId, evidence);
+        this.#recordMalformedReviewTier(
+          db,
+          audit,
+          state.taskId,
+          evidence,
+          evaluation.malformedReasonsMarked,
+        );
       if (
         pending &&
         (tier.tier !== "ai" ||
@@ -1998,6 +2010,7 @@ export class TaskPublisher {
     audit: WorkflowAudit,
     taskId: string,
     evidence: Record<string, unknown>,
+    preserveMarker = false,
   ) {
     const malformedAuditExists = db
       .query(
@@ -2008,7 +2021,9 @@ export class TaskPublisher {
       "task.review-tier",
       "task",
       taskId,
-      malformedAuditExists ? evidence : { ...evidence, malformedReasons: true },
+      malformedAuditExists && !preserveMarker
+        ? evidence
+        : { ...evidence, malformedReasons: true },
     );
   }
 
@@ -2017,7 +2032,7 @@ export class TaskPublisher {
   }
 
   #forceHumanReviewTier(tier: ReviewTier, carryRejected: boolean): ReviewTier {
-    const reason = carryRejected
+    const reason: ReviewTier["reasons"][number] = carryRejected
       ? carrySourceUnverified
       : "human-approval-not-carried";
     const savedReasons = tier.reasons;
@@ -2177,6 +2192,7 @@ export class TaskPublisher {
               audit,
               state.taskId,
               this.#tierEvidence(db, candidate, evaluation),
+              evaluation.malformedReasonsMarked,
             );
           } else if (
             evaluation.tier.tier !== "ai" ||

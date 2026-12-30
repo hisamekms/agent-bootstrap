@@ -65,6 +65,8 @@ import {
   type ReviewAutoMerge,
   type ReviewTier,
 } from "./review-tier.ts";
+import type { ReviewTierReason } from "./review-reasons.ts";
+import { plainText } from "./review-reasons.ts";
 import {
   consecutiveDiagnosisReplans,
   plannerCreatedTask,
@@ -3843,7 +3845,7 @@ export class OrchestratorStore {
           )
           .get(state.taskId)?.paths,
       }));
-    const reasons: string[] = [];
+    const reasons: ReviewTierReason[] = [];
     if (tierRule.mode === "human-only") reasons.push("project-human-only");
     if (!isTaskMergeMethod(goalAutoMerge.method))
       reasons.push("goal-auto-merge-off");
@@ -3928,6 +3930,7 @@ export class OrchestratorStore {
     for (const path of paths) {
       if (builtInCredentialMatch(path) || containsCredentialToken(path))
         continue;
+      if (!plainText(path)) continue;
       if (path.length > 256) continue;
       pathBytes += Buffer.byteLength(JSON.stringify(path)) + 1;
       if (preview.length === 32 || pathBytes > byteLimit) break;

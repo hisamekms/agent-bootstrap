@@ -1251,6 +1251,33 @@ for (const [label, overrides] of [
   ["numeric tier", { tier: 7 }],
   ["unknown tier", { tier: "future-tier" }],
   ["string paths", { paths: "x" }],
+  [
+    "too many review reasons",
+    {
+      reasons: [
+        "project-human-only",
+        "goal-auto-merge-off",
+        "human-review-paths",
+        "repository-control-paths",
+        "protected-paths",
+        "check-approval",
+        "size-limit",
+        "diff-unavailable",
+        "rule-approval-void",
+        "rebase-collision",
+        "human-approval-not-carried",
+        "carry-source-unverified",
+        "review-tier-reasons-invalid",
+      ],
+    },
+  ],
+  ["duplicate review reasons", { reasons: ["size-limit", "size-limit"] }],
+  ["too many review paths", { paths: Array(33).fill("src/file.ts") }],
+  ["control character review path", { paths: ["src/\u0001file.ts"] }],
+  [
+    "already marked malformed review tier",
+    { reasons: "broken", malformedReasons: true },
+  ],
   ["numeric path entry", { paths: [4] }],
   ["negative outsidePredicted", { outsidePredicted: -1 }],
   ["null outsidePredictedPaths", { outsidePredictedPaths: null }],
@@ -1270,6 +1297,7 @@ for (const [label, overrides] of [
   ["string checksCurrent", { checksCurrent: "true" }],
   ["missing checksCurrent", { checksCurrent: undefined }],
   ["numeric head", { head: 7 }],
+  ["malformed binding with marker", { head: 7, malformedReasons: true }],
   ["numeric base", { base: 7 }],
   ["null reviewRulesVersion", { reviewRulesVersion: null }],
 ] as const) {
@@ -1280,10 +1308,16 @@ for (const [label, overrides] of [
       reasons: ["review-tier-reasons-invalid"],
       paths: [],
     };
-    assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
-      malformed: true,
-      review: { ...expected, outsidePredicted: 0, outsidePredictedPaths: [] },
-    });
+    assert.doesNotThrow(() =>
+      assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
+        malformed: true,
+        ...((label === "already marked malformed review tier" ||
+          label === "malformed binding with marker") && {
+          marked: true,
+        }),
+        review: { ...expected, outsidePredicted: 0, outsidePredictedPaths: [] },
+      }),
+    );
     assert.deepEqual(
       f.store.v2TaskOperatorView(f.taskId)?.reviewTier,
       expected,
