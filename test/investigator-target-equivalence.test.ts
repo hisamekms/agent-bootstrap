@@ -594,64 +594,68 @@ test("investigator routing target selection: model drift rejects one Task and ke
   }
 });
 
-test("investigator routing target selection, rejections and SQL match cbf701d0", () => {
-  using f = fixture();
-  f.store.transitionV2Task(f.taskId, f.stage().revision, {
-    stage: "ai-review",
-    reason: "fixture-review",
-    baseMainCommit: base,
-    candidateCommit: candidate,
-    candidateDigest: digest,
-  });
-  const review = f.store.createExecution({
-    actor: "Reviewer",
-    mode: "review",
-    taskId: f.taskId,
-    requestedBy: { kind: "host" },
-  });
-  f.store.startExecution(review.id);
-  f.store.finishExecution(review.id, "failed", {
-    code: "review-concern",
-    pin: { base, candidate, digest },
-    notes: "fixture review evidence",
-  });
-  const original = f.store.getTask(f.taskId)!;
-  const source = f.store.proposeTask(
-    { ...original.content, title: "Source task", paths: ["docs/source.md"] },
-    { kind: "host" },
-  );
-  assert.equal(source.status, "registered");
-  const dependencyGoal = registerDependency(f);
-  let count = 0;
-  const differences: { input: Case; before: unknown; after: unknown }[] = [];
-  for (const input of combinations()) {
-    compareOnSavedTask(
-      f,
-      input,
-      (db, options, clock, busy) => {
-        const before = readWithTrace(db, () =>
-          reference(options, budget, clock, busy),
-        );
-        const after = readWithTrace(db, () =>
-          selectInvestigatorTargets(options, budget, clock, busy),
-        );
-        if (!isDeepStrictEqual(before, after))
-          differences.push({ input, before, after });
-      },
-      { sourceTask: source.taskId, dependencyGoal },
+test(
+  "investigator routing target selection, rejections and SQL match cbf701d0",
+  { timeout: 60_000 },
+  () => {
+    using f = fixture();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "ai-review",
+      reason: "fixture-review",
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      candidateDigest: digest,
+    });
+    const review = f.store.createExecution({
+      actor: "Reviewer",
+      mode: "review",
+      taskId: f.taskId,
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(review.id);
+    f.store.finishExecution(review.id, "failed", {
+      code: "review-concern",
+      pin: { base, candidate, digest },
+      notes: "fixture review evidence",
+    });
+    const original = f.store.getTask(f.taskId)!;
+    const source = f.store.proposeTask(
+      { ...original.content, title: "Source task", paths: ["docs/source.md"] },
+      { kind: "host" },
     );
-    count++;
-  }
-  console.log(
-    `Investigator 対象選定と SQL の旧新比較 ${count} 件、差分 ${differences.length} 件`,
-  );
-  assert.equal(count, 2_550);
-  assert.equal(
-    differences.length,
-    0,
-    JSON.stringify(differences.slice(0, 2), null, 2),
-  );
-});
+    assert.equal(source.status, "registered");
+    const dependencyGoal = registerDependency(f);
+    let count = 0;
+    const differences: { input: Case; before: unknown; after: unknown }[] = [];
+    for (const input of combinations()) {
+      compareOnSavedTask(
+        f,
+        input,
+        (db, options, clock, busy) => {
+          const before = readWithTrace(db, () =>
+            reference(options, budget, clock, busy),
+          );
+          const after = readWithTrace(db, () =>
+            selectInvestigatorTargets(options, budget, clock, busy),
+          );
+          if (!isDeepStrictEqual(before, after))
+            differences.push({ input, before, after });
+        },
+        { sourceTask: source.taskId, dependencyGoal },
+      );
+      count++;
+    }
+    console.log(
+      `Investigator 対象選定と SQL の旧新比較 ${count} 件、差分 ${differences.length} 件`,
+    );
+    assert.equal(count, 2_550);
+    assert.equal(
+      differences.length,
+      0,
+      JSON.stringify(differences.slice(0, 2), null, 2),
+    );
+  },
+);
 
 type QueryCall = {
   sql: string;
