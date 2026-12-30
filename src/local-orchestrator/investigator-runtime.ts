@@ -11,7 +11,6 @@ import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { ConfigError } from "../config/messages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
-import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { HostAuditError } from "../trusted-host.ts";
 import {
@@ -725,7 +724,13 @@ export function selectInvestigatorTargets(
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
-        if (records === "RejectRoutingRecord") {
+        // モデルとホストがずれても、壊れた記録の拒否は Task 単位に留める。
+        if (
+          records === "RejectRoutingRecord" ||
+          run === null ||
+          replacedTaskDiagnosis === null ||
+          snapshot === null
+        ) {
           rejected.push({
             state,
             evidence: {
@@ -739,10 +744,6 @@ export function selectInvestigatorTargets(
           });
           return [];
         }
-        assert(
-          run !== null && replacedTaskDiagnosis !== null && snapshot !== null,
-          "Investigator が対象に選んだ Task の保存記録が不正です",
-        );
         const failedRepair =
           lastRepair?.status === "failed" &&
           lastRepair.revision === state.revision
