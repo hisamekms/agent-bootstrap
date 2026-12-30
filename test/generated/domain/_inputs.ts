@@ -48,6 +48,9 @@ export interface $WorkflowArbitraries {
     readonly PendingInvestigatorRouting: fc.Arbitrary<Workflow.PendingInvestigatorRouting>;
     readonly RoutedInvestigatorRouting: fc.Arbitrary<Workflow.RoutedInvestigatorRouting>;
     readonly InvestigatorRouting: fc.Arbitrary<Workflow.InvestigatorRouting>;
+    readonly InvestigatorHoldKind: fc.Arbitrary<Workflow.InvestigatorHoldKind>;
+    readonly InterruptedInvestigation: fc.Arbitrary<Workflow.InterruptedInvestigation>;
+    readonly InvestigatorTargetRecordDecision: fc.Arbitrary<Workflow.InvestigatorTargetRecordDecision>;
     readonly RepairAction: fc.Arbitrary<Workflow.RepairAction>;
     readonly HostRepairCause: fc.Arbitrary<Workflow.HostRepairCause>;
     readonly HumanRepairPrerequisite: fc.Arbitrary<Workflow.HumanRepairPrerequisite>;
@@ -191,6 +194,9 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         PendingInvestigatorRouting: () => testing.withExamples(given.PendingInvestigatorRouting ?? testing.cast<Workflow.PendingInvestigatorRouting>(fc.record({ state: fc.constant('Pending' as const), id: a.InvestigatorRoutingId })), options.examples?.InvestigatorRouting?.states?.Pending, () => [], 'Workflow.PendingInvestigatorRouting'),
         RoutedInvestigatorRouting: () => testing.withExamples(given.RoutedInvestigatorRouting ?? testing.cast<Workflow.RoutedInvestigatorRouting>(fc.record({ state: fc.constant('Routed' as const), id: a.InvestigatorRoutingId })), options.examples?.InvestigatorRouting?.states?.Routed, () => [], 'Workflow.RoutedInvestigatorRouting'),
         InvestigatorRouting: () => given.InvestigatorRouting ?? fc.oneof(a.PendingInvestigatorRouting, a.RoutedInvestigatorRouting),
+        InvestigatorHoldKind: () => given.InvestigatorHoldKind ?? fc.constantFrom<Workflow.InvestigatorHoldKind>('OperatorOnly', 'ScopeReplanLimit', 'Replanning', 'HostRecovery', 'Other'),
+        InterruptedInvestigation: () => given.InterruptedInvestigation ?? fc.constantFrom<Workflow.InterruptedInvestigation>('None', 'Resumable', 'Corrupt'),
+        InvestigatorTargetRecordDecision: () => given.InvestigatorTargetRecordDecision ?? fc.constantFrom<Workflow.InvestigatorTargetRecordDecision>('Accept', 'RejectRepairRecord', 'RejectRoutingRecord'),
         RepairAction: () => given.RepairAction ?? fc.constantFrom<Workflow.RepairAction>('RetryStage', 'ResumeTask', 'RestartTaskVm', 'ReleaseSlot', 'RestartWorkplaceComponent'),
         HostRepairCause: () => given.HostRepairCause ?? fc.constantFrom<Workflow.HostRepairCause>('None', 'Stalled', 'Environment', 'Flaky', 'Infrastructure'),
         HumanRepairPrerequisite: () => given.HumanRepairPrerequisite ?? fc.constantFrom<Workflow.HumanRepairPrerequisite>('None', 'AuthRequired', 'UsageLimit'),

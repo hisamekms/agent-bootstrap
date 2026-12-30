@@ -206,6 +206,29 @@ const stopKindNames = {
   BudgetExhausted: "budget-exhausted",
 } as const satisfies Record<StopKind, string>;
 
+const stopKindByReason = {
+  [stopKindNames.HumanOnly]: "HumanOnly",
+  [stopKindNames.Diagnosable]: "Diagnosable",
+  [stopKindNames.ScopeRecovery]: "ScopeRecovery",
+  [stopKindNames.BoundaryViolation]: "BoundaryViolation",
+  [stopKindNames.BudgetExhausted]: "BudgetExhausted",
+  recoverable: undefined,
+} as const satisfies Record<
+  StopReason["kind"] | typeof stopKindNames.Diagnosable,
+  StopKind | undefined
+>;
+
+export function stopKindFromReason(stop: {
+  readonly kind: StopReason["kind"];
+  readonly diagnosable?: true;
+}): StopKind | undefined {
+  const kind =
+    stop.kind === "human-only" && stop.diagnosable
+      ? stopKindNames.Diagnosable
+      : stop.kind;
+  return stopKindByReason[kind];
+}
+
 type StopCodeWire<
   Name extends string,
   Separator extends string = "",
