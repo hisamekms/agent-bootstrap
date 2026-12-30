@@ -459,6 +459,7 @@ export async function ensurePrivateRepository(directory: string) {
   const staging = await mkdtemp(join(directory, ".repository-"));
   let failure: unknown;
   let cleanupFailure: unknown;
+  let usedConcurrentRepository = false;
   try {
     await checkPrivateDirectory(staging);
     await git(staging, [
@@ -471,9 +472,11 @@ export async function ensurePrivateRepository(directory: string) {
       await rename(staging, repository);
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
-      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+      if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOENT")
+        throw error;
       await checkPrivateDirectory(repository);
       if (!(await readdir(repository)).length) throw error;
+      usedConcurrentRepository = true;
     }
   } catch (error) {
     failure = error;
@@ -485,28 +488,41 @@ export async function ensurePrivateRepository(directory: string) {
       cleanupFailure = cleanupError;
     }
   }
-  if (failure === undefined && cleanupFailure !== undefined)
+  if (
+    failure === undefined &&
+    cleanupFailure !== undefined &&
+    !usedConcurrentRepository
+  )
     throw cleanupFailure;
+  if (cleanupFailure !== undefined && usedConcurrentRepository)
+    console.warn("Concurrent repository initialization cleanup failed");
   return repository;
 }
 
 const repositoryInitializationMaxAgeMs = 10 * 60 * 1000;
+const repositoryInitializationName =
+  /^\.repository-[A-Za-z0-9]{6}(?:\.removing-[A-Za-z0-9]{6})?$/;
 
 async function removeStaleRepositoryInitializations(directory: string) {
   const now = Date.now();
   for (const name of await readdir(directory)) {
-    if (!/^\.repository-[A-Za-z0-9_-]+$/.test(name)) continue;
+    if (!repositoryInitializationName.test(name)) continue;
     const path = join(directory, name);
     try {
       const details = await lstat(path);
       if (
         !details.isDirectory() ||
         details.uid !== process.getuid?.() ||
-        (details.mode & 0o077) !== 0 ||
+        (details.mode & 0o777) !== 0o700 ||
         now - details.mtimeMs < repositoryInitializationMaxAgeMs
       )
         continue;
-      await rm(path, { recursive: true, force: true });
+      const token = randomUUID().replaceAll("-", "").slice(0, 6);
+      const repositoryName = name.match(/^\.repository-[A-Za-z0-9]{6}/)?.[0];
+      if (!repositoryName) continue;
+      const claimed = join(directory, `${repositoryName}.removing-${token}`);
+      await rename(path, claimed);
+      await rm(claimed, { recursive: true, force: true });
     } catch {
       // A cleanup race or inaccessible path must not block repository use.
     }

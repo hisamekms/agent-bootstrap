@@ -156,6 +156,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync,
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -264,23 +265,228 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   };
 };
 
-test("private repository initialization removes only owned stale temporary directories", async () => {
+test("private repository cleanup claims only old owned private directories", async () => {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "lo-repository-leftovers-"),
   );
-  const old = join(temp.path, ".repository-old_owned");
-  const recent = join(temp.path, ".repository-recent_owned");
+  const old = join(temp.path, ".repository-Ab12Cd");
+  const renamedOld = join(temp.path, ".repository-Zx98Qw.removing-A1b2C3");
+  const recent = join(temp.path, ".repository-Rc34De");
+  const linked = join(temp.path, ".repository-Lk56Mn");
+  const target = join(temp.path, "owned-target");
+  const mode755 = join(temp.path, ".repository-Pq78Rs");
+  const mode500 = join(temp.path, ".repository-Tu90Vw");
+  const otherOwner = join(temp.path, ".repository-Ow89Ui");
+  const file = join(temp.path, ".repository-Fi12Le");
+  const similar = join(temp.path, ".repository-not-six");
   mkdirSync(old, { mode: 0o700 });
+  mkdirSync(renamedOld, { mode: 0o700 });
   mkdirSync(recent, { mode: 0o700 });
+  mkdirSync(target, { mode: 0o700 });
+  symlinkSync(target, linked);
+  mkdirSync(mode755, { mode: 0o755 });
+  chmodSync(mode755, 0o755);
+  mkdirSync(mode500, { mode: 0o700 });
+  chmodSync(mode500, 0o500);
+  mkdirSync(otherOwner, { mode: 0o700 });
+  writeFileSync(file, "keep");
+  chmodSync(file, 0o700);
+  mkdirSync(similar, { mode: 0o700 });
   const staleTime = new Date(Date.now() - 11 * 60 * 1000);
   utimesSync(old, staleTime, staleTime);
+  utimesSync(renamedOld, staleTime, staleTime);
+  utimesSync(linked, staleTime, staleTime);
+  utimesSync(mode755, staleTime, staleTime);
+  utimesSync(mode500, staleTime, staleTime);
+  utimesSync(otherOwner, staleTime, staleTime);
+  utimesSync(file, staleTime, staleTime);
+  utimesSync(similar, staleTime, staleTime);
 
-  const repository = await ensurePrivateRepository(temp.path);
+  const originalLstat = fs.lstat;
+  const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "lstat",
+    ): {
+      mockImplementation(implementation: typeof fs.lstat): void;
+      mockRestore(): void;
+    };
+  };
+  const lstatSpy = spyOn(fs, "lstat");
+  const originalRename = fs.rename;
+  const { spyOn: spyOnRename } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "rename",
+    ): {
+      mockImplementation(implementation: (...args: never[]) => unknown): void;
+      mockRestore(): void;
+    };
+  };
+  const renameSpy = spyOnRename(fs, "rename");
+  let reclaimedName: string | undefined;
+  renameSpy.mockImplementation((async (source: string, destination: string) => {
+    if (source === renamedOld)
+      reclaimedName = destination.slice(temp.path.length + 1);
+    return originalRename(source, destination);
+  }) as never);
+  lstatSpy.mockImplementation(async (path, options) => {
+    const details = await originalLstat(path, options as never);
+    if (String(path) !== otherOwner) return details;
+    return Object.assign(
+      Object.create(Object.getPrototypeOf(details)),
+      details,
+      {
+        uid: (process.getuid?.() ?? 0) + 1,
+      },
+    );
+  });
+  let repository: string;
+  try {
+    repository = await ensurePrivateRepository(temp.path);
+  } finally {
+    lstatSpy.mockRestore();
+    renameSpy.mockRestore();
+  }
 
   assert.equal(existsSync(old), false);
+  assert.equal(existsSync(renamedOld), false);
+  assert.match(
+    reclaimedName ?? "",
+    /^\.repository-[A-Za-z0-9]{6}\.removing-[A-Za-z0-9]{6}$/,
+  );
   assert.equal(lstatSync(recent).isDirectory(), true);
+  assert.equal(lstatSync(linked).isSymbolicLink(), true);
+  assert.equal(lstatSync(mode755).mode & 0o777, 0o755);
+  assert.equal(lstatSync(mode500).mode & 0o777, 0o500);
+  assert.equal(lstatSync(otherOwner).isDirectory(), true);
+  assert.equal(lstatSync(file).isFile(), true);
+  assert.equal(lstatSync(similar).isDirectory(), true);
   assert.ok((await localGit(temp.path, "test").targetId()).length > 0);
   assert.equal(repository, join(temp.path, "repository.git"));
+});
+
+test("stale cleanup atomically claims a paused initializer and its owner uses the published repository", async () => {
+  using root = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-repo-race-"),
+  );
+  const repository = join(root.path, "repository.git");
+  const firstReady = Promise.withResolvers<string>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const originalRename = fs.rename;
+  const originalRm = fs.rm;
+  const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "rename" | "rm",
+    ): {
+      mockImplementation(implementation: (...args: never[]) => unknown): void;
+      mockRestore(): void;
+    };
+  };
+  const renameSpy = spyOn(fs, "rename");
+  const rmSpy = spyOn(fs, "rm");
+  let paused = false;
+  let forceCleanupFailure = false;
+  let failedStaging: string | undefined;
+  let ownerRenameCode: string | undefined;
+  let claimedName: string | undefined;
+  renameSpy.mockImplementation((async (source: string, destination: string) => {
+    if (destination === repository && !paused) {
+      paused = true;
+      failedStaging = source;
+      firstReady.resolve(source);
+      await releaseFirst.promise;
+    }
+    if (source === failedStaging && destination === repository) {
+      try {
+        return await originalRename(source, destination);
+      } catch (error) {
+        ownerRenameCode = (error as NodeJS.ErrnoException).code;
+        throw error;
+      }
+    }
+    if (
+      source.startsWith(join(root.path, ".repository-")) &&
+      destination.includes(".removing-")
+    )
+      claimedName = destination.slice(root.path.length + 1);
+    return originalRename(source, destination);
+  }) as never);
+  rmSpy.mockImplementation((async (
+    path: string | URL,
+    options?: Parameters<typeof fs.rm>[1],
+  ) => {
+    if (forceCleanupFailure && String(path) === failedStaging)
+      throw new Error("fixture cleanup failure");
+    return originalRm(path, options);
+  }) as never);
+  const first = ensurePrivateRepository(root.path);
+  try {
+    const staging = await firstReady.promise;
+    assert.match(
+      staging.slice(root.path.length + 1),
+      /^\.repository-[A-Za-z0-9]{6}$/,
+    );
+    const staleTime = new Date(Date.now() - 11 * 60 * 1000);
+    await fs.utimes(staging, staleTime, staleTime);
+    forceCleanupFailure = true;
+    assert.equal(await ensurePrivateRepository(root.path), repository);
+    assert.equal(existsSync(staging), false);
+    assert.match(
+      claimedName ?? "",
+      /^\.repository-[A-Za-z0-9]{6}\.removing-[A-Za-z0-9]{6}$/,
+    );
+    assert.equal(
+      (await fs.readdir(root.path)).some((name) => name.includes(".removing-")),
+      false,
+    );
+    releaseFirst.resolve();
+    assert.equal(await first, repository);
+    assert.equal(ownerRenameCode, "ENOENT");
+    assert.ok((await localGit(root.path, "test").targetId()).length > 0);
+  } finally {
+    releaseFirst.resolve();
+    await first.catch(() => {});
+    rmSpy.mockRestore();
+    renameSpy.mockRestore();
+  }
+});
+
+test("repository initialization preserves its original error when finally cleanup fails", async () => {
+  using root = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-repo-finally-"),
+  );
+  const originalRename = fs.rename;
+  const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "rename" | "rm",
+    ): {
+      mockImplementation(implementation: (...args: never[]) => unknown): void;
+      mockRestore(): void;
+    };
+  };
+  const renameSpy = spyOn(fs, "rename");
+  const rmSpy = spyOn(fs, "rm");
+  renameSpy.mockImplementation((async (source: string, destination: string) => {
+    if (destination === join(root.path, "repository.git"))
+      throw Object.assign(new Error("original publication failure"), {
+        code: "EIO",
+      });
+    return originalRename(source, destination);
+  }) as never);
+  rmSpy.mockImplementation((async () => {
+    throw new Error("secondary cleanup failure");
+  }) as never);
+  try {
+    await assert.rejects(ensurePrivateRepository(root.path), {
+      message: "original publication failure",
+    });
+  } finally {
+    rmSpy.mockRestore();
+    renameSpy.mockRestore();
+  }
 });
 
 const budgets = { maxExecutionMs: 300_000, maxRetries: 5, maxTokens: 50 };
@@ -3660,7 +3866,7 @@ for (const history of [
       });
       if (history === "none") {
         const repository = join(f.directory, "repository.git");
-        const prepared = join(f.directory, ".repository-ready");
+        const prepared = join(f.directory, "repository-prepared.git");
         const backup = join(f.directory, "repository-backup.git");
         cpSync(repository, prepared, { recursive: true });
         renameSync(repository, backup);
