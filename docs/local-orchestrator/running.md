@@ -3152,9 +3152,8 @@ if the binding is also unreadable. If the evidence is readable but the stored
 binding cannot be read, including its configuration version, base, or head,
 the audit records `reason: "binding-unreadable"`.
 If the displayed binding or Check configuration has gone stale, the audit
-records `reason: "stale-display"`. The CLI prints `invalid-transition: <reason>`
-for these `approve-checks` refusals. The reason suffix is specific to
-`approve-checks` refusals.
+records `reason: "stale-display"`. Only for these `approve-checks` refusals,
+the CLI appends the reason: `invalid-transition: <reason>`.
 The Workplace inbox uses the recorded reason in the hold title. The title
 「検査の承認証拠を読めません」 appears after an approval attempt is rejected
 for unreadable evidence.
