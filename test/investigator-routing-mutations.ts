@@ -154,20 +154,28 @@ const wiring: Mutation[] = [
     pattern: targetTests,
   },
   {
-    label: "不正な置き換え元を候補から除外しない",
+    label: "モデルずれ時に置き換え元のガード節を削除する",
     path: runtime,
-    before: "replacedTaskDiagnosis === null,",
-    after: "false,",
+    before: "replacedTaskDiagnosis === null ||\n          snapshot === null",
+    after: "snapshot === null",
     pattern:
-      "^investigator routing target selection: model drift rejects one Task",
-    additional: [
-      {
-        path: runtime,
-        before:
-          "replacedTaskDiagnosis === null ||\n          snapshot === null",
-        after: "snapshot === null",
-      },
-    ],
+      "^investigator routing target selection: host guards reject one corrupt Task",
+  },
+  {
+    label: "モデルずれ時に中断記録のガード節を削除する",
+    path: runtime,
+    before: "run === null ||",
+    after: "",
+    pattern:
+      "^investigator routing target selection: host guards reject one corrupt Task",
+  },
+  {
+    label: "モデルずれ時に回復記録のガード節を削除する",
+    path: runtime,
+    before: "||\n          snapshot === null",
+    after: "",
+    pattern:
+      "^investigator routing target selection: host guards reject one corrupt Task",
   },
   {
     label: "診断後の回復記録の拒否を無視する",
@@ -753,15 +761,6 @@ const targetRules: Mutation[] = [
     "false",
     "^investigator routing target selection: record decision truth table",
   ),
-  {
-    label: "モデルが Accept を返すずれでも壊れた Task だけを拒否する",
-    path: model,
-    before: targetRecordFunction,
-    after: targetRecordFunction.replace(/return [^\n]+/, "return 'Accept';"),
-    pattern:
-      "^investigator routing target selection: model drift rejects one Task",
-    expectPass: true,
-  },
   targetRule(
     "正常な記録を振り分け拒否にする",
     "investigatorTargetRecordDecision",
@@ -807,7 +806,7 @@ function run(index?: number) {
       cwd: import.meta.dirname + "/..",
       env: {
         ...process.env,
-        AB_INVESTIGATOR_ROUTING_MUTATION: index?.toString(),
+        AB_ONLY_INVESTIGATOR_MUTATION_INDEX: index?.toString(),
       },
       encoding: "utf8",
       timeout: mutationHarnessTimeoutMs,
@@ -824,16 +823,32 @@ function run(index?: number) {
   return result;
 }
 
+function selectedMutationIndex() {
+  const rawIndex = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
+  if (rawIndex === undefined) return undefined;
+  assert.match(
+    rawIndex,
+    /^(0|[1-9]\d*)$/,
+    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be a non-negative decimal integer; received ${String(rawIndex)}`,
+  );
+  const index = Number(rawIndex);
+  assert.ok(
+    Number.isInteger(index) && index >= 0 && index < mutations.length,
+    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be an integer from 0 to ${mutations.length - 1}; received ${String(rawIndex)}`,
+  );
+  return index;
+}
+
 if (import.meta.main) {
+  const selectedIndex = selectedMutationIndex();
   const baseline = run();
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
   const notDetected: string[] = [];
-  const selected = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
   const entries =
-    selected === undefined
+    selectedIndex === undefined
       ? mutations.entries()
-      : [[Number(selected), mutations[Number(selected)]!] as const][
+      : [[selectedIndex, mutations[selectedIndex]!] as const][
           Symbol.iterator
         ]();
   for (const [index, mutation] of entries) {
@@ -871,19 +886,19 @@ if (import.meta.main) {
     }
   }
   console.log(
-    `Detected ${detected}/${selected === undefined ? mutations.length : 1} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
+    `Detected ${detected}/${selectedIndex === undefined ? mutations.length : 1} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
   );
   if (notDetected.length)
     console.error("NOT DETECTED MUTATIONS: " + notDetected.join("、"));
   assert.equal(
     detected,
-    selected === undefined ? mutations.length : 1,
+    selectedIndex === undefined ? mutations.length : 1,
     notDetected.join("、"),
   );
 } else {
-  const mutation =
-    mutations[Number(process.env.AB_INVESTIGATOR_ROUTING_MUTATION)];
-  assert.ok(mutation);
+  const index = selectedMutationIndex();
+  assert.ok(index !== undefined, "Mutation preload requires a selected index");
+  const mutation = mutations[index]!;
   const edits = [mutation, ...(mutation.additional ?? [])];
   const paths = [...new Set(edits.map(({ path }) => path))];
   preloadStoreHoldSource(

@@ -571,6 +571,7 @@ export function selectInvestigatorTargets(
   budget: TaskRecoveryBudget,
   now: () => number,
   taskBusy?: (taskId: string) => boolean,
+  testTargetRecordDecision: typeof investigatorTargetRecordDecision = investigatorTargetRecordDecision,
 ) {
   const rejected: {
     state: V2Task;
@@ -713,7 +714,7 @@ export function selectInvestigatorTargets(
         const lastRepair = latestRepair(db, taskId);
         const replacedTaskDiagnosis =
           lastRepair === null ? undefined : diagnosisOrigin(db, state);
-        const records = investigatorTargetRecordDecision(
+        const records = testTargetRecordDecision(
           interrupted,
           lastRepair === null,
           held.malformedRoutingRecord,
@@ -724,7 +725,7 @@ export function selectInvestigatorTargets(
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
-        // モデルとホストがずれても、壊れた記録の拒否は Task 単位に留める。
+        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけ。モデルとずれても、拒否を Task 単位に留めるため。壊れた保存履歴と修復記録はモデルの判定に頼る。
         if (
           records === "RejectRoutingRecord" ||
           run === null ||
