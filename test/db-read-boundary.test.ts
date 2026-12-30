@@ -1183,6 +1183,7 @@ function recordSavedTier(
   store: OrchestratorStore,
   taskId: string,
   overrides: Record<string, unknown>,
+  { withCurrentTier = false } = {},
 ) {
   const current = store.knownV2Task(taskId)!;
   const state = store.transitionV2Task(taskId, current.revision, {
@@ -1203,12 +1204,17 @@ function recordSavedTier(
     });
     const checksCurrent = v2ChecksCurrent(db, state, versions);
     const goalAutoMergeRevision = versions.goalAutoMerge.revision;
-    const data = {
+    const currentTier = {
       ...tuple,
       goalAutoMergeRevision,
       checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
       checksCurrent,
       ...savedTierPayload,
+    };
+    if (withCurrentTier)
+      audit.append("task.review-tier", "task", taskId, currentTier);
+    const data = {
+      ...currentTier,
       ...overrides,
       ...(overrides.journalAttempt === true && {
         journalAttempt: Boolean(state.journalAttempt),
@@ -1258,6 +1264,14 @@ for (const [label, overrides] of [
   ["missing checkVersion", { checkVersion: undefined }],
   ["string prNumber", { prNumber: "7" }],
   ["numeric malformedReasons marker", { malformedReasons: 1 }],
+  ["string journalAttempt", { journalAttempt: "1" }],
+  ["missing goalAutoMergeRevision", { goalAutoMergeRevision: undefined }],
+  ["null goalAutoMergeRevision", { goalAutoMergeRevision: null }],
+  ["string checksCurrent", { checksCurrent: "true" }],
+  ["missing checksCurrent", { checksCurrent: undefined }],
+  ["numeric head", { head: 7 }],
+  ["numeric base", { base: 7 }],
+  ["null reviewRulesVersion", { reviewRulesVersion: null }],
 ] as const) {
   test(`Review tier evidence normalizes ${label}`, () => {
     using f = fixtureWithTasks();
@@ -1308,6 +1322,44 @@ test("Review tier evidence keeps well-formed AI and human tiers", () => {
       paths: savedTierPayload.paths,
     });
   }
+});
+
+test("Review tier evidence checks the latest binding before using an older match", () => {
+  using f = fixtureWithTasks();
+  assert.partialDeepStrictEqual(
+    recordSavedTier(f.store, f.taskId, { head: 7 }, { withCurrentTier: true }),
+    { malformed: true, review: { tier: "human" } },
+  );
+});
+
+test("Review tier evidence keeps a matching record behind a valid different tuple", () => {
+  using f = fixtureWithTasks();
+  assert.deepEqual(
+    recordSavedTier(
+      f.store,
+      f.taskId,
+      {
+        head: "c".repeat(40),
+        tier: "human",
+        reasons: ["review-tier-reasons-invalid"],
+      },
+      { withCurrentTier: true },
+    ),
+    { malformed: false, review: savedTierPayload },
+  );
+});
+
+test("Review tier evidence starts fresh for a valid different tuple", () => {
+  using f = fixtureWithTasks();
+  assert.equal(
+    recordSavedTier(f.store, f.taskId, {
+      head: "c".repeat(40),
+      tier: "human",
+      reasons: ["review-tier-reasons-invalid"],
+    }),
+    null,
+  );
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.reviewTier, undefined);
 });
 
 for (const broken of [

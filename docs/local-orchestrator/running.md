@@ -1671,29 +1671,36 @@ is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
-The host validates the saved review-tier record for the current review tuple,
-including the tier, known reason codes, path lists, and counts. Previously, a
-record with an invalid tier, reason entry, or path list could still lead to an
-automatic merge. The host now keeps the Task in human review until an operator
-approves it. Workplace displays a normalized human tier with the
-`review-tier-reasons-invalid` reason.
+When saved review-tier evidence is malformed, the host records a normalized
+`task.review-tier` event. The host validates the latest record's binding before
+looking up the current review tuple, then checks the matching record's tier,
+reason codes, path lists, and counts. An invalid binding or payload could
+previously allow an automatic merge. The Task now enters or stays in human
+review until an operator approves it. Workplace displays a normalized human
+tier with the `review-tier-reasons-invalid` reason.
 
-The host records a normalized `task.review-tier` event containing valid values.
-It adds `malformedReasons: true` to the first repair event per Task and reports
-the Task ID and reason. The host keeps the reason when it reevaluates the same
-tier inputs, including after diff access recovers. A change to inputs such as
-the base, head, or journal attempt starts a fresh tier evaluation.
+The host adds `malformedReasons: true` to the first normalized event per Task
+and reports the Task ID and `review-tier-reasons-invalid`. The normalized event
+omits the malformed value and its shape. The host keeps the reason when it
+reevaluates the same tier inputs, including after diff access recovers. The
+review tuple consists of the head, base, journal attempt, review-rules version,
+Goal auto-merge setting revision, Check configuration version, Check version,
+and whether Checks are current. When any tuple item changes, the host
+reevaluates the new inputs on their own.
 
-ホストは現在のレビューの組に対応する保存記録について、階層、既知の理由コード、
-パスの一覧、件数などの形式を検証します。従来は階層、理由の要素、パスの一覧が
-壊れていても自動マージされる場合がありました。今後は人が承認するまで
-レビュー待ちになり、Workplace には `review-tier-reasons-invalid` が付いた
-人の階層を表示します。
+保存済みのレビュー階層の記録が壊れている場合、ホストは正規化した
+`task.review-tier` を記録します。現在の組に対応する記録を探す前に最新の記録の
+照合項目の型を確かめ、一致した記録の階層、理由コード、パスの一覧、件数も検証します。
+従来は照合項目や記録の内容が壊れていても自動マージされる場合がありました。
+今後は人が承認するまでレビュー待ちになり、Workplace には
+`review-tier-reasons-invalid` が付いた人の階層を表示します。
 
-ホストは有効な値で正規化した `task.review-tier` を記録し、Task ごとに最初の
-修復記録に `malformedReasons: true` を付けます。通知には Task ID と理由を
-出します。差分が再び読める場合も、同じ組の階層を再評価するときは理由を
-引き継ぎます。base、head、試行番号などの入力が変わったら、新しい組を評価します。
+Task ごとに最初の正規化記録に `malformedReasons: true` を付け、通知には
+Task ID と `review-tier-reasons-invalid` を出します。正規化記録には壊れた値や
+壊れ方を残しません。差分が再び読める場合も、同じ組の階層を再評価するときは
+理由を引き継ぎます。組には head、base、試行番号、レビュー規則の版、Goal の
+自動マージ設定の revision、検査設定の版、検査の版、検査が最新かどうかが
+含まれます。どれかの項目が変わったら、新しい組の入力で評価し直します。
 
 引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
 確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を

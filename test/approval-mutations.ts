@@ -182,15 +182,34 @@ const wiring = [
       "boolean goalAutoMergeRevision",
       "!reviewTierCount(goalAutoMergeRevision) ||",
     ],
-    ["numeric checksCurrent", 'typeof checksCurrent !== "boolean" ||'],
+    [
+      "numeric head",
+      'typeof head !== "string" ||\n    typeof base !== "string" ||',
+      'typeof base !== "string" ||',
+    ],
+    [
+      "numeric base",
+      'typeof base !== "string" ||\n    !reviewTierCount(journalAttempt) ||',
+      "!reviewTierCount(journalAttempt) ||",
+    ],
+    [
+      "null reviewRulesVersion",
+      'typeof reviewRulesVersion !== "string" ||\n    !reviewTierCount(goalAutoMergeRevision) ||',
+      "!reviewTierCount(goalAutoMergeRevision) ||",
+    ],
+    [
+      "string checksCurrent",
+      'typeof checksCurrent !== "boolean"\n  )\n    return false;',
+      "false\n  )\n    return false;",
+    ],
     [
       "missing checkConfigVersion",
       '(checkConfigVersion !== null && typeof checkConfigVersion !== "string") ||',
     ],
     [
       "missing checkVersion",
-      '(checkVersion !== null && typeof checkVersion !== "string") ||\n    (prNumber !== null && !reviewTierCount(prNumber)) ||',
-      "(prNumber !== null && !reviewTierCount(prNumber)) ||",
+      '(checkVersion !== null && typeof checkVersion !== "string") ||\n    typeof checksCurrent !== "boolean"',
+      'typeof checksCurrent !== "boolean"',
     ],
     ["string prNumber", "(prNumber !== null && !reviewTierCount(prNumber)) ||"],
     [
@@ -209,6 +228,19 @@ const wiring = [
       "test/db-read-boundary.test.ts",
     ],
   })),
+  {
+    label: "review tier skips the latest binding check for a nonmatching tuple",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
+    after:
+      "if (!saved) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
+    assertionFailure: true,
+    test: [
+      "Review tier evidence checks the latest binding before using an older match",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
   {
     label: "Publisher marks every malformed review tier record",
     path: "src/publish/tasks.ts",
@@ -241,6 +273,35 @@ const wiring = [
     assertionFailure: true,
     test: [
       "malformed saved review reasons keep human review when the diff recovers",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher carries a malformed saved reason into human approval",
+    path: "src/publish/tasks.ts",
+    before: "!evaluation.reasonsInvalid &&",
+    after: "true &&",
+    assertionFailure: true,
+    test: [
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher skips malformed review repair during PR recording",
+    path: "src/publish/tasks.ts",
+    before: "if (evaluation.malformedReasons) {",
+    after: "if (false) {",
+    also: [
+      {
+        before:
+          'state.stage === "human-review" && evaluation?.malformedReasons',
+        after: "false",
+      },
+    ],
+    assertionFailure: true,
+    test: [
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
       "test/task-publish.test.ts",
     ],
   },
