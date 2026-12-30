@@ -1656,6 +1656,10 @@ strict remote enforcement for this trigger. If enforcement is absent or
 unverified, the Task waits for `task.merge` with
 `remote-enforcement-unverified`. An operator who authorizes the current
 tuple can proceed with any enforcement status.
+A carried human merge authorization is usable only if the host can trace
+each link to its source approval and matching rebase record. If any link
+cannot be verified, the Task waits for `task.merge` or uses the Goal's
+auto-merge setting when it authorizes the merge.
 A carried approval by itself waits for `task.merge` when Goal auto-merge
 is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
@@ -3144,9 +3148,13 @@ identify the unreadable evidence and retain readable details such as the
 base, candidate head, and remaining diffs. Workplace hides the approval
 button and still offers rejection. The Task audit
 (`task.hold-command-rejected`) records `reason: "evidence-unreadable"`.
+If the stored binding cannot be read, including its configuration version,
+base, or head, the audit records `reason: "binding-unreadable"`.
 If the displayed binding or Check configuration has gone stale, the audit
-records `reason: "stale-display"`. The Workplace inbox uses those reasons
-in the hold title.
+records `reason: "stale-display"`. The CLI prints the rejection reason code.
+The Workplace inbox uses the recorded reason in the hold title. The title
+「検査の承認証拠を読めません」 appears after an approval attempt is rejected
+for unreadable evidence.
 
 Use `task-resume <taskId>` to reevaluate the pinned candidate and regenerate
 the approval evidence, `task-review <taskId> reject-checks` to return to

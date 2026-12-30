@@ -23,6 +23,7 @@ import {
   type OrchestratorStore,
 } from "../src/local-orchestrator/store.ts";
 import {
+  type WorkflowAudit,
   deferV2GoalWithdrawal,
   recordV2MergeResult,
   recordV2RecoveryAttempt,
@@ -30,7 +31,9 @@ import {
   saveV2CheckEvidence,
   transitionV2Task,
   v2CheckApprovalRequest,
+  v2CarriedRuleReviewTuple,
   v2ChecksCurrent,
+  v2HumanMergeAuthorization,
   v2LatestReviewDecision,
   v2MergeApproval,
   v2MergeAuthorization,
@@ -46,6 +49,7 @@ import {
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
 import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
+import { reviewedPrDescription } from "../src/publish/review-evidence.ts";
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 2, maxTokens: 500 };
 const base = "a".repeat(40);
@@ -474,6 +478,319 @@ for (const [reviewDigest, carriedFrom, trigger] of [
   });
 }
 
+const carryTuples = [
+  { base, head, journalAttempt: 1 },
+  { base: "c".repeat(40), head: "d".repeat(40), journalAttempt: 2 },
+  { base: "e".repeat(40), head: "f".repeat(40), journalAttempt: 3 },
+].map((tuple) => ({
+  ...tuple,
+  prNumber: 4,
+  checkVersion: "saved-check",
+  reviewRulesVersion: "saved-rules",
+}));
+
+type CarryTuple = (typeof carryTuples)[number];
+
+const humanCarryDecision = {
+  action: "approve",
+  answerer: { kind: "human" },
+  origin: "operator-ui",
+};
+const ruleCarryDecision = {
+  answerer: { kind: "rule", rule: "ai-tier" },
+  aiReviewRunId: "saved-review",
+  goalAutoMergeRevision: 3,
+};
+
+function appendCarryApproval(
+  audit: WorkflowAudit,
+  taskId: string,
+  kind: "human" | "rule",
+  tuple: CarryTuple,
+  fields: object = {},
+) {
+  const data = {
+    ...tuple,
+    patchId: "identical-patch",
+    ...(kind === "human" ? humanCarryDecision : ruleCarryDecision),
+    ...fields,
+  };
+  const id = audit.append(
+    kind === "human" ? "task.operator-action" : "task.rule-approval",
+    "task",
+    taskId,
+    data,
+  );
+  return { id, kind, data, ready: 0 };
+}
+
+function appendCarryRebase(
+  audit: WorkflowAudit,
+  taskId: string,
+  source: { id: string; data: CarryTuple },
+  target: CarryTuple,
+  fields: object = {},
+) {
+  audit.append("task.base-updated", "task", taskId, {
+    previousBase: source.data.base,
+    base: target.base,
+    head: target.head,
+    journalAttempt: target.journalAttempt,
+    carryApprovalId: source.id,
+    ...fields,
+  });
+}
+
+function appendCarryAuthorization(
+  audit: WorkflowAudit,
+  taskId: string,
+  approval: { id: string; data: CarryTuple },
+  carriedFrom: string | null,
+  fields: object = {},
+) {
+  const {
+    base,
+    head,
+    journalAttempt,
+    prNumber,
+    checkVersion,
+    reviewRulesVersion,
+  } = approval.data;
+  return audit.append("task.merge-authorized", "task", taskId, {
+    approvalId: approval.id,
+    answerer: humanCarryDecision.answerer,
+    origin: "operator-ui",
+    method: "squash",
+    reviewDigest: "saved-digest",
+    tuple: {
+      base,
+      head,
+      journalAttempt,
+      prNumber,
+      checkVersion,
+      reviewRulesVersion,
+    },
+    carriedFrom,
+    ...fields,
+  });
+}
+
+for (const hops of [1, 2]) {
+  test(`human approval carry chain resolves ${hops} rebase(s)`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    store.workflowWrite((db, audit) => {
+      let approval = appendCarryApproval(
+        audit,
+        taskId,
+        "human",
+        carryTuples[0]!,
+      );
+      let authorization = appendCarryAuthorization(
+        audit,
+        taskId,
+        approval,
+        null,
+      );
+      for (const tuple of carryTuples.slice(1, hops + 1)) {
+        appendCarryRebase(audit, taskId, approval, tuple);
+        approval = appendCarryApproval(audit, taskId, "human", tuple, {
+          carriedFrom: approval.id,
+          answerer: { kind: "human", carried: true },
+        });
+        const carriedFrom = authorization;
+        authorization = appendCarryAuthorization(
+          audit,
+          taskId,
+          approval,
+          carriedFrom,
+        );
+        assert.deepEqual(v2HumanMergeAuthorization(db, taskId, approval), {
+          id: authorization,
+          method: "squash",
+          origin: "operator-ui",
+          reviewDigest: "saved-digest",
+          carriedFrom,
+        });
+      }
+    });
+  });
+}
+
+for (const [label, damage] of [
+  ["missing rebase", { missingRebase: true }],
+  ["rebase points to another approval", { otherRebaseApproval: true }],
+  ["rebase head mismatch", { rebase: { head: "9".repeat(40) } }],
+  ["patchId mismatch", { approval: { patchId: "different-patch" } }],
+  ["attempt gap", { attemptGap: true }],
+  ["missing source approval", { missingApproval: true }],
+  [
+    "authorization points to an approval event",
+    { approvalAsAuthorization: true },
+  ],
+  [
+    "approval points to an authorization event",
+    { authorizationAsApproval: true },
+  ],
+  ["method mismatch", { authorization: { method: "merge" } }],
+  [
+    "reviewDigest mismatch",
+    { authorization: { reviewDigest: "other-digest" } },
+  ],
+  ["origin mismatch", { authorization: { origin: "cli" } }],
+  ["source on another Task", { otherTask: true }],
+  ["source is a rule approval", { ruleSource: true }],
+  ["approval points to itself", { selfApproval: true }],
+  ["authorization points to itself", { selfAuthorization: true }],
+] as const) {
+  test(`human approval carry rejects ${label}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, siblingId } = f;
+    store.workflowWrite((db, audit) => {
+      const sourceTask = "otherTask" in damage ? siblingId : taskId;
+      const source = appendCarryApproval(
+        audit,
+        sourceTask,
+        "ruleSource" in damage ? "rule" : "human",
+        carryTuples[0]!,
+      );
+      const sourceAuthorization = appendCarryAuthorization(
+        audit,
+        sourceTask,
+        source,
+        null,
+      );
+      const requested =
+        "attemptGap" in damage ? carryTuples[2]! : carryTuples[1]!;
+      if (!("missingRebase" in damage)) {
+        const otherApproval =
+          "otherRebaseApproval" in damage
+            ? appendCarryApproval(audit, taskId, "human", carryTuples[0]!).id
+            : source.id;
+        appendCarryRebase(audit, taskId, source, requested, {
+          carryApprovalId: otherApproval,
+          ...("rebase" in damage && damage.rebase),
+        });
+      }
+      const carried = appendCarryApproval(audit, taskId, "human", requested, {
+        carriedFrom:
+          "missingApproval" in damage
+            ? "absent-approval"
+            : "authorizationAsApproval" in damage
+              ? sourceAuthorization
+              : source.id,
+        answerer: { kind: "human", carried: true },
+        ...("approval" in damage && damage.approval),
+      });
+      const authorization = appendCarryAuthorization(
+        audit,
+        taskId,
+        carried,
+        "approvalAsAuthorization" in damage ? source.id : sourceAuthorization,
+        "authorization" in damage ? damage.authorization : {},
+      );
+      if ("selfApproval" in damage || "selfAuthorization" in damage) {
+        const id = "selfApproval" in damage ? carried.id : authorization;
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_set(data, '$.carriedFrom', id) WHERE id = ?",
+        ).run(id);
+      }
+      const latest = v2LatestReviewDecision(db, taskId);
+      assert.ok(latest);
+      assert.equal(latest.id, carried.id);
+      assert.equal(latest.kind, "human");
+      assert.equal(v2HumanMergeAuthorization(db, taskId, latest), null);
+    });
+  });
+}
+
+for (const [label, damage] of [
+  ["intact chain", {}],
+  ["missing rebase", { missingRebase: true }],
+  ["review run mismatch", { source: { aiReviewRunId: "old-review" } }],
+  ["Goal revision mismatch", { source: { goalAutoMergeRevision: 2 } }],
+  ["human source", { humanSource: true }],
+  ["checkVersion mismatch", { source: { checkVersion: "old-check" } }],
+  ["broken earlier link", { brokenEarlierLink: true }],
+] as const) {
+  test(`rule approval carry uses the correct review tuple: ${label}`, async () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, root } = f;
+    const original = carryTuples[0]!;
+    const current = carryTuples[2]!;
+    const intact = label === "intact chain";
+    const state = {
+      ...store.knownV2Task(taskId)!,
+      baseMainCommit: current.base,
+      candidateCommit: current.head,
+      journalAttempt: current.journalAttempt,
+      prNumber: current.prNumber,
+    };
+    const appendPass = (
+      audit: WorkflowAudit,
+      tuple: CarryTuple,
+      digest: string,
+    ) =>
+      audit.append("task.ai-review-passed", "task", taskId, {
+        base: tuple.base,
+        head: tuple.head,
+        journalAttempt: tuple.journalAttempt,
+        run: ruleCarryDecision.aiReviewRunId,
+        prDescriptionDigest: digest,
+      });
+    const approval = store.workflowWrite((db, audit) => {
+      appendPass(audit, original, "original-description");
+      let source = appendCarryApproval(
+        audit,
+        taskId,
+        "humanSource" in damage ? "human" : "rule",
+        original,
+        "source" in damage ? damage.source : {},
+      );
+      let target = { ...current, journalAttempt: 2 };
+      if (intact || "brokenEarlierLink" in damage) {
+        const middle = carryTuples[1]!;
+        if (intact) appendCarryRebase(audit, taskId, source, middle);
+        source = appendCarryApproval(audit, taskId, "rule", middle, {
+          carriedFrom: source.id,
+        });
+        target = current;
+      }
+      if (!("missingRebase" in damage))
+        appendCarryRebase(audit, taskId, source, target);
+      const approval = appendCarryApproval(audit, taskId, "rule", target, {
+        carriedFrom: source.id,
+      });
+      assert.deepEqual(
+        v2CarriedRuleReviewTuple(db, taskId, approval),
+        intact ? original : null,
+      );
+      return approval;
+    });
+    const currentState = {
+      ...state,
+      journalAttempt: approval.data.journalAttempt,
+    };
+    assert.deepEqual(
+      await reviewedPrDescription(store, root, currentState, approval),
+      intact
+        ? { digest: "original-description", reviewedObservedContent: false }
+        : { digest: null },
+    );
+    store.workflowWrite((_, audit) =>
+      appendPass(audit, approval.data, "current-description"),
+    );
+    assert.deepEqual(
+      await reviewedPrDescription(store, root, currentState, approval),
+      {
+        digest: intact ? "original-description" : "current-description",
+        reviewedObservedContent: false,
+      },
+    );
+  });
+}
+
 test("Review tier evidence preserves the fields of a malformed saved event", () => {
   using f = fixtureWithTasks();
   const { store, taskId } = f;
@@ -687,6 +1004,7 @@ test("diagnosis and scope history keeps unknown decisions and malformed fields",
 for (const [label, extras, configuredVersion, accepted] of [
   ["binding without configuration", {}, false, false],
   ["invalid config version", { configVersion: 7 }, false, false],
+  ["stale config version", { configVersion: "f".repeat(64) }, false, false],
   ["empty patch", { inputPatch: "" }, true, true],
   ["malformed optional revision", { revision: "old" }, true, true],
   ["missing input patch", { inputPatch: undefined }, true, false],
@@ -807,10 +1125,24 @@ for (const [label, extras, configuredVersion, accepted] of [
           : undefined,
       );
     } else {
-      const stale =
+      const bindingUnreadable =
         label === "binding without configuration" ||
         label === "invalid config version";
-      const reason = stale ? "stale-display" : "evidence-unreadable";
+      const title = () =>
+        projectInbox({ store, target: "test" }).find(
+          ({ kind }) => kind === "task-v2-held",
+        )?.title ?? "";
+      const reason = bindingUnreadable
+        ? "binding-unreadable"
+        : label === "stale config version"
+          ? "stale-display"
+          : "evidence-unreadable";
+      const titles = {
+        "binding-unreadable": /構成やコミットの情報を読めません/,
+        "stale-display": /承認情報が古く/,
+        "evidence-unreadable": /承認証拠を読めません/,
+      };
+      assert.match(title(), /検査定義の変更/);
       assert.throws(approve, (error: unknown) => {
         assert.ok(error instanceof OrchestratorStoreError);
         assert.equal(error.constructor.name, "OperatorApprovalRejected");
@@ -829,20 +1161,18 @@ for (const [label, extras, configuredVersion, accepted] of [
           reason,
         },
       );
-      const item = projectInbox({ store, target: "test" }).find(
-        ({ kind }) => kind === "task-v2-held",
-      );
-      assert.match(
-        item?.title ?? "",
-        stale ? /承認情報が古く/ : /承認証拠を読めません/,
-      );
+      assert.match(title(), titles[reason]);
       const display = store.workflowRead((db) =>
         v2CheckApprovalRequest(db, state),
       );
       assert.equal(display?.base, commit);
       assert.equal(display?.head, commit);
-      assert.equal(display?.evidenceUnreadable, stale ? undefined : true);
-      if (!stale) {
+      const evidenceUnreadable = reason === "evidence-unreadable";
+      assert.equal(
+        display?.evidenceUnreadable,
+        evidenceUnreadable ? true : undefined,
+      );
+      if (evidenceUnreadable) {
         const field = label.includes("definition")
           ? "definitionDiff"
           : label.includes("changed input")

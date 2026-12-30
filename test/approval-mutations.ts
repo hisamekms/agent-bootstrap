@@ -163,10 +163,20 @@ const wiring = [
   {
     label: "store records unreadable Check evidence as a stale display",
     path: "src/local-orchestrator/store.ts",
-    before: 'throw new OperatorApprovalRejected(state, "evidence-unreadable");',
-    after: 'throw new OperatorApprovalRejected(state, "stale-display");',
+    before: 'bindingReadable ? "evidence-unreadable" : "binding-unreadable",',
+    after: '"stale-display",',
     test: [
       "Check approval validates stored evidence: missing input patch",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "store records an unreadable Check binding as a stale display",
+    path: "src/local-orchestrator/store.ts",
+    before: 'bindingReadable ? "stale-display" : "binding-unreadable",',
+    after: '"stale-display",',
+    test: [
+      "Check approval validates stored evidence: invalid config version",
       "test/db-read-boundary.test.ts",
     ],
   },
@@ -198,6 +208,53 @@ const wiring = [
       "test/db-read-boundary.test.ts",
     ],
   },
+  ...[
+    {
+      label: "carry accepts a missing rebase record",
+      before:
+        "AND EXISTS (\n         SELECT 1 FROM events rebase WHERE rebase.subject_kind = 'task'",
+      after:
+        "AND NOT EXISTS (\n         SELECT 1 FROM events rebase WHERE 0 AND rebase.subject_kind = 'task'",
+      test: "human approval carry rejects missing rebase",
+    },
+    {
+      label: "carry accepts a different patchId",
+      before: "    source.patchId !== data.patchId ||\n",
+      after: "",
+      test: "human approval carry rejects patchId mismatch",
+    },
+    {
+      label: "carry accepts a jump in journalAttempt",
+      before:
+        "    tuple.journalAttempt === undefined ||\n    tuple.journalAttempt + 1 !== target.journalAttempt",
+      after: "    tuple.journalAttempt === undefined",
+      test: "human approval carry rejects attempt gap",
+    },
+    {
+      label: "carry accepts a different human merge method",
+      before: "      authorization.method !== method ||\n",
+      after: "",
+      test: "human approval carry rejects method mismatch",
+    },
+    {
+      label: "carry accepts a different human merge reviewDigest",
+      before:
+        "      authorization.origin !== origin ||\n      authorization.reviewDigest !== reviewDigest",
+      after: "      authorization.origin !== origin",
+      test: "human approval carry rejects reviewDigest mismatch",
+    },
+    {
+      label: "carry accepts a different rule aiReviewRunId",
+      before:
+        "        readV2ApprovalReviewRun(source.aiReviewRunId) === data.aiReviewRunId &&\n",
+      after: "",
+      test: "rule approval carry uses the correct review tuple: review run mismatch",
+    },
+  ].map(({ test, ...mutation }) => ({
+    ...mutation,
+    path: "src/local-orchestrator/workflow-store.ts",
+    test: [test, "test/db-read-boundary.test.ts"],
+  })),
   {
     label:
       "Publisher uses a candidate pass when the review run reference is malformed",
@@ -353,7 +410,8 @@ const testArgs = [
     "resuming a Check approval hold at another stage",
     "resuming unreadable Check evidence",
     "v2 ai-tier writes a rule approval and samples at saved rate",
-    "a truthy malformed carry reference",
+    "human approval carry",
+    "rule approval carry uses the correct review tuple",
     "carried-source-missing",
     "clean sibling rebase uses the correct review path for (carry|human-approve-and-merge)$",
     "human merge authorization validates the saved carry reference",
