@@ -38,6 +38,7 @@ import {
 } from "../src/integration-journal.ts";
 import assert from "node:assert/strict";
 import { validReviewTier } from "../src/operator-ui/web/protocol.ts";
+import { reviewTierReasonValues } from "../src/local-orchestrator/review-reasons.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -104,6 +105,7 @@ import {
   v2LatestReviewDecision,
   v2MergeApproval,
   v2MergeTuple,
+  v2ReviewTierEvidence,
   v2RecordedRecoveryUsage,
   v2TaskPullRequestCheck,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -4733,6 +4735,7 @@ for (const scenario of [
   "size-files",
   "size-lines",
   "diff-unavailable",
+  "many-protected-paths",
   ".github/workflows/ci.yml",
   ".github/CODEOWNERS",
   ".github/dependabot.yml",
@@ -4780,7 +4783,10 @@ for (const scenario of [
     if (scenario === "rename-into-github") repo.git("mv", "guide", githubPath);
     else if (scenario === "rename-out-of-github")
       repo.git("mv", githubPath, "guide");
-    else {
+    else if (scenario === "many-protected-paths") {
+      for (let index = 0; index < 40; index++)
+        repo.write(`.github/${index}.yml`, "new\n");
+    } else {
       const changed =
         scenario === "human-review-paths" ? ".envrc" : (path ?? "guide");
       mkdirSync(dirname(join(repo.checkout, changed)), { recursive: true });
@@ -4836,7 +4842,9 @@ for (const scenario of [
     await publisher.tick();
     const tier = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
     const code =
-      path || scenario.startsWith("rename-")
+      path ||
+      scenario.startsWith("rename-") ||
+      scenario === "many-protected-paths"
         ? "repository-control-paths"
         : scenario.startsWith("size")
           ? "size-limit"
@@ -4857,6 +4865,21 @@ for (const scenario of [
       f.events().filter(({ kind }) => kind === "task.review-tier").length,
       1,
     );
+    if (scenario === "many-protected-paths") {
+      assert.equal(tier.paths.length, 32);
+      const state = f.store.knownV2Task(f.taskId)!;
+      const versions = f.store.v2MergeVersions(state);
+      const saved = f.store.workflowRead((db) =>
+        v2ReviewTierEvidence(db, state, versions),
+      );
+      assert.equal(saved?.malformed, false);
+      assert.equal(saved?.review.paths.length, 32);
+      await publisher.tick();
+      assert.equal(
+        f.events().filter(({ kind }) => kind === "task.review-tier").length,
+        1,
+      );
+    }
     assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
     assert.deepEqual(f.mergeCalls, []);
     if (path?.includes("\t")) {
@@ -4990,27 +5013,142 @@ function assertMalformedReviewTierRepaired(
   );
 }
 
+test("15 unique review reasons and 32 paths do not trigger review tier repair", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  const publisher = f.publisher();
+  await publisher.tick();
+  const before = f
+    .events()
+    .filter(({ kind }) => kind === "task.review-tier").length;
+  damageSavedReviewTier(f, {
+    reasons: [
+      "project-human-only",
+      "goal-auto-merge-off",
+      "human-review-paths",
+      "repository-control-paths",
+      "protected-paths",
+      "check-approval",
+      "size-limit",
+      "diff-unavailable",
+      "rule-approval-void",
+      "rebase-collision",
+      "human-approval-not-carried",
+      "carry-source-unverified",
+      "review-tier-reasons-invalid",
+      "ai-review-unavailable",
+      "check-evidence-unavailable",
+    ],
+    paths: Array.from({ length: 32 }, (_, index) => `src/file-${index}.ts`),
+  });
+
+  const displayed = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
+  assert.equal(displayed?.reasons.length, 15);
+  assert.equal(displayed?.paths.length, 32);
+  assert.ok(validReviewTier(displayed));
+  await publisher.tick();
+  const afterRepair = f
+    .events()
+    .filter(({ kind }) => kind === "task.review-tier").length;
+  assert.equal(afterRepair, before + 2);
+  assert.equal(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.review-tier" &&
+          (data as Record<string, unknown>).malformedReasons === true,
+      ),
+    false,
+  );
+  assert.equal(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.stage-changed" &&
+          (data as Record<string, unknown>).reason ===
+            "review-tier-reasons-invalid",
+      ),
+    false,
+  );
+  await publisher.tick();
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.review-tier").length,
+    afterRepair,
+  );
+});
+
+test("host writes a maximum review tier that the Workplace accepts", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  const publisher = f.publisher();
+  await publisher.tick();
+  const state = f.stage();
+  const versions = f.store.v2MergeVersions(state);
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...v2MergeTuple(state, versions.reviewRulesVersion),
+      tier: "ai",
+      reasons: ["review-tier-reasons-invalid"],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checksCurrent: true,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+    }),
+  );
+  f.store.evaluateV2ReviewTier = async (_state, _gitDir, _versions, _run) => ({
+    tier: "human",
+    reasons: reviewTierReasonValues.filter(
+      (reason) => reason !== "review-tier-reasons-invalid",
+    ),
+    paths: Array.from({ length: 32 }, (_, index) => `src/file-${index}.ts`),
+    outsidePredicted: 0,
+    outsidePredictedPaths: [],
+  });
+
+  await publisher.tick();
+
+  const written = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.review-tier" &&
+        Array.isArray((data as Record<string, unknown>).reasons) &&
+        ((data as Record<string, unknown>).reasons as unknown[]).length === 15,
+    );
+  assert.ok(written);
+  const data = written.data as Record<string, unknown>;
+  assert.equal((data.reasons as unknown[]).length, 15);
+  assert.equal((data.paths as unknown[]).length, 32);
+  assert.ok(
+    validReviewTier({
+      tier: data.tier,
+      reasons: data.reasons,
+      paths: data.paths,
+    }),
+  );
+  const current = f.store.knownV2Task(f.taskId)!;
+  const currentVersions = f.store.v2MergeVersions(current);
+  const saved = f.store.workflowRead((db) =>
+    v2ReviewTierEvidence(db, current, currentVersions),
+  );
+  assert.equal(saved?.malformed, false);
+  assert.equal(saved?.review.reasons.length, 15);
+  assert.equal(saved?.review.paths.length, 32);
+  const eventCount = f
+    .events()
+    .filter(({ kind }) => kind === "task.review-tier").length;
+  await publisher.tick();
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.review-tier").length,
+    eventCount,
+  );
+});
+
 for (const [label, changes] of [
-  [
-    "more than 12 reasons",
-    {
-      reasons: [
-        "project-human-only",
-        "goal-auto-merge-off",
-        "human-review-paths",
-        "repository-control-paths",
-        "protected-paths",
-        "check-approval",
-        "size-limit",
-        "diff-unavailable",
-        "rule-approval-void",
-        "rebase-collision",
-        "human-approval-not-carried",
-        "carry-source-unverified",
-        "review-tier-reasons-invalid",
-      ],
-    },
-  ],
   ["more than 32 paths", { paths: Array(33).fill("src/file.ts") }],
   ["control character path", { paths: ["src/\u0001file.ts"] }],
 ] as const) {
@@ -5053,6 +5191,39 @@ test("a malformed marker on damaged saved evidence stays on the repaired record"
     ((repaired.data as Record<string, unknown>).reasons as string[]).includes(
       "review-tier-reasons-invalid",
     ),
+  );
+  assert.equal(f.stage().stage, "human-review");
+  assert.deepEqual(f.mergeCalls, []);
+});
+
+test("PR recording preserves a malformed marker after recovering a created PR", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  f.crashAfter("create-pr");
+  await assert.rejects(publisher.tick());
+  assert.ok(f.pr());
+  const state = f.stage();
+  const versions = f.store.v2MergeVersions(state);
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...v2MergeTuple(state, versions.reviewRulesVersion),
+      tier: "human",
+      reasons: "broken",
+      malformedReasons: true,
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checksCurrent: true,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+    }),
+  );
+
+  await publisher.tick();
+
+  const repaired = f.events().find(({ kind }) => kind === "task.review-tier");
+  assert.ok(repaired);
+  assert.equal(
+    (repaired.data as Record<string, unknown>).malformedReasons,
+    true,
   );
   assert.equal(f.stage().stage, "human-review");
   assert.deepEqual(f.mergeCalls, []);

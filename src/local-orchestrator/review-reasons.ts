@@ -1,9 +1,6 @@
 export const carrySourceUnverified = "carry-source-unverified";
 export const reviewTierReasonsInvalid = "review-tier-reasons-invalid";
 
-export const REVIEW_TIER_REASON_LIMIT = 12;
-export const REVIEW_TIER_PATH_LIMIT = 32;
-
 export const reviewTierReasonValues = [
   "project-human-only",
   "goal-auto-merge-off",
@@ -21,6 +18,9 @@ export const reviewTierReasonValues = [
   "ai-review-unavailable",
   "check-evidence-unavailable",
 ] as const;
+
+export const REVIEW_TIER_REASON_LIMIT = reviewTierReasonValues.length;
+export const REVIEW_TIER_PATH_LIMIT = 32;
 
 export type ReviewTierReason = (typeof reviewTierReasonValues)[number];
 

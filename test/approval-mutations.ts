@@ -214,11 +214,6 @@ const wiring = [
       "false",
     ],
     [
-      "reason count limit",
-      "reasons.length > REVIEW_TIER_REASON_LIMIT ||",
-      "false ||",
-    ],
-    [
       "duplicate reason check",
       "new Set(reasons).size !== reasons.length ||",
       "false ||",
@@ -236,15 +231,13 @@ const wiring = [
     after: after ?? "",
     assertionFailure: true,
     test: [
-      field === "reason count limit"
-        ? "Review tier evidence normalizes too many review reasons$"
-        : field === "duplicate reason check"
-          ? "Review tier evidence normalizes duplicate review reasons$"
-          : field === "path count limit"
-            ? "Review tier evidence normalizes too many review paths$"
-            : field === "plain text path check"
-              ? "Review tier evidence normalizes control character review path$"
-              : `Review tier evidence normalizes ${field}$`,
+      field === "duplicate reason check"
+        ? "Review tier evidence normalizes duplicate review reasons$"
+        : field === "path count limit"
+          ? "Review tier evidence normalizes too many review paths$"
+          : field === "plain text path check"
+            ? "Review tier evidence normalizes control character review path$"
+            : `Review tier evidence normalizes ${field}$`,
       "test/db-read-boundary.test.ts",
     ],
   })),
@@ -258,6 +251,20 @@ const wiring = [
     assertionFailure: true,
     test: [
       "Review tier evidence normalizes malformed binding with marker$",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label:
+      "saved review tier drops the marker from an older matching malformed binding",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "saved = storedJsonObject(matching.data);\n    if (!saved || !validReviewTierBinding(saved))\n      return malformedReviewTier(saved?.malformedReasons === true);",
+    after:
+      "saved = storedJsonObject(matching.data);\n    if (!saved || !validReviewTierBinding(saved))\n      return malformedReviewTier();",
+    assertionFailure: true,
+    test: [
+      "Review tier evidence preserves the marker on an older matching broken binding$",
       "test/db-read-boundary.test.ts",
     ],
   },
@@ -349,6 +356,40 @@ const wiring = [
     test: [
       "clean sibling rebase uses the correct review path for human-malformed-reasons",
       "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher PR recording drops the saved malformed marker",
+    path: "src/publish/tasks.ts",
+    before: "              evaluation.malformedReasonsMarked,",
+    after: "              false,",
+    assertionFailure: true,
+    test: [
+      "PR recording preserves a malformed marker after recovering a created PR$",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "protocol accepts duplicate review reasons",
+    path: "src/operator-ui/web/protocol.ts",
+    before: "new Set(value.reasons).size === value.reasons.length",
+    after: "true",
+    assertionFailure: true,
+    test: [
+      "Workplace validates review tier reason limits and uniqueness$",
+      "test/operator-ui-protocol.test.ts",
+    ],
+  },
+  {
+    label: "protocol accepts too many review reasons",
+    path: "src/local-orchestrator/review-reasons.ts",
+    before:
+      "export const REVIEW_TIER_REASON_LIMIT = reviewTierReasonValues.length;",
+    after: "export const REVIEW_TIER_REASON_LIMIT = 12;",
+    assertionFailure: true,
+    test: [
+      "Workplace validates review tier reason limits and uniqueness$",
+      "test/operator-ui-protocol.test.ts",
     ],
   },
   {

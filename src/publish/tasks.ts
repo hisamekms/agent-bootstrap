@@ -21,6 +21,7 @@ import {
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { reviewTierReasonsInvalid } from "../local-orchestrator/review-reasons.ts";
 import type { ReviewTier } from "../local-orchestrator/review-tier.ts";
+import type { ReviewTierReason } from "../local-orchestrator/review-reasons.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -1863,6 +1864,9 @@ export class TaskPublisher {
       tier.paths = [];
       tier.outsidePredictedPaths = [];
     }
+    const reasons: ReviewTierReason[] = reasonsInvalid
+      ? [...tier.reasons, reviewTierReasonsInvalid]
+      : tier.reasons;
     return {
       versions,
       pending,
@@ -1872,14 +1876,7 @@ export class TaskPublisher {
       run,
       repository,
       tier: reasonsInvalid
-        ? {
-            ...tier,
-            tier: "human" as const,
-            reasons: [
-              ...tier.reasons,
-              reviewTierReasonsInvalid as ReviewTier["reasons"][number],
-            ],
-          }
+        ? { ...tier, tier: "human" as const, reasons }
         : tier,
       malformedReasons,
       malformedReasonsMarked,
