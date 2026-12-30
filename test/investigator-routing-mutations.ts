@@ -408,6 +408,14 @@ const targetWiring: Mutation[] = [
     pattern: "^investigator routing SQL: 診断だけでは",
   },
   {
+    label: "回復記録が読めていても添付の予算を読み直す",
+    path: runtime,
+    before:
+      "(!snapshot &&\n                investigatorAttachmentExhausted(db, taskId, budget))",
+    after: "(investigatorAttachmentExhausted(db, taskId, budget) && !snapshot)",
+    pattern: "^investigator routing SQL: 添付で正常な上限前の予算",
+  },
+  {
     label: "Investigator の有無を常に真として渡す",
     path: runtime,
     before: "!!investigate,",
@@ -554,13 +562,13 @@ const targetRules = [
   ),
   targetRule(
     "壊れた中断記録にも新規診断の条件を適用する",
-    "investigatorNeedsNewDiagnosis",
+    "investigatorAppliesNewDiagnosisConditions",
     "(interrupted === 'None')",
     "(interrupted !== 'Resumable')",
   ),
   targetRule(
     "期限切れの review-concern にも新規診断の条件を適用する",
-    "investigatorNeedsNewDiagnosis",
+    "investigatorAppliesNewDiagnosisConditions",
     "!(reviewConcernExpired)",
     "true",
   ),

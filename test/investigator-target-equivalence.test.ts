@@ -309,16 +309,6 @@ function compareOnSavedTask<T>(
   return result.value;
 }
 
-function comparable(result: ReturnType<typeof reference>) {
-  return {
-    ...result,
-    candidates: result.candidates.map(({ state, context }) => ({
-      state,
-      context: { ...context, eligible: !!context.eligible },
-    })),
-  };
-}
-
 function* combinations(): Generator<Case> {
   const holds = [
     null,
@@ -473,7 +463,7 @@ test("investigator routing target hold classification accepts unknown and empty 
     );
 });
 
-test("investigator routing target selection and rejections match cbf701d0", () => {
+test("investigator routing target selection, rejections and SQL match cbf701d0", () => {
   using f = fixture();
   f.store.transitionV2Task(f.taskId, f.stage().revision, {
     stage: "ai-review",
@@ -507,9 +497,11 @@ test("investigator routing target selection and rejections match cbf701d0", () =
     compareOnSavedTask(
       f,
       input,
-      (_db, options, clock, busy) => {
-        const before = comparable(reference(options, budget, clock, busy));
-        const after = comparable(
+      (db, options, clock, busy) => {
+        const before = readWithTrace(db, () =>
+          reference(options, budget, clock, busy),
+        );
+        const after = readWithTrace(db, () =>
           selectInvestigatorTargets(options, budget, clock, busy),
         );
         if (!isDeepStrictEqual(before, after))
@@ -520,8 +512,9 @@ test("investigator routing target selection and rejections match cbf701d0", () =
     count++;
   }
   console.log(
-    `Investigator 対象選定の旧新比較 ${count} 件、差分 ${differences.length} 件`,
+    `Investigator 対象選定と SQL の旧新比較 ${count} 件、差分 ${differences.length} 件`,
   );
+  assert.equal(count, 2_550);
   assert.equal(
     differences.length,
     0,
@@ -613,6 +606,10 @@ const orderCases: Record<string, Case> = {
     hold: "actor-failed",
     recovery: "corrupt",
   },
+  添付で正常な上限前の予算を再読込しない: {
+    hold: "round-trip-limit",
+    recovery: "before-limit",
+  },
   添付は壊れた予算を再読込する: {
     hold: "round-trip-limit",
     recovery: "corrupt-attempts-at-limit",
@@ -668,7 +665,7 @@ for (const [label, input] of Object.entries(orderCases))
         );
         assert.ok(before.calls.length >= 2);
         assert.deepEqual(after.calls, before.calls);
-        assert.deepEqual(comparable(after.result), comparable(before.result));
+        assert.deepEqual(after.result, before.result);
       },
       related,
     );

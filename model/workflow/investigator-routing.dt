@@ -149,12 +149,16 @@ context Workflow {
   enum InterruptedInvestigation { None Resumable Corrupt }
   enum InvestigatorTargetRecordDecision { Accept RejectRepairRecord RejectRoutingRecord }
 
-  // 既に再計画が選ばれた保留は Investigator が引き継ぐ。
+  // 対象選定では段階を問わず、既に再計画が選ばれた保留を見分ける。
   function investigatorReplanningHold(hold: String?): Bool {
     hold == investigatorReplanHold() || hold == "scope-replan"
   }
 
-  // 範囲変更の打ち切りは人に委ね、自動再試行と計画時の base 待ちはホストに委ねる。
+  // OperatorOnly は範囲変更の打ち切りを人に委ねる保留。
+  // ScopeReplanLimit は範囲変更の上限に達し、振り分け履歴で人に委ねるかを決める保留。
+  // Replanning は既に選ばれた再計画を引き継ぐ保留。
+  // HostRecovery は計画時の base 待ちや自動再試行など、ホストが回復を扱う保留。
+  // Other は上の分類に当てはまらず、通常の対象選定へ進む保留。
   function investigatorHoldKind(hold: String?, planning: Bool): InvestigatorHoldKind {
     hold == "replan-retry-limit" || hold == "repeated-scope-request" ? InvestigatorHoldKind.OperatorOnly :
     hold == "replan-limit" ? InvestigatorHoldKind.ScopeReplanLimit :
@@ -181,7 +185,7 @@ context Workflow {
   }
 
   // 中断記録がある保留と期限切れの review-concern は、新しい診断の開始条件を問わない。
-  function investigatorNeedsNewDiagnosis(interrupted: InterruptedInvestigation, reviewConcernExpired: Bool): Bool {
+  function investigatorAppliesNewDiagnosisConditions(interrupted: InterruptedInvestigation, reviewConcernExpired: Bool): Bool {
     interrupted == InterruptedInvestigation.None && !reviewConcernExpired
   }
 
@@ -190,7 +194,7 @@ context Workflow {
     investigatorAvailable || hold == InvestigatorHoldKind.Replanning || reviewConcern
   }
 
-  // Goal の保護・依存や回復の待機中は、新規診断を見送る。
+  // Goal の保護・依存や回復の待機中、または HostRecovery の保留では新規診断を見送る。
   function investigatorNewDiagnosisDeferred(hold: InvestigatorHoldKind, waiting: Bool): Bool {
     waiting || hold == InvestigatorHoldKind.HostRecovery
   }

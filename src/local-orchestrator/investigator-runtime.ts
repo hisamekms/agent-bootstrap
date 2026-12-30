@@ -11,10 +11,12 @@ import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { ConfigError } from "../config/messages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { HostAuditError } from "../trusted-host.ts";
 import {
   collisionLimitHold,
+  investigatorAppliesNewDiagnosisConditions,
   investigatorAttachmentBlocked,
   investigatorAttachmentStop,
   investigatorBoundary,
@@ -26,7 +28,6 @@ import {
   investigatorHoldReplaceable,
   investigatorHumanHold,
   investigatorNeedsNewAttachment,
-  investigatorNeedsNewDiagnosis,
   investigatorNewDiagnosisDeferred,
   investigatorReplanSource,
   investigatorReviewConcernHold,
@@ -38,7 +39,6 @@ import {
   taskBudgetHold,
   taskRoundLimit,
   type InterruptedInvestigation,
-  type StopKind,
 } from "../generated/domain/Workflow.ts";
 import type { IntegrationEvent } from "../integration-journal.ts";
 import {
@@ -121,6 +121,7 @@ import {
   assessRecoveryBudget,
   BASE_RETRY_MS,
   reviewConcernRecoveryPending,
+  stopKindFromReason,
   type RecoveryCause,
   type TaskRecoveryBudget,
 } from "./stop-reasons.ts";
@@ -176,16 +177,6 @@ export interface InvestigatorOptions {
 }
 
 const REPLAN_ATTEMPT_LIMIT = 2;
-const investigatorStopKinds = {
-  "human-only": "HumanOnly",
-  "budget-exhausted": "BudgetExhausted",
-  "boundary-violation": "BoundaryViolation",
-  "scope-recovery": "ScopeRecovery",
-  recoverable: undefined,
-} as const satisfies Record<
-  ReturnType<typeof heldDiagnosisContext>["stop"]["kind"],
-  StopKind | undefined
->;
 
 function goalWaiting(store: OrchestratorStore, goalId: string) {
   return store
@@ -651,7 +642,7 @@ export function selectInvestigatorTargets(
           reviewConcern &&
           reviewConcernCanExpire(interrupted) &&
           !reviewConcernRecoveryPending(state.updatedAt, now());
-        const newDiagnosis = investigatorNeedsNewDiagnosis(
+        const newDiagnosis = investigatorAppliesNewDiagnosisConditions(
           interrupted,
           !!reviewConcernExpired,
         );
@@ -674,11 +665,10 @@ export function selectInvestigatorTargets(
         )
           return [];
         const held = heldDiagnosisContext(db, state, now());
-        const stopKind =
-          held.stop.kind === "human-only" && held.stop.diagnosable
-            ? "Diagnosable"
-            : investigatorStopKinds[held.stop.kind];
-        const eligible = investigatorDiagnosableStop(stopKind);
+        const stopKind = stopKindFromReason(held.stop);
+        const diagnosable = investigatorDiagnosableStop(stopKind);
+        const eligible =
+          held.stop.kind === "human-only" ? diagnosable || undefined : false;
         const attachment = investigatorAttachmentStop(stopKind, held.stop.code);
         const repeatedReviewConcern = !!reviewConcern?.repeated;
         if (
@@ -687,7 +677,7 @@ export function selectInvestigatorTargets(
             newDiagnosis,
             held.prior[0]?.revision === state.revision,
             repeatedReviewConcern,
-            eligible,
+            diagnosable,
             attachment,
           )
         )
@@ -701,6 +691,7 @@ export function selectInvestigatorTargets(
             validInvestigatorCause(entry.cause) &&
             investigatorCauseMatches(entry.cause, held.cause),
         );
+        // 添付が不要な保留には、古い記録を理由にした振り分け拒否を残さない。
         if (
           investigatorNeedsNewAttachment(
             hold,
@@ -748,6 +739,10 @@ export function selectInvestigatorTargets(
           });
           return [];
         }
+        assert(
+          run !== null && replacedTaskDiagnosis !== null && snapshot !== null,
+          "Investigator が対象に選んだ Task の保存記録が不正です",
+        );
         const failedRepair =
           lastRepair?.status === "failed" &&
           lastRepair.revision === state.revision
@@ -771,13 +766,13 @@ export function selectInvestigatorTargets(
               checks: held.checks,
               eligible,
               attachment,
-              run: run ?? undefined,
+              run,
               reviewConcern,
               reviewConcernExpired,
               repair,
               failedRepairAction,
               previous,
-              replacedTaskDiagnosis: replacedTaskDiagnosis ?? undefined,
+              replacedTaskDiagnosis,
               mayReplaceTask:
                 state.prNumber === null &&
                 isRepairableStage(state.stage) &&
@@ -785,7 +780,7 @@ export function selectInvestigatorTargets(
                 plannerCreatedTask(db, state.taskId),
               stageRetries: reviewConcern
                 ? 0
-                : snapshot!.attempts.filter(
+                : snapshot.attempts.filter(
                     ({ kind, cause }) =>
                       kind === "investigator-stage-retry" &&
                       validInvestigatorCause(cause) &&
