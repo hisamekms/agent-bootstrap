@@ -252,7 +252,7 @@ const wiring = [
     {
       label: "carry accepts a rebase outside the approval interval",
       before: "AND rebase.rowid BETWEEN source.rowid + 1 AND carried.rowid - 1",
-      after: "AND rebase.rowid <= carried.rowid - 1",
+      after: "AND rebase.rowid >= source.rowid + 1",
       test: "human approval carry rejects rebase after carried approval",
     },
     {
@@ -287,8 +287,10 @@ const wiring = [
     },
     {
       label: "human carry accepts a non-human source answerer",
-      before: 'approvalText(answerer?.kind) ?? ""',
-      after: '"human"',
+      before:
+        'approvalText(source.action) ?? "",\n          approvalText(answerer?.kind) ?? "",\n          approvalText(source.origin) ?? "",',
+      after:
+        'approvalText(source.action) ?? "",\n          "human",\n          approvalText(source.origin) ?? "",',
       test: "human approval carry rejects non-human source answerer",
     },
     {
@@ -358,7 +360,7 @@ const wiring = [
     {
       label: "carry accepts a rebase on another Task",
       before: "rebase.subject_id = source.subject_id AND rebase.kind",
-      after: "rebase.subject_id = ? AND rebase.kind",
+      after: "rebase.kind",
       test: "human approval carry rejects rebase on another Task",
     },
     {

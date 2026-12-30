@@ -648,7 +648,7 @@ for (const [label, damage] of [
   ["prNumber mismatch", { source: { prNumber: 5 } }],
   ["source revised", { source: { action: "revise" } }],
   ["non-human source answerer", { source: { answerer: { kind: "rule" } } }],
-  ["different source origin", { sourceOriginMismatch: true }],
+  ["different source origin", { source: { origin: "concierge" } }],
   ["source subject kind is not Task", { nonTaskSource: true }],
   ["invalid source tuple", { source: { head: "invalid-commit" } }],
   ["invalid carried tuple", { target: { head: "invalid-commit" } }],
@@ -680,21 +680,15 @@ for (const [label, damage] of [
   test(`human approval carry rejects ${label}`, () => {
     using f = fixtureWithTasks();
     const { store, taskId, siblingId } = f;
-    store.workflowWrite((db, audit) => {
+    const carriedId = store.workflowWrite((db, audit) => {
       const sourceTask = "otherTask" in damage ? siblingId : taskId;
       const source = appendCarryApproval(
         audit,
-        "otherTaskRebase" in damage ? siblingId : sourceTask,
+        sourceTask,
         "ruleSource" in damage ? "rule" : "human",
         carryTuples[0]!,
         "source" in damage ? damage.source : {},
       );
-      if ("sourceOriginMismatch" in damage) {
-        db.exec("DROP TRIGGER events_no_update");
-        db.exec(
-          `UPDATE events SET data = json_set(data, '$.origin', 'cli') WHERE id = '${source.id}'`,
-        );
-      }
       const requested = {
         ...("attemptGap" in damage ? carryTuples[2]! : carryTuples[1]!),
         ...("target" in damage && damage.target),
@@ -712,7 +706,7 @@ for (const [label, damage] of [
             : source.id;
         const id = appendCarryRebase(
           audit,
-          sourceTask,
+          "otherTaskRebase" in damage ? siblingId : sourceTask,
           source,
           requested,
           {
@@ -781,12 +775,19 @@ for (const [label, damage] of [
           "UPDATE events SET rowid = (SELECT max(rowid) + 1 FROM events) WHERE id = ?",
         ).run(sourceAuthorization);
       }
-      const latest = v2LatestReviewDecision(db, taskId);
-      assert.ok(latest);
-      assert.equal(latest.id, carried.id);
-      assert.equal(latest.kind, "human");
-      assert.equal(v2HumanMergeAuthorization(db, taskId, latest), null);
+      return carried.id;
     });
+    const { latest, authorization } = store.workflowRead((db) => {
+      const latest = v2LatestReviewDecision(db, taskId);
+      return {
+        latest,
+        authorization: latest && v2HumanMergeAuthorization(db, taskId, latest),
+      };
+    });
+    assert.ok(latest);
+    assert.equal(latest.id, carriedId);
+    assert.equal(latest.kind, "human");
+    assert.equal(authorization, null);
   });
 }
 
