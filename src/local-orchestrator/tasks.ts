@@ -445,40 +445,42 @@ export async function ensurePrivateRepository(directory: string) {
   const repository = join(directory, "repository.git");
   await privateDirectory(directory);
   await removeStaleRepositoryInitializations(directory);
-  const existing = await lstat(repository).catch(
+  const exists = await checkPrivateDirectory(repository).then(
+    () => true,
     (error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
-      return null;
+      return false;
     },
   );
-  if (existing) {
-    await checkPrivateDirectory(repository);
-    if ((await readdir(repository)).length) return repository;
-  }
+  if (exists && (await readdir(repository)).length) return repository;
 
-  const temporary = await mkdtemp(join(directory, ".repository-"));
+  // Parallel Task preparations must see a complete repository. Rename can
+  // replace an empty directory and leaves a concurrently published repo intact.
+  const staging = await mkdtemp(join(directory, ".repository-"));
   let failure: unknown;
   let cleanupFailure: unknown;
   try {
-    await git(temporary, [
+    await checkPrivateDirectory(staging);
+    await git(staging, [
       "init",
       "--bare",
       "--template=",
       "--object-format=sha1",
     ]);
     try {
-      await rename(temporary, repository);
+      await rename(staging, repository);
     } catch (error) {
-      const winner = await lstat(repository).catch(() => null);
-      if (!winner || !(await readdir(repository)).length) throw error;
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
       await checkPrivateDirectory(repository);
+      if (!(await readdir(repository)).length) throw error;
     }
   } catch (error) {
     failure = error;
     throw error;
   } finally {
     try {
-      await rm(temporary, { recursive: true, force: true });
+      await rm(staging, { recursive: true, force: true });
     } catch (cleanupError) {
       cleanupFailure = cleanupError;
     }

@@ -170,6 +170,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -283,6 +284,52 @@ test("private repository initialization removes only owned stale temporary direc
 });
 
 const budgets = { maxExecutionMs: 300_000, maxRetries: 5, maxTokens: 50 };
+
+test("concurrent Task setup publishes only a fully initialized repository", async () => {
+  using root = mkdtempDisposableSync(join(realpathSync(tmpdir()), "lo-repo-"));
+  const repository = join(root.path, "repository.git");
+  const firstReady = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+    spyOn(
+      module: typeof fs,
+      name: "rename",
+    ): {
+      mockImplementation(implementation: typeof fs.rename): void;
+      mockRestore(): void;
+    };
+  };
+  const rename = fs.rename;
+  const spy = spyOn(fs, "rename");
+  let firstPublication = true;
+  spy.mockImplementation(async (source, destination) => {
+    if (destination === repository && firstPublication) {
+      firstPublication = false;
+      firstReady.resolve();
+      await releaseFirst.promise;
+    }
+    return rename(source, destination);
+  });
+  const first = ensurePrivateRepository(root.path);
+  try {
+    await Promise.race([firstReady.promise, first]);
+    await assert.rejects(fs.lstat(repository), { code: "ENOENT" });
+    assert.equal(await ensurePrivateRepository(root.path), repository);
+    const published = await fs.lstat(repository);
+    releaseFirst.resolve();
+    assert.equal(await first, repository);
+    assert.equal((await fs.lstat(repository)).ino, published.ino);
+    assert.equal(
+      typeof (await localGit(root.path, "lo/task-12345678").targetId()),
+      "string",
+    );
+    assert.deepEqual(await fs.readdir(root.path), ["repository.git"]);
+  } finally {
+    releaseFirst.resolve();
+    await first.catch(() => {});
+    spy.mockRestore();
+  }
+});
 
 test("a Task command follows the approved budget up to the Task ceiling", () => {
   assert.equal(TASK_EXECUTION_LIMIT_MS, 3_600_000);
@@ -3574,7 +3621,9 @@ for (const history of [
   "missing base and branch",
 ] as const) {
   gitTest(
-    `legacy Task setup ${history === "none" ? "pins the existing branch before any integration" : `fails closed without a recorded integration base (${history})`}`,
+    history === "none"
+      ? "legacy Task setup adopts a repository published after unsafe-repository"
+      : `legacy Task setup fails closed without a recorded integration base (${history})`,
     gitTestOptions,
     async () => {
       using state = orchestratorFixture("lo-task-legacy-base-");
@@ -3600,6 +3649,7 @@ for (const history of [
       const executor = createTaskExecutor({
         ...f,
         store,
+        snapshotCommit: f.base,
         worker: () => harness,
         reviewer: harness,
         host: {
@@ -3609,14 +3659,56 @@ for (const history of [
         },
       });
       if (history === "none") {
-        const repository = await ensurePrivateRepository(f.directory);
-        await executor.open(store.getTask(taskId)!);
-        assert.ok(
-          (await localGit(f.directory, taskBranch(taskId)).targetId()).length >
-            0,
-        );
-        assert.equal(repository, join(f.directory, "repository.git"));
-        assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
+        const repository = join(f.directory, "repository.git");
+        const prepared = join(f.directory, ".repository-ready");
+        const backup = join(f.directory, "repository-backup.git");
+        cpSync(repository, prepared, { recursive: true });
+        renameSync(repository, backup);
+        mkdirSync(repository, { mode: 0o700 });
+        const originalHead = LocalGitIntegration.prototype.head;
+        const { spyOn } = createRequire(import.meta.url)("bun:test") as {
+          spyOn(
+            module: typeof LocalGitIntegration.prototype,
+            name: "head",
+          ): {
+            mockImplementation(implementation: typeof originalHead): void;
+            mockRestore(): void;
+          };
+        };
+        const spy = spyOn(LocalGitIntegration.prototype, "head");
+        let publishedInode: number | undefined;
+        spy.mockImplementation(async function (
+          this: LocalGitIntegration,
+        ): Promise<string> {
+          try {
+            return await originalHead.call(this);
+          } catch (error) {
+            if (
+              error instanceof GitIntegrationError &&
+              error.code === "unsafe-repository" &&
+              publishedInode === undefined
+            ) {
+              await fs.rename(prepared, repository);
+              publishedInode = (await fs.lstat(repository)).ino;
+              assert.equal(
+                await localGit(f.directory, goalBranch(f.goalId)).branchHead(),
+                f.base,
+              );
+            }
+            throw error;
+          }
+        });
+        try {
+          await executor.open(store.getTask(taskId)!);
+          assert.equal((await fs.lstat(repository)).ino, publishedInode);
+          assert.ok(
+            (await localGit(f.directory, taskBranch(taskId)).targetId())
+              .length > 0,
+          );
+          assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
+        } finally {
+          spy.mockRestore();
+        }
         return;
       }
       await runTask(store, executor, taskId);
