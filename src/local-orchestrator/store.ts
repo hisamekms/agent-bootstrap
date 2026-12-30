@@ -4153,7 +4153,7 @@ export class OrchestratorStore {
           : undefined;
       const reviewTierEvidence =
         state.stage === "human-review" && versions
-          ? v2ReviewTierEvidence(db, state, versions)
+          ? (v2ReviewTierEvidence(db, state, versions)?.review ?? null)
           : null;
       const publishReady =
         state.stage === "human-review" &&
@@ -4984,7 +4984,7 @@ ${text}`,
       const approvalVersions =
         action === "approve" ? this.v2MergeVersions(state) : undefined;
       const approvalTier = approvalVersions
-        ? v2ReviewTierEvidence(db, state, approvalVersions)
+        ? v2ReviewTierEvidence(db, state, approvalVersions)?.review
         : null;
       const approvalPatchId = approvalVersions
         ? v2PublishEvidence(db, state)?.patchId

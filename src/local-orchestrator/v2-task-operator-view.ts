@@ -1,6 +1,7 @@
 import { isTaskMergeMethod, type PublishConfig } from "../publish/port.ts";
 import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
+import type { ReviewTier } from "./review-tier.ts";
 import type {
   currentV2Diagnosis,
   v2InvestigatorRunView,
@@ -16,7 +17,6 @@ import type {
   v2MergeWait,
   v2RecordedRecoveryUsage,
   v2RecoveryWait,
-  v2ReviewTierEvidence,
 } from "./workflow-store.ts";
 import { carrySourceUnverified } from "./workflow-store.ts";
 
@@ -52,10 +52,7 @@ type OperatorViewFacts<Hold extends string> = {
   recordedMergeWait: ReturnType<typeof v2MergeWait>;
   mergeCommitPending: ReturnType<typeof v2MergeCommitPending> | undefined;
   unresolvedMerge: boolean;
-  reviewTierEvidence: Pick<
-    NonNullable<ReturnType<typeof v2ReviewTierEvidence>>,
-    "tier" | "reasons" | "paths"
-  > | null;
+  reviewTierEvidence: Pick<ReviewTier, "tier" | "reasons" | "paths"> | null;
   pullRequestUrl: string | undefined;
   lastStageProgressAt: string | undefined;
 };
@@ -104,9 +101,7 @@ export function buildV2TaskOperatorView<Hold extends string>({
     approval?.ready === 1 && !state.holdReason && !mergeCommitPending;
   const reviewTier = reviewTierEvidence && {
     tier: reviewTierEvidence.tier,
-    reasons: Array.isArray(reviewTierEvidence.reasons)
-      ? reviewTierEvidence.reasons
-      : [],
+    reasons: reviewTierEvidence.reasons,
     paths: includeMergeReview ? reviewTierEvidence.paths : [],
   };
   const humanWait =

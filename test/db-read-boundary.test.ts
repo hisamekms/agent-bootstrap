@@ -1171,9 +1171,19 @@ for (const scenario of [
   });
 }
 
-test("Review tier evidence preserves malformed saved reason shapes for the publisher", () => {
-  using f = fixtureWithTasks();
-  const { store, taskId } = f;
+const savedTierPayload = {
+  tier: "ai",
+  reasons: [],
+  paths: ["guide"],
+  outsidePredicted: 1,
+  outsidePredictedPaths: ["guide"],
+};
+
+function recordSavedTier(
+  store: OrchestratorStore,
+  taskId: string,
+  overrides: Record<string, unknown>,
+) {
   const current = store.knownV2Task(taskId)!;
   const state = store.transitionV2Task(taskId, current.revision, {
     stage: "human-review",
@@ -1181,42 +1191,121 @@ test("Review tier evidence preserves malformed saved reason shapes for the publi
     baseMainCommit: base,
     candidateCommit: head,
     candidateDigest: "d".repeat(64),
+    prNumber: 7,
   });
   assert.ok(state);
   const versions = store.v2MergeVersions(state);
-  const evidence = {
-    tier: "future-tier",
-    paths: [4],
-    outsidePredicted: "4",
-    outsidePredictedPaths: null,
-    changedFiles: false,
-    changedLines: null,
-  };
-  for (const reasons of [null, {}, 7, "xy", undefined]) {
-    store.workflowWrite((db, audit) => {
-      audit.append("task.review-tier", "task", taskId, {
-        head,
-        base,
-        journalAttempt: state.journalAttempt,
-        reviewRulesVersion: versions.reviewRulesVersion,
-        goalAutoMergeRevision: versions.goalAutoMerge.revision,
-        checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
-        checkVersion: state.checkDigest,
-        checksCurrent: v2ChecksCurrent(db, state, versions),
-        ...evidence,
-        ...(reasons !== undefined && { reasons }),
-      });
+  return store.workflowWrite((db, audit) => {
+    const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+    audit.append("task.publish-ready", "task", taskId, {
+      ...tuple,
+      number: state.prNumber,
+    });
+    const checksCurrent = v2ChecksCurrent(db, state, versions);
+    const goalAutoMergeRevision = versions.goalAutoMerge.revision;
+    const data = {
+      ...tuple,
+      goalAutoMergeRevision,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+      checksCurrent,
+      ...savedTierPayload,
+      ...overrides,
+      ...(overrides.journalAttempt === true && {
+        journalAttempt: Boolean(state.journalAttempt),
+      }),
+      ...(overrides.goalAutoMergeRevision === true && {
+        goalAutoMergeRevision: Boolean(goalAutoMergeRevision),
+      }),
+      ...(overrides.checksCurrent === 1 && {
+        checksCurrent: Number(checksCurrent),
+      }),
+    };
+    audit.append(
+      "task.review-tier",
+      "task",
+      taskId,
+      Object.fromEntries(
+        Object.entries(data).filter(([, value]) => value !== undefined),
+      ),
+    );
+    return v2ReviewTierEvidence(db, state, versions);
+  });
+}
+
+for (const [label, overrides] of [
+  ["missing reasons", { reasons: undefined }],
+  ["null reasons", { reasons: null }],
+  ["object reasons", { reasons: {} }],
+  ["numeric reasons", { reasons: 7 }],
+  ["string reasons", { reasons: "xy" }],
+  ["numeric reason entry", { reasons: [7] }],
+  ["null reason entry", { reasons: [null] }],
+  ["unknown reason entry", { reasons: ["bogus"] }],
+  ["human tier with numeric reason entry", { tier: "human", reasons: [7] }],
+  ["numeric tier", { tier: 7 }],
+  ["unknown tier", { tier: "future-tier" }],
+  ["string paths", { paths: "x" }],
+  ["numeric path entry", { paths: [4] }],
+  ["negative outsidePredicted", { outsidePredicted: -1 }],
+  ["null outsidePredictedPaths", { outsidePredictedPaths: null }],
+  ["numeric outsidePredictedPaths entry", { outsidePredictedPaths: [4] }],
+  ["boolean changedFiles", { changedFiles: false }],
+  ["null changedLines", { changedLines: null }],
+  ["boolean journalAttempt", { journalAttempt: true }],
+  ["boolean goalAutoMergeRevision", { goalAutoMergeRevision: true }],
+  ["numeric checksCurrent", { checksCurrent: 1 }],
+  ["missing checkConfigVersion", { checkConfigVersion: undefined }],
+  ["missing checkVersion", { checkVersion: undefined }],
+  ["string prNumber", { prNumber: "7" }],
+  ["numeric malformedReasons marker", { malformedReasons: 1 }],
+] as const) {
+  test(`Review tier evidence normalizes ${label}`, () => {
+    using f = fixtureWithTasks();
+    const expected = {
+      tier: "human",
+      reasons: ["review-tier-reasons-invalid"],
+      paths: [],
+    };
+    assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
+      malformed: true,
+      review: { ...expected, outsidePredicted: 0, outsidePredictedPaths: [] },
     });
     assert.deepEqual(
-      store.workflowRead<ReturnType<typeof v2ReviewTierEvidence>>((db) =>
-        v2ReviewTierEvidence(db, state, versions),
-      ),
-      { ...evidence, reasons },
+      f.store.v2TaskOperatorView(f.taskId)?.reviewTier,
+      expected,
     );
-    assert.deepEqual(store.v2TaskOperatorView(taskId)?.reviewTier, {
-      tier: "future-tier",
-      reasons: [],
-      paths: [4],
+    const state = f.store.knownV2Task(f.taskId)!;
+    f.store.operatorV2TaskAction(f.taskId, state.revision, "approve", "cli");
+    assert.equal(f.store.knownV2Task(f.taskId)?.stage, "merge-queue");
+    const approval = f.store.workflowRead((db) =>
+      v2LatestReviewDecision(db, f.taskId),
+    );
+    assert.partialDeepStrictEqual(approval?.data, {
+      action: "approve",
+      humanReasons: expected.reasons,
+    });
+  });
+}
+
+test("Review tier evidence keeps well-formed AI and human tiers", () => {
+  for (const overrides of [
+    {},
+    {
+      tier: "human",
+      reasons: ["protected-paths"],
+      changedFiles: 1,
+      changedLines: 0,
+    },
+  ]) {
+    using f = fixtureWithTasks();
+    assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
+      malformed: false,
+      review: { ...savedTierPayload, ...overrides },
+    });
+    assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.reviewTier, {
+      tier: overrides.tier ?? savedTierPayload.tier,
+      reasons: overrides.reasons ?? savedTierPayload.reasons,
+      paths: savedTierPayload.paths,
     });
   }
 });

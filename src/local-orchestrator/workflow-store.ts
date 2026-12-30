@@ -23,7 +23,11 @@ import {
 } from "../publish/port.ts";
 import type { PacingCandidate } from "./pacing.ts";
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
-import { carrySourceUnverified } from "./review-reasons.ts";
+import {
+  carrySourceUnverified,
+  knownReviewTierReason,
+  reviewTierReasonsInvalid,
+} from "./review-reasons.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
 import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
@@ -2779,13 +2783,15 @@ export function v2MergeApproval(
     : null;
 }
 
-export type RecordedReviewTier = { [Field in keyof ReviewTier]: unknown };
+function reviewTierCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
 
 export function v2ReviewTierEvidence(
   db: Connection,
   state: V2Task,
   versions: MergeVersions & { pinnedChecks?: { configVersion: string } },
-): RecordedReviewTier | null {
+): { review: ReviewTier; malformed: boolean } | null {
   const row = db
     .query<{ data: string }>(
       `SELECT data FROM events WHERE subject_id = ?
@@ -2820,15 +2826,52 @@ export function v2ReviewTierEvidence(
     outsidePredictedPaths,
     changedFiles,
     changedLines,
+    journalAttempt,
+    goalAutoMergeRevision,
+    checksCurrent,
+    checkConfigVersion,
+    checkVersion,
+    prNumber,
+    malformedReasons,
   } = saved;
+  if (
+    (tier !== "ai" && tier !== "human") ||
+    !Array.isArray(reasons) ||
+    !reasons.every(knownReviewTierReason) ||
+    !storedStrings(paths) ||
+    !reviewTierCount(outsidePredicted) ||
+    !storedStrings(outsidePredictedPaths) ||
+    (changedFiles !== undefined && !reviewTierCount(changedFiles)) ||
+    (changedLines !== undefined && !reviewTierCount(changedLines)) ||
+    !reviewTierCount(journalAttempt) ||
+    !reviewTierCount(goalAutoMergeRevision) ||
+    typeof checksCurrent !== "boolean" ||
+    (checkConfigVersion !== null && typeof checkConfigVersion !== "string") ||
+    (checkVersion !== null && typeof checkVersion !== "string") ||
+    (prNumber !== null && !reviewTierCount(prNumber)) ||
+    (malformedReasons !== undefined && typeof malformedReasons !== "boolean")
+  )
+    return {
+      malformed: true,
+      review: {
+        tier: "human",
+        reasons: [reviewTierReasonsInvalid],
+        paths: [],
+        outsidePredicted: 0,
+        outsidePredictedPaths: [],
+      },
+    };
   return {
-    tier,
-    reasons,
-    paths,
-    outsidePredicted,
-    outsidePredictedPaths,
-    ...(changedFiles !== undefined && { changedFiles }),
-    ...(changedLines !== undefined && { changedLines }),
+    malformed: false,
+    review: {
+      tier,
+      reasons,
+      paths,
+      outsidePredicted,
+      outsidePredictedPaths,
+      ...(changedFiles !== undefined && { changedFiles }),
+      ...(changedLines !== undefined && { changedLines }),
+    },
   };
 }
 

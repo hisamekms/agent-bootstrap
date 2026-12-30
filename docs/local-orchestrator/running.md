@@ -1612,8 +1612,8 @@ configuration, `rule-approval-void` for a voided rule approval,
 after rebasing even though it qualifies for the AI tier. The
 `carry-source-unverified` reason means that the host cannot verify the source
 of a carried human approval and requires a new human review. The
-`review-tier-reasons-invalid` reason means that the host found malformed saved
-review reasons and requires a new human review.
+`review-tier-reasons-invalid` reason means that the host found a malformed
+saved review-tier record and requires a human review.
 
 Automatic merges require GitHub's **Require branches to be up to date before
 merging** rule. With base enforcement absent or unverified, the host reports
@@ -1671,22 +1671,29 @@ is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
-When saved review reasons are malformed, the host records a normalized
-`task.review-tier` event. It adds `malformedReasons: true` to the first
-normalized event per Task and reports the Task ID and
-`review-tier-reasons-invalid`. The normalized event omits the malformed
-value and its shape. The Task enters or stays in human review. The host
-keeps `review-tier-reasons-invalid` when it reevaluates the same tier inputs,
-including after diff access recovers. When inputs such as the base, head, or
-journal attempt change, the host evaluates the new review tuple on its own.
+The host validates the saved review-tier record for the current review tuple,
+including the tier, known reason codes, path lists, and counts. Previously, a
+record with an invalid tier, reason entry, or path list could still lead to an
+automatic merge. The host now keeps the Task in human review until an operator
+approves it. Workplace displays a normalized human tier with the
+`review-tier-reasons-invalid` reason.
 
-保存済みのレビュー理由が壊れている場合、ホストは正規化した
-`task.review-tier` を記録し、Task ごとに最初の正規化記録に
-`malformedReasons: true` を付けます。通知には Task ID と
-`review-tier-reasons-invalid` を出します。正規化記録には壊れた値や
-壊れ方を残しません。Task を人のレビュー待ちにし、差分が再び読める場合も、
-同じ組の階層を再評価するときは `review-tier-reasons-invalid` を引き継ぎます。
-base、head、試行番号などの入力が変わったら、新しい組の入力で評価します。
+The host records a normalized `task.review-tier` event containing valid values.
+It adds `malformedReasons: true` to the first repair event per Task and reports
+the Task ID and reason. The host keeps the reason when it reevaluates the same
+tier inputs, including after diff access recovers. A change to inputs such as
+the base, head, or journal attempt starts a fresh tier evaluation.
+
+ホストは現在のレビューの組に対応する保存記録について、階層、既知の理由コード、
+パスの一覧、件数などの形式を検証します。従来は階層、理由の要素、パスの一覧が
+壊れていても自動マージされる場合がありました。今後は人が承認するまで
+レビュー待ちになり、Workplace には `review-tier-reasons-invalid` が付いた
+人の階層を表示します。
+
+ホストは有効な値で正規化した `task.review-tier` を記録し、Task ごとに最初の
+修復記録に `malformedReasons: true` を付けます。通知には Task ID と理由を
+出します。差分が再び読める場合も、同じ組の階層を再評価するときは理由を
+引き継ぎます。base、head、試行番号などの入力が変わったら、新しい組を評価します。
 
 引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
 確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を
