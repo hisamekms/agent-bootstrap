@@ -171,6 +171,29 @@ const wiring = [
     ],
   },
   {
+    label:
+      "store gives an unreadable Check binding priority over unreadable evidence",
+    path: "src/local-orchestrator/store.ts",
+    before: 'throw new OperatorApprovalRejected(state, "evidence-unreadable");',
+    after: `throw new OperatorApprovalRejected(
+      state, bindingReadable ? "evidence-unreadable" : "binding-unreadable",
+    );`,
+    test: [
+      "Check approval validates stored evidence: unreadable binding and evidence",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "store records an unreadable Check binding as a stale display",
+    path: "src/local-orchestrator/store.ts",
+    before: 'bindingReadable ? "stale-display" : "binding-unreadable",',
+    after: '"stale-display",',
+    test: [
+      "Check approval validates stored evidence: invalid config version",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
     label: "store drops the Check approval rejection reason from the audit",
     path: "src/local-orchestrator/store.ts",
     before: "auditRejectedTaskHold(db, audit, task, request, error.reason);",
@@ -198,6 +221,183 @@ const wiring = [
       "test/db-read-boundary.test.ts",
     ],
   },
+  ...[
+    {
+      label: "carry accepts a missing rebase record",
+      before:
+        "AND EXISTS (\n         SELECT 1 FROM events rebase WHERE rebase.subject_kind = 'task'",
+      after:
+        "AND NOT EXISTS (\n         SELECT 1 FROM events rebase WHERE 0 AND rebase.subject_kind = 'task'",
+      test: "human approval carry rejects missing rebase",
+    },
+    {
+      label: "carry accepts a different rebase previousBase",
+      before:
+        "AND json_extract(rebase.data, '$.previousBase') = json_extract(source.data, '$.base')",
+      after: "",
+      test: "human approval carry rejects rebase previousBase mismatch",
+    },
+    {
+      label: "carry accepts a different rebase attempt",
+      before: "AND json_extract(rebase.data, '$.journalAttempt') = ?",
+      after: "AND ? IS NOT NULL",
+      test: "human approval carry rejects rebase attempt mismatch",
+    },
+    {
+      label: "carry accepts a different rebase base",
+      before: "AND json_extract(rebase.data, '$.base') = ?",
+      after: "AND ? IS NOT NULL",
+      test: "human approval carry rejects rebase base mismatch",
+    },
+    {
+      label: "carry accepts a rebase outside the approval interval",
+      before: "AND rebase.rowid BETWEEN source.rowid + 1 AND carried.rowid - 1",
+      after: "",
+      test: "human approval carry rejects rebase after carried approval",
+    },
+    {
+      label: "carry accepts a different rebase event kind",
+      before: "AND rebase.kind = 'task.base-updated'",
+      after: "",
+      test: "human approval carry rejects rebase kind mismatch",
+    },
+    {
+      label: "carry accepts a different reviewRulesVersion",
+      before: "    tuple.reviewRulesVersion !== target.reviewRulesVersion ||\n",
+      after: "",
+      test: "human approval carry rejects reviewRulesVersion mismatch",
+    },
+    {
+      label: "carry accepts a different prNumber",
+      before: "    tuple.prNumber !== target.prNumber ||\n",
+      after: "",
+      test: "human approval carry rejects prNumber mismatch",
+    },
+    {
+      label: "human carry accepts a source that was revised",
+      before: 'approvalText(source.action) ?? "",',
+      after: '"approve",',
+      test: "human approval carry rejects source revised",
+    },
+    {
+      label: "human carry accepts a later source authorization",
+      before: "AND (? IS NULL OR rowid < ?)",
+      after: "AND (? IS NULL OR ? IS NOT NULL)",
+      test: "human approval carry rejects source authorization after carried authorization",
+    },
+    {
+      label: "carry accepts an empty source patchId",
+      before: "    !source.patchId ||\n",
+      after: "",
+      test: "human approval carry rejects empty source patchId",
+    },
+    {
+      label: "carry accepts a non-string source patchId",
+      before: '    typeof source.patchId !== "string" ||\n',
+      after: "",
+      test: "human approval carry rejects non-string source patchId",
+    },
+    {
+      label:
+        "human carry tries to read authorization without a source approval",
+      before: "      source &&\n      readV2HumanMergeAuthorization",
+      after: "      readV2HumanMergeAuthorization",
+      test: "human approval carry rejects missing source approval",
+    },
+    {
+      label: "carry accepts an invalid source approval tuple",
+      before: "    !validMergeApprovalTuple(tuple) ||\n",
+      after: "",
+      test: "human approval carry rejects invalid source tuple",
+    },
+    {
+      label: "carry accepts an invalid carried approval tuple",
+      before:
+        "!validMergeApprovalTuple(target) || target.journalAttempt === undefined",
+      after: "target.journalAttempt === undefined",
+      test: "human approval carry rejects invalid carried tuple",
+    },
+    {
+      label: "carry accepts a source from another Task",
+      before: "carried.subject_id = source.subject_id AND carried.subject_kind",
+      after: "carried.subject_kind",
+      also: [
+        {
+          before: "AND carried.id = ? AND source.subject_id = ?",
+          after: "AND carried.id = ? AND ? IS NOT NULL",
+        },
+      ],
+      test: "human approval carry rejects source on another Task",
+    },
+    {
+      label: "human carry accepts a rule as its source",
+      before: "AND source.subject_kind = 'task' AND source.kind = ?",
+      after: "AND source.subject_kind = 'task' AND ? IS NOT NULL",
+      also: [
+        {
+          before:
+            'approvalText(source.action) ?? "",\n          approvalText(answerer?.kind) ?? "",\n          approvalText(source.origin) ?? "",',
+          after: '"approve", "human", "operator-ui",',
+        },
+      ],
+      test: "human approval carry rejects source is a rule approval",
+    },
+    {
+      label: "carry accepts its own approval as the source",
+      before: "       AND carried.rowid > source.rowid\n",
+      after: "",
+      also: [
+        {
+          before:
+            "AND rebase.rowid BETWEEN source.rowid + 1 AND carried.rowid - 1",
+          after: "",
+        },
+        {
+          before:
+            "tuple.journalAttempt === undefined ||\n    tuple.journalAttempt + 1 !== target.journalAttempt",
+          after: "tuple.journalAttempt === undefined",
+        },
+      ],
+      test: "human approval carry rejects approval points to itself",
+    },
+    {
+      label: "carry accepts a different patchId",
+      before: "    source.patchId !== data.patchId ||\n",
+      after: "",
+      test: "human approval carry rejects patchId mismatch",
+    },
+    {
+      label: "carry accepts a jump in journalAttempt",
+      before:
+        "    tuple.journalAttempt === undefined ||\n    tuple.journalAttempt + 1 !== target.journalAttempt",
+      after: "    tuple.journalAttempt === undefined",
+      test: "human approval carry rejects attempt gap",
+    },
+    {
+      label: "carry accepts a different human merge method",
+      before: "      authorization.method !== method ||\n",
+      after: "",
+      test: "human approval carry rejects method mismatch",
+    },
+    {
+      label: "carry accepts a different human merge reviewDigest",
+      before:
+        "      authorization.origin !== origin ||\n      authorization.reviewDigest !== reviewDigest",
+      after: "      authorization.origin !== origin",
+      test: "human approval carry rejects reviewDigest mismatch",
+    },
+    {
+      label: "carry accepts a different rule aiReviewRunId",
+      before:
+        "        readV2ApprovalReviewRun(source.aiReviewRunId) === data.aiReviewRunId &&\n",
+      after: "",
+      test: "rule approval carry uses the correct review tuple: review run mismatch",
+    },
+  ].map(({ test, ...mutation }) => ({
+    ...mutation,
+    path: "src/local-orchestrator/workflow-store.ts",
+    test: [test, "test/db-read-boundary.test.ts"],
+  })),
   {
     label:
       "Publisher uses a candidate pass when the review run reference is malformed",
@@ -336,6 +536,7 @@ const mutations: readonly {
   path: string;
   before: string;
   after: string;
+  also?: readonly { before: string; after: string }[];
   test?: readonly string[];
 }[] = [...invariants, ...requirements, ...modelPredicates, ...wiring];
 const testArgs = [
@@ -353,7 +554,8 @@ const testArgs = [
     "resuming a Check approval hold at another stage",
     "resuming unreadable Check evidence",
     "v2 ai-tier writes a rule approval and samples at saved rate",
-    "a truthy malformed carry reference",
+    "human approval carry",
+    "rule approval carry uses the correct review tuple",
     "carried-source-missing",
     "clean sibling rebase uses the correct review path for (carry|human-approve-and-merge)$",
     "human merge authorization validates the saved carry reference",
@@ -434,9 +636,12 @@ if (import.meta.main) {
     "approval-mutation",
     new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
     (path) => {
-      const source = readFileSync(path, "utf8");
-      assert.equal(source.split(mutation.before).length, 2, mutation.label);
-      return source.replace(mutation.before, mutation.after);
+      let source = readFileSync(path, "utf8");
+      for (const { before, after } of [mutation, ...(mutation.also ?? [])]) {
+        assert.equal(source.split(before).length, 2, mutation.label);
+        source = source.replace(before, after);
+      }
+      return source;
     },
   );
 }

@@ -1876,6 +1876,11 @@ for (const { label, fields, malformedDisplay, omitted } of [
   { label: "missing head", fields: { head: undefined } },
   { label: "null head", fields: { head: null }, omitted: true },
   {
+    label: "unreadable binding and evidence",
+    fields: { configVersion: 7, inputPatch: undefined },
+    malformedDisplay: true,
+  },
+  {
     label: "missing inputPatch",
     fields: { inputPatch: undefined },
     malformedDisplay: true,
@@ -1900,6 +1905,7 @@ for (const { label, fields, malformedDisplay, omitted } of [
     fields: { definitionDiff: { before: "unreadable", after: null } },
     malformedDisplay: true,
   },
+  { label: "stale configuration", fields: { configVersion: "f".repeat(64) } },
   { label: "valid evidence", fields: {} },
 ]) {
   test(`CLI confirms and audits Check hold actions with ${label}`, async () => {
@@ -1933,15 +1939,18 @@ for (const { label, fields, malformedDisplay, omitted } of [
     store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const brokenAnchor = "base" in fields || "head" in fields;
+    const rejection = malformedDisplay
+      ? "evidence-unreadable"
+      : brokenAnchor
+        ? "binding-unreadable"
+        : "configVersion" in fields
+          ? "stale-display"
+          : null;
 
     for (const [action, code, rejected] of [
       ["withdraw", 0, false],
       ["resume", 0, false],
-      [
-        "approve-checks",
-        brokenAnchor || malformedDisplay ? 1 : 0,
-        Boolean(brokenAnchor || malformedDisplay),
-      ],
+      ["approve-checks", rejection ? 1 : 0, Boolean(rejection)],
       ["reject-checks", brokenAnchor ? 1 : 0, false],
       ["approve", 1, false],
     ] as const) {
@@ -2005,6 +2014,8 @@ for (const { label, fields, malformedDisplay, omitted } of [
       assert.equal(result.code, code, `${action}: ${result.stderr}`);
       assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
       if (code) assert.match(result.stderr, /invalid-transition/);
+      if (code && !rejected)
+        assert.doesNotMatch(result.stderr, /invalid-transition:/);
       if (malformedDisplay) {
         assert.match(result.stdout, /Check approval evidence is unreadable/);
         assert.match(result.stdout, /unreadableEvidence/);
@@ -2052,10 +2063,14 @@ for (const { label, fields, malformedDisplay, omitted } of [
           revision: held.revision + 1,
         });
       } else if (rejected) {
+        assert.equal(
+          result.stderr.trimEnd().split("\n").at(-1),
+          `invalid-transition: ${rejection}`,
+        );
         assert.partialDeepStrictEqual(audit[0]?.data, {
           revision: held.revision,
           request: { actor: "operator", origin: "cli", route: action },
-          reason: malformedDisplay ? "evidence-unreadable" : "stale-display",
+          reason: rejection,
         });
       }
     }
