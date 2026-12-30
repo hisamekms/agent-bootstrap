@@ -1876,6 +1876,11 @@ for (const { label, fields, malformedDisplay, omitted } of [
   { label: "missing head", fields: { head: undefined } },
   { label: "null head", fields: { head: null }, omitted: true },
   {
+    label: "unreadable binding and evidence",
+    fields: { configVersion: 7, inputPatch: undefined },
+    malformedDisplay: true,
+  },
+  {
     label: "missing inputPatch",
     fields: { inputPatch: undefined },
     malformedDisplay: true,
@@ -1934,10 +1939,10 @@ for (const { label, fields, malformedDisplay, omitted } of [
     store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const brokenAnchor = "base" in fields || "head" in fields;
-    const rejection = brokenAnchor
-      ? "binding-unreadable"
-      : malformedDisplay
-        ? "evidence-unreadable"
+    const rejection = malformedDisplay
+      ? "evidence-unreadable"
+      : brokenAnchor
+        ? "binding-unreadable"
         : "configVersion" in fields
           ? "stale-display"
           : null;
@@ -2009,6 +2014,8 @@ for (const { label, fields, malformedDisplay, omitted } of [
       assert.equal(result.code, code, `${action}: ${result.stderr}`);
       assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
       if (code) assert.match(result.stderr, /invalid-transition/);
+      if (code && !rejected)
+        assert.doesNotMatch(result.stderr, /invalid-transition:/);
       if (malformedDisplay) {
         assert.match(result.stdout, /Check approval evidence is unreadable/);
         assert.match(result.stdout, /unreadableEvidence/);
