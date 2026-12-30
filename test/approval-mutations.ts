@@ -252,8 +252,14 @@ const wiring = [
     {
       label: "carry accepts a rebase outside the approval interval",
       before: "AND rebase.rowid BETWEEN source.rowid + 1 AND carried.rowid - 1",
-      after: "",
+      after: "AND rebase.rowid >= source.rowid + 1",
       test: "human approval carry rejects rebase after carried approval",
+    },
+    {
+      label: "carry accepts a rebase before the source approval",
+      before: "source.rowid + 1",
+      after: "0",
+      test: "human approval carry rejects rebase before source approval",
     },
     {
       label: "carry accepts a different rebase event kind",
@@ -280,6 +286,20 @@ const wiring = [
       test: "human approval carry rejects source revised",
     },
     {
+      label: "human carry accepts a non-human source answerer",
+      before:
+        'approvalText(source.action) ?? "",\n          approvalText(answerer?.kind) ?? "",\n          approvalText(source.origin) ?? "",',
+      after:
+        'approvalText(source.action) ?? "",\n          "human",\n          approvalText(source.origin) ?? "",',
+      test: "human approval carry rejects non-human source answerer",
+    },
+    {
+      label: "human carry accepts a different source origin",
+      before: 'approvalText(source.origin) ?? ""',
+      after: '"operator-ui"',
+      test: "human approval carry rejects different source origin",
+    },
+    {
       label: "human carry accepts a later source authorization",
       before: "AND (? IS NULL OR rowid < ?)",
       after: "AND (? IS NULL OR ? IS NOT NULL)",
@@ -301,7 +321,15 @@ const wiring = [
       label:
         "human carry tries to read authorization without a source approval",
       before: "      source &&\n      readV2HumanMergeAuthorization",
-      after: "      readV2HumanMergeAuthorization",
+      after: `      source
+        ? readV2HumanMergeAuthorization`,
+      also: [
+        {
+          before: "        before: row.position,\n      });",
+          after:
+            "        before: row.position,\n      })\n        : { method, origin, reviewDigest };",
+        },
+      ],
       test: "human approval carry rejects missing source approval",
     },
     {
@@ -328,6 +356,18 @@ const wiring = [
         },
       ],
       test: "human approval carry rejects source on another Task",
+    },
+    {
+      label: "carry accepts a rebase on another Task",
+      before: "rebase.subject_id = source.subject_id AND rebase.kind",
+      after: "rebase.kind",
+      test: "human approval carry rejects rebase on another Task",
+    },
+    {
+      label: "carry accepts a source whose subject kind is not Task",
+      before: "AND source.subject_kind = 'task' AND source.kind = ?",
+      after: "AND source.kind = ?",
+      test: "human approval carry rejects source subject kind is not Task",
     },
     {
       label: "human carry accepts a rule as its source",

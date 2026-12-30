@@ -532,7 +532,7 @@ function appendCarryRebase(
   fields: object = {},
   kind: "task.base-updated" | "task.merge-ready" = "task.base-updated",
 ) {
-  audit.append(kind, "task", taskId, {
+  return audit.append(kind, "task", taskId, {
     previousBase: source.data.base,
     base: target.base,
     head: target.head,
@@ -629,6 +629,8 @@ for (const [label, damage] of [
   ["rebase attempt mismatch", { rebase: { journalAttempt: 3 } }],
   ["rebase base mismatch", { rebase: { base: "9".repeat(40) } }],
   ["rebase after carried approval", { lateRebase: true }],
+  ["rebase before source approval", { earlyRebase: true }],
+  ["rebase on another Task", { otherTaskRebase: true }],
   ["rebase kind mismatch", { wrongRebaseKind: true }],
   ["patchId mismatch", { approval: { patchId: "different-patch" } }],
   [
@@ -645,6 +647,9 @@ for (const [label, damage] of [
   ],
   ["prNumber mismatch", { source: { prNumber: 5 } }],
   ["source revised", { source: { action: "revise" } }],
+  ["non-human source answerer", { source: { answerer: { kind: "rule" } } }],
+  ["different source origin", { source: { origin: "concierge" } }],
+  ["source subject kind is not Task", { nonTaskSource: true }],
   ["invalid source tuple", { source: { head: "invalid-commit" } }],
   ["invalid carried tuple", { target: { head: "invalid-commit" } }],
   ["attempt gap", { attemptGap: true }],
@@ -675,7 +680,7 @@ for (const [label, damage] of [
   test(`human approval carry rejects ${label}`, () => {
     using f = fixtureWithTasks();
     const { store, taskId, siblingId } = f;
-    store.workflowWrite((db, audit) => {
+    const carriedId = store.workflowWrite((db, audit) => {
       const sourceTask = "otherTask" in damage ? siblingId : taskId;
       const source = appendCarryApproval(
         audit,
@@ -699,9 +704,9 @@ for (const [label, damage] of [
           "otherRebaseApproval" in damage
             ? appendCarryApproval(audit, taskId, "human", carryTuples[0]!).id
             : source.id;
-        appendCarryRebase(
+        const id = appendCarryRebase(
           audit,
-          sourceTask,
+          "otherTaskRebase" in damage ? siblingId : sourceTask,
           source,
           requested,
           {
@@ -712,6 +717,10 @@ for (const [label, damage] of [
             ? "task.merge-ready"
             : "task.base-updated",
         );
+        if ("earlyRebase" in damage) {
+          db.exec("DROP TRIGGER events_no_update");
+          db.query("UPDATE events SET rowid = 0 WHERE id = ?").run(id);
+        }
       };
       if (
         !("missingRebase" in damage) &&
@@ -730,6 +739,15 @@ for (const [label, damage] of [
         ...("approval" in damage && damage.approval),
       });
       if ("lateRebase" in damage) rebase();
+      if ("earlyRebase" in damage) {
+        // rebase rowid was moved below the source when it was appended.
+      }
+      if ("nonTaskSource" in damage) {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query("UPDATE events SET subject_kind = 'goal' WHERE id = ?").run(
+          source.id,
+        );
+      }
       if ("selfApproval" in damage)
         appendCarryRebase(audit, taskId, carried, requested);
       const authorization = appendCarryAuthorization(
@@ -757,12 +775,19 @@ for (const [label, damage] of [
           "UPDATE events SET rowid = (SELECT max(rowid) + 1 FROM events) WHERE id = ?",
         ).run(sourceAuthorization);
       }
-      const latest = v2LatestReviewDecision(db, taskId);
-      assert.ok(latest);
-      assert.equal(latest.id, carried.id);
-      assert.equal(latest.kind, "human");
-      assert.equal(v2HumanMergeAuthorization(db, taskId, latest), null);
+      return carried.id;
     });
+    const { latest, authorization } = store.workflowRead((db) => {
+      const latest = v2LatestReviewDecision(db, taskId);
+      return {
+        latest,
+        authorization: latest && v2HumanMergeAuthorization(db, taskId, latest),
+      };
+    });
+    assert.ok(latest);
+    assert.equal(latest.id, carriedId);
+    assert.equal(latest.kind, "human");
+    assert.equal(authorization, null);
   });
 }
 
