@@ -5717,6 +5717,15 @@ test(
           wakeTaskPublisher() {
             if (store.recentTaskExecutions(first.id)[0]?.finishedAt)
               firstFinished.resolve();
+            for (const task of [first, second]) {
+              const state = store.v2Task(task.id);
+              if (state?.holdReason && !starts.includes(task.id))
+                started.reject(
+                  new Error(
+                    `${task.content.title} held before Worker start: ${state.holdReason}`,
+                  ),
+                );
+            }
           },
         },
       );
@@ -5730,6 +5739,11 @@ test(
         Promise.race([promise, earlyExit, phaseWatchdog.promise]);
       try {
         await waitForPhase(started.promise);
+        assert.deepEqual([...starts].sort(), [first.id, second.id].sort());
+        assert.equal(
+          vmJobHeld(target.env).slots.filter(({ held }) => held).length,
+          2,
+        );
         store.setProjectDefaults(
           { "task-registration": "agent" },
           { kind: "operator" },
