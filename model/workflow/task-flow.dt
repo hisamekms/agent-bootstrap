@@ -615,7 +615,9 @@ context Workflow {
   function roundTripLimitHold(): String { "round-trip-limit" }
   function collisionLimitHold(): String { "collision-limit" }
   function investigatorHumanHold(): String { "investigator-human" }
+  // 診断結果が再計画を選んだときに保存する保留コード。
   function investigatorReplanHold(): String { "investigator-replan" }
+  // 再計画への遷移元を判定する。範囲変更による再計画は実装段階に限る。
   function investigatorReplanSource(hold: String, implementing: Bool): Bool {
     hold == investigatorReplanHold() || (hold == "scope-replan" && implementing)
   }

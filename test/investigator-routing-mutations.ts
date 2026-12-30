@@ -20,7 +20,12 @@ type Mutation = {
   path: string;
   before: string;
   after: string;
+  pattern?: string;
 };
+
+const routingTests = "^investigator routing (?!target selection|SQL:)";
+const targetTests = "^investigator routing (target selection|SQL:)";
+const sqlTests = "^investigator routing SQL:";
 
 const generated = readFileSync(model, "utf8");
 const emptyClassification = generated.match(
@@ -138,14 +143,16 @@ const wiring: Mutation[] = [
   {
     label: "不正な保存履歴を候補から除外しない",
     path: runtime,
-    before: "held.malformedRoutingRecord ||",
-    after: "",
+    before: "held.malformedRoutingRecord,",
+    after: "false,",
+    pattern: targetTests,
   },
   {
     label: "不正な置き換え元を候補から除外しない",
     path: runtime,
-    before: "replacedTaskDiagnosis === null ||",
-    after: "",
+    before: "replacedTaskDiagnosis === null,",
+    after: "false,",
+    pattern: targetTests,
   },
   {
     label: "診断後の回復記録の拒否を無視する",
@@ -173,10 +180,11 @@ const wiring: Mutation[] = [
     after: `${queueStageGuard} AND NOT (${routingRejection} AND ${liveExecution})`,
   },
   {
-    label: "対象外で人を待つ Task の振り分けも拒否する",
+    label: "対象外で人を待つ Task を再発した review-concern として扱う",
     path: runtime,
-    before: "!eligible &&\n              !attachment",
-    after: "false",
+    before: "!!reviewConcern?.repeated",
+    after: "true",
+    pattern: targetTests,
   },
   {
     label: "添付の候補を絞る前に保存履歴を拒否する",
@@ -187,12 +195,14 @@ const wiring: Mutation[] = [
           return [];
         }
         const previous = held.prior.find(`,
+    pattern: targetTests,
   },
   {
     label: "壊れた回復記録の試行件数を添付の上限判定に使わない",
     path: runtime,
     before: "investigatorAttachmentExhausted(db, taskId, budget)",
     after: "false",
+    pattern: targetTests,
   },
   {
     label: "null の回復記録を添付の予算切れとして扱う",
@@ -209,21 +219,25 @@ const wiring: Mutation[] = [
   {
     label: "停止理由を添付済みかどうかの判定に使わない",
     path: runtime,
-    before:
-      "storedObject(held.prior[0].decision)?.reason ===\n                state.holdReason",
+    before: "storedObject(held.prior[0].decision)?.reason === state.holdReason",
     after: "false",
+    pattern: targetTests,
   },
   {
     label: "中断した添付の実行も上限で飛ばす",
     path: runtime,
-    before: "!replanning &&\n          run === undefined &&",
-    after: "!replanning &&",
+    before:
+      "investigatorNeedsNewAttachment(\n            hold,\n            newDiagnosis,",
+    after:
+      "investigatorNeedsNewAttachment(\n            hold,\n            true,",
+    pattern: targetTests,
   },
   {
     label: "同じ revision で完了した診断を繰り返す",
     path: runtime,
-    before: "held.prior[0]?.revision === state.revision ||",
-    after: "false ||",
+    before: "held.prior[0]?.revision === state.revision,",
+    after: "false,",
+    pattern: targetTests,
   },
   {
     label: "保存した実行の原因を検査しない",
@@ -355,11 +369,393 @@ const wiring: Mutation[] = [
     after: "const observed = classifyStop({ code: hold }, now);",
   },
 ];
+const targetWiring: Mutation[] = [
+  {
+    label: "今回の範囲変更を人に渡した場合も前の経路を読む",
+    path: runtime,
+    before: "!currentRoutedToHuman &&",
+    after: "",
+    pattern: "^investigator routing SQL: 現在の scope route",
+  },
+  {
+    label: "Goal の境界があっても Goal 待ちを読む",
+    path: runtime,
+    before:
+      "goalNoteBoundaryHold(db, state.goalId) ||\n                goalWaiting(store, state.goalId)",
+    after: `(goalNoteBoundaryHold(db, state.goalId)
+      ? (goalWaiting(store, state.goalId), true)
+      : goalWaiting(store, state.goalId))`,
+    pattern: "^investigator routing SQL: Goal 境界",
+  },
+  {
+    label: "Goal 待ちがあっても回復待ちを読む",
+    path: runtime,
+    before:
+      "goalWaiting(store, state.goalId) ||\n                v2RecoveryWait(db, state)",
+    after: `(goalWaiting(store, state.goalId)
+      ? (v2RecoveryWait(db, state), true)
+      : v2RecoveryWait(db, state))`,
+    pattern: "^investigator routing SQL: Goal 待ち",
+  },
+  {
+    label: "新規添付が不要でも壊れた予算を読み直す",
+    path: runtime,
+    before: "const previous = held.prior.find(",
+    after: `if (!snapshot && !investigatorNeedsNewAttachment(
+      hold, newDiagnosis, repeatedReviewConcern, attachment
+    )) investigatorAttachmentExhausted(db, taskId, budget);
+    const previous = held.prior.find(`,
+    pattern: "^investigator routing SQL: 診断だけでは",
+  },
+  {
+    label: "回復記録が読めていても添付の予算を読み直す",
+    path: runtime,
+    before:
+      "(!snapshot &&\n                investigatorAttachmentExhausted(db, taskId, budget))",
+    after: "(investigatorAttachmentExhausted(db, taskId, budget) && !snapshot)",
+    pattern: "^investigator routing SQL: 添付で正常な上限前の予算",
+  },
+  {
+    label: "Investigator の有無を常に真として渡す",
+    path: runtime,
+    before: "!!investigate,",
+    after: "true,",
+  },
+  {
+    label: "Goal 待ちを無視する",
+    path: runtime,
+    before:
+      "goalWaiting(store, state.goalId) ||\n                v2RecoveryWait",
+    after: "v2RecoveryWait",
+  },
+  {
+    label: "回復待ちを無視する",
+    path: runtime,
+    before: "||\n                v2RecoveryWait(db, state)",
+    after: "",
+  },
+  {
+    label: "review-concern の期限切れで中断した調査を無視する",
+    path: runtime,
+    before: "reviewConcernCanExpire(interrupted) &&",
+    after: "",
+  },
+  {
+    label: "review-concern の再発を常に偽として渡す",
+    path: runtime,
+    before: "const repeatedReviewConcern = !!reviewConcern?.repeated;",
+    after: "const repeatedReviewConcern = false;",
+  },
+  {
+    label: "同じ原因の添付判定に review-concern を渡さない",
+    path: runtime,
+    before: "!!previous,\n            !!reviewConcern,",
+    after: "!!previous,\n            false,",
+  },
+  {
+    label: "壊れた中断記録を調査なしとして渡す",
+    path: runtime,
+    before: 'run === null ? "Corrupt" : "Resumable"',
+    after: 'run === null ? "None" : "Resumable"',
+  },
+  {
+    label: "修復記録の検証結果に関わらず置き換え元の証拠を読む",
+    path: runtime,
+    before: "lastRepair === null ? undefined : diagnosisOrigin(db, state)",
+    after: "diagnosisOrigin(db, state)",
+    pattern: "^investigator routing SQL: 壊れた修復記録",
+  },
+].map(({ pattern = targetTests, ...mutation }) => ({ ...mutation, pattern }));
+
+function targetRule(
+  label: string,
+  name: string,
+  branch: string,
+  changed: string,
+  pattern = targetTests,
+): Mutation {
+  const before = generated.match(
+    new RegExp(
+      `^export function ${name}\\([^\\n]*\\n    return [^\\n]*\\n}`,
+      "m",
+    ),
+  )?.[0];
+  assert.ok(before, name);
+  assert.equal(before.split(branch).length, 2, label);
+  return {
+    label,
+    path: model,
+    before,
+    after: before.replace(branch, changed),
+    pattern,
+  };
+}
+
+const targetRules = [
+  ...[
+    "replan-retry-limit",
+    "repeated-scope-request",
+    "replan-limit",
+    "check-retry",
+    "goal-note-scan-retry",
+    "host-recovery-resumed",
+    "recovery-resumed",
+    "base-unavailable",
+  ].map((code) =>
+    targetRule(
+      `${code} の保留を分類しない`,
+      "investigatorHoldKind",
+      `'${code}'`,
+      "'unrecognized'",
+      sqlTests,
+    ),
+  ),
+  ...["investigatorReplanHold()", "'scope-replan'"].map((code) =>
+    targetRule(
+      `${code} の保留を再計画とみなさない`,
+      "investigatorReplanningHold",
+      code,
+      "'unrecognized'",
+    ),
+  ),
+  targetRule(
+    "計画以外の base 待ちもホストに委ねる",
+    "investigatorHoldKind",
+    "planning &&",
+    "true &&",
+  ),
+  targetRule(
+    "その他の保留もホストに委ねる",
+    "investigatorHoldKind",
+    "'Other'",
+    "'HostRecovery'",
+  ),
+  targetRule(
+    "今回の人への振り分けを無視する",
+    "scopeReplanLimitNeedsOperator",
+    "return (currentRoutedToHuman",
+    "return (false",
+  ),
+  targetRule(
+    "前の再計画への振り分けを無視する",
+    "scopeReplanLimitNeedsOperator",
+    "|| previousRoutedToReplan",
+    "|| false",
+  ),
+  targetRule(
+    "AI Review 以外の review-concern も特別に扱う",
+    "investigatorReviewConcernHold",
+    "reviewing &&",
+    "true &&",
+  ),
+  targetRule(
+    "AI Review の保留を全て review-concern として扱う",
+    "investigatorReviewConcernHold",
+    "'review-concern'",
+    "'actor-failed'",
+  ),
+  targetRule(
+    "中断した調査にも review-concern の期限を適用する",
+    "reviewConcernCanExpire",
+    "!(interrupted === 'Resumable')",
+    "true",
+  ),
+  targetRule(
+    "壊れた中断記録にも新規診断の条件を適用する",
+    "investigatorAppliesNewDiagnosisConditions",
+    "(interrupted === 'None')",
+    "(interrupted !== 'Resumable')",
+  ),
+  targetRule(
+    "期限切れの review-concern にも新規診断の条件を適用する",
+    "investigatorAppliesNewDiagnosisConditions",
+    "!(reviewConcernExpired)",
+    "true",
+  ),
+  targetRule(
+    "通常の保留を Investigator がいても診断しない",
+    "investigatorHasDiagnosisRoute",
+    "((investigatorAvailable ||",
+    "((false ||",
+  ),
+  targetRule(
+    "Investigator が不在なら再計画を診断しない",
+    "investigatorHasDiagnosisRoute",
+    "(hold === 'Replanning')",
+    "false",
+  ),
+  targetRule(
+    "Investigator が不在なら review-concern を診断しない",
+    "investigatorHasDiagnosisRoute",
+    "|| reviewConcern",
+    "|| false",
+  ),
+  targetRule(
+    "Goal や回復の待ちを無視する",
+    "investigatorNewDiagnosisDeferred",
+    "return (waiting",
+    "return (false",
+  ),
+  targetRule(
+    "ホストによる回復を待たない",
+    "investigatorNewDiagnosisDeferred",
+    "(hold === 'HostRecovery')",
+    "false",
+  ),
+  targetRule(
+    "診断できない human-only 停止を診断する",
+    "investigatorDiagnosableStop",
+    "'Diagnosable'",
+    "'HumanOnly'",
+  ),
+  targetRule(
+    "上限以外の停止理由にも診断を添付する",
+    "investigatorAttachmentStop",
+    "'BudgetExhausted'",
+    "'Diagnosable'",
+  ),
+  targetRule(
+    "Task の予算切れに診断を添付する",
+    "investigatorAttachmentStop",
+    "!(code === taskBudgetHold())",
+    "true",
+  ),
+  targetRule(
+    "再計画も既診断なら対象外にする",
+    "investigatorDiagnosisExcluded",
+    "!(hold === 'Replanning')",
+    "true",
+  ),
+  targetRule(
+    "同じ revision の診断を繰り返す",
+    "investigatorDiagnosisExcluded",
+    "(diagnosedRevision ||",
+    "(false ||",
+  ),
+  targetRule(
+    "中断した調査も新規診断の停止条件で除く",
+    "investigatorDiagnosisExcluded",
+    "newDiagnosis &&",
+    "true &&",
+  ),
+  targetRule(
+    "review-concern の再発に通常の停止条件を求める",
+    "investigatorDiagnosisExcluded",
+    "!(repeatedReviewConcern)",
+    "true",
+  ),
+  targetRule(
+    "診断できる停止を除外する",
+    "investigatorDiagnosisExcluded",
+    "!(diagnosable)",
+    "true",
+  ),
+  targetRule(
+    "添付できる停止を除外する",
+    "investigatorDiagnosisExcluded",
+    "!(attachment)",
+    "true",
+  ),
+  targetRule(
+    "再計画も新規添付の条件で除く",
+    "investigatorNeedsNewAttachment",
+    "!(hold === 'Replanning')",
+    "true",
+  ),
+  targetRule(
+    "中断した調査も新規添付の条件で除く",
+    "investigatorNeedsNewAttachment",
+    "&& newDiagnosis",
+    "&& true",
+  ),
+  targetRule(
+    "review-concern の再発も新規添付の条件で除く",
+    "investigatorNeedsNewAttachment",
+    "!(repeatedReviewConcern)",
+    "true",
+  ),
+  targetRule(
+    "添付しない調査も新規添付の条件で除く",
+    "investigatorNeedsNewAttachment",
+    "&& attachment",
+    "&& true",
+  ),
+  targetRule(
+    "添付の予算切れを無視する",
+    "investigatorAttachmentBlocked",
+    "(budgetExhausted ||",
+    "(false ||",
+  ),
+  targetRule(
+    "直前に添付した保留にも添付する",
+    "investigatorAttachmentBlocked",
+    "|| sameHoldAttached",
+    "|| false",
+  ),
+  targetRule(
+    "同じ原因にも添付する",
+    "investigatorAttachmentBlocked",
+    "(sameCauseAttached &&",
+    "(false &&",
+  ),
+  targetRule(
+    "同じ原因の review-concern に再添付しない",
+    "investigatorAttachmentBlocked",
+    "!(reviewConcern)",
+    "true",
+  ),
+  targetRule(
+    "修復記録の拒否を普通の振り分け拒否にする",
+    "investigatorTargetRecordDecision",
+    "'RejectRepairRecord'",
+    "'RejectRoutingRecord'",
+  ),
+  targetRule(
+    "壊れた保存履歴を受け入れる",
+    "investigatorTargetRecordDecision",
+    "(invalidRouting ||",
+    "(false ||",
+  ),
+  targetRule(
+    "壊れた置き換え元を受け入れる",
+    "investigatorTargetRecordDecision",
+    "|| invalidOrigin",
+    "|| false",
+  ),
+  targetRule(
+    "壊れた回復記録を受け入れる",
+    "investigatorTargetRecordDecision",
+    "|| invalidRecovery",
+    "|| false",
+  ),
+  targetRule(
+    "壊れた中断記録を受け入れる",
+    "investigatorTargetRecordDecision",
+    "(interrupted === 'Corrupt')",
+    "false",
+  ),
+  targetRule(
+    "正常な記録を振り分け拒否にする",
+    "investigatorTargetRecordDecision",
+    "'Accept'",
+    "'RejectRoutingRecord'",
+    "^investigator routing SQL: 有効な修復記録",
+  ),
+  targetRule(
+    "review-concern の期限切れを無効にする",
+    "reviewConcernCanExpire",
+    "!(interrupted === 'Resumable')",
+    "false",
+  ),
+];
+
 const mutations = [
   ...invariants,
   ...requirements,
   ...modelPredicates,
   ...wiring,
+  ...targetWiring,
+  ...targetRules,
 ];
 
 function run(index?: number) {
@@ -371,9 +767,12 @@ function run(index?: number) {
         ? []
         : ["--preload", "./test/investigator-routing-mutations.ts"]),
       "--test-name-pattern",
-      "^investigator routing ",
+      index === undefined
+        ? "^investigator routing "
+        : (mutations[index]!.pattern ?? routingTests),
       "test/investigator-routing-equivalence.test.ts",
       "test/investigator-holds.test.ts",
+      "test/investigator-target-equivalence.test.ts",
     ],
     {
       cwd: import.meta.dirname + "/..",
@@ -419,7 +818,7 @@ if (import.meta.main) {
     }
   }
   console.log(
-    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} model predicates, ${wiring.length} wiring)`,
+    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
   );
   assert.equal(detected, mutations.length);
 } else {

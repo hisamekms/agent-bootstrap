@@ -144,4 +144,91 @@ context Workflow {
       Exhausted => "recorded-budget-stop"
     }
   }
+
+  enum InvestigatorHoldKind { OperatorOnly ScopeReplanLimit Replanning HostRecovery Other }
+  enum InterruptedInvestigation { None Resumable Corrupt }
+  enum InvestigatorTargetRecordDecision { Accept RejectRepairRecord RejectRoutingRecord }
+
+  // 対象選定では段階を問わず、既に再計画が選ばれた保留を見分ける。
+  function investigatorReplanningHold(hold: String?): Bool {
+    hold == investigatorReplanHold() || hold == "scope-replan"
+  }
+
+  // OperatorOnly は範囲変更の打ち切りを人に委ねる保留。
+  // ScopeReplanLimit は範囲変更の上限に達し、振り分け履歴で人に委ねるかを決める保留。
+  // Replanning は既に選ばれた再計画を引き継ぐ保留。
+  // HostRecovery は計画時の base 待ちや自動再試行など、ホストが回復を扱う保留。
+  // Other は上の分類に当てはまらず、通常の対象選定へ進む保留。
+  function investigatorHoldKind(hold: String?, planning: Bool): InvestigatorHoldKind {
+    hold == "replan-retry-limit" || hold == "repeated-scope-request" ? InvestigatorHoldKind.OperatorOnly :
+    hold == "replan-limit" ? InvestigatorHoldKind.ScopeReplanLimit :
+    investigatorReplanningHold(hold) ? InvestigatorHoldKind.Replanning :
+    (planning && hold == "base-unavailable") ||
+      hold == "check-retry" || hold == "goal-note-scan-retry" ||
+      hold == "host-recovery-resumed" || hold == "recovery-resumed" ? InvestigatorHoldKind.HostRecovery :
+    InvestigatorHoldKind.Other
+  }
+
+  // 今回人に渡したか、前の revision で再計画した範囲変更は、人が判断する。
+  function scopeReplanLimitNeedsOperator(currentRoutedToHuman: Bool, previousRoutedToReplan: Bool): Bool {
+    currentRoutedToHuman || previousRoutedToReplan
+  }
+
+  // AI Review の review-concern は通常の保留とは別に期限と再発を扱う。
+  function investigatorReviewConcernHold(hold: String?, reviewing: Bool): Bool {
+    reviewing && hold == "review-concern"
+  }
+
+  // review-concern の期限は、再開できる中断調査が残っていない保留に適用する。
+  function reviewConcernCanExpire(interrupted: InterruptedInvestigation): Bool {
+    interrupted != InterruptedInvestigation.Resumable
+  }
+
+  // 中断記録がある保留と期限切れの review-concern は、新しい診断の開始条件を問わない。
+  function investigatorAppliesNewDiagnosisConditions(interrupted: InterruptedInvestigation, reviewConcernExpired: Bool): Bool {
+    interrupted == InterruptedInvestigation.None && !reviewConcernExpired
+  }
+
+  // 通常の新規診断には Investigator が必要。再計画と review-concern は選定できる。
+  function investigatorHasDiagnosisRoute(hold: InvestigatorHoldKind, investigatorAvailable: Bool, reviewConcern: Bool): Bool {
+    investigatorAvailable || hold == InvestigatorHoldKind.Replanning || reviewConcern
+  }
+
+  // Goal の保護・依存や回復の待機中、または HostRecovery の保留では新規診断を見送る。
+  function investigatorNewDiagnosisDeferred(hold: InvestigatorHoldKind, waiting: Bool): Bool {
+    waiting || hold == InvestigatorHoldKind.HostRecovery
+  }
+
+  // 人に委ねる停止理由のうち、診断を許された種類だけを調べる。
+  function investigatorDiagnosableStop(stop: StopKind?): Bool {
+    stop == StopKind.Diagnosable
+  }
+
+  // Task 全体の予算切れを除き、上限に達した理由には診断を添付できる。
+  function investigatorAttachmentStop(stop: StopKind?, code: String): Bool {
+    stop == StopKind.BudgetExhausted && code != taskBudgetHold()
+  }
+
+  // 再計画以外では同じ revision の診断を繰り返さず、新規診断には停止理由か review-concern の再発が必要。
+  function investigatorDiagnosisExcluded(hold: InvestigatorHoldKind, newDiagnosis: Bool, diagnosedRevision: Bool, repeatedReviewConcern: Bool, diagnosable: Bool, attachment: Bool): Bool {
+    hold != InvestigatorHoldKind.Replanning &&
+      (diagnosedRevision || (newDiagnosis && !repeatedReviewConcern && !diagnosable && !attachment))
+  }
+
+  // 再計画・中断からの再開・review-concern の決着は、新規の添付として数えない。
+  function investigatorNeedsNewAttachment(hold: InvestigatorHoldKind, newDiagnosis: Bool, repeatedReviewConcern: Bool, attachment: Bool): Bool {
+    hold != InvestigatorHoldKind.Replanning && newDiagnosis && !repeatedReviewConcern && attachment
+  }
+
+  // 予算切れや直前に添付した理由は見送る。同じ原因の再添付は review-concern に限る。
+  function investigatorAttachmentBlocked(budgetExhausted: Bool, sameHoldAttached: Bool, sameCauseAttached: Bool, reviewConcern: Bool): Bool {
+    budgetExhausted || sameHoldAttached || (sameCauseAttached && !reviewConcern)
+  }
+
+  // 対象に残った保留の壊れた記録を拒否する。修復記録の拒否を優先する。
+  function investigatorTargetRecordDecision(interrupted: InterruptedInvestigation, invalidRepair: Bool, invalidRouting: Bool, invalidOrigin: Bool, invalidRecovery: Bool): InvestigatorTargetRecordDecision {
+    invalidRepair ? InvestigatorTargetRecordDecision.RejectRepairRecord :
+    invalidRouting || invalidOrigin || invalidRecovery || interrupted == InterruptedInvestigation.Corrupt ? InvestigatorTargetRecordDecision.RejectRoutingRecord :
+    InvestigatorTargetRecordDecision.Accept
+  }
 }
