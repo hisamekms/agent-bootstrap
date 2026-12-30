@@ -725,7 +725,7 @@ export function selectInvestigatorTargets(
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
-        // モデルとずれても、拒否を Task 単位に留めるため、壊れた記録を拒否する。
+        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけ。モデルとずれても、拒否を Task 単位に留めるため。壊れた保存履歴と修復記録はモデルの判定に頼る。
         if (
           records === "RejectRoutingRecord" ||
           run === null ||

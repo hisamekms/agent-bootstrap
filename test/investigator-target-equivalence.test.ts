@@ -522,7 +522,9 @@ test("investigator routing target selection: review concern expiry truth table",
     );
 });
 
-test("investigator routing target selection rejects one Task and keeps its sibling", () => {
+const driftedTargetRecordDecision: typeof investigatorTargetRecordDecision =
+  () => "Accept";
+test("investigator routing target selection: host guards reject one corrupt Task and keep its sibling when the model accepts", () => {
   using f = fixture();
   const content = f.store.getTask(f.taskId)!.content;
   const source = f.store.proposeTask(
@@ -582,6 +584,7 @@ test("investigator routing target selection rejects one Task and keeps its sibli
             budget,
             clock,
             busy,
+            driftedTargetRecordDecision,
           );
           assert.deepEqual(
             result.rejected.map(({ state }) => state.taskId),
