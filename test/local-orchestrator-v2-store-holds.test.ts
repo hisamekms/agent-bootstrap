@@ -596,7 +596,11 @@ for (const [action, hold, roundTrips, auditFails = false] of [
             .configVersion,
           checkDefinitionVersion: "d".repeat(64),
           reviewRuleVersion: store.v2ReviewRulesVersion(state.goalId),
-          inputPatch: null,
+          inputPatch: "fixture diff",
+          inputsChanged: ["grading/fixture.sh"],
+          inputsOmitted: 0,
+          inputPatchOmitted: false,
+          definitionDiff: null,
         }),
       );
       const after = journal(store, state)[0]!.id;

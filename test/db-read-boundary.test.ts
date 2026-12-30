@@ -17,7 +17,10 @@ import {
   operatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
 import { DEFAULT_TASK_RECOVERY_BUDGET } from "../src/local-orchestrator/stop-reasons.ts";
-import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
+import {
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
 import {
   deferV2GoalWithdrawal,
   recordV2MergeResult,
@@ -413,9 +416,10 @@ test("a merge result retains a partial destination and an unfamiliar method", ()
 
 for (const [reviewDigest, carriedFrom, trigger] of [
   [7, null, "human"],
-  ["saved-digest", 0, "carried-human"],
+  ["saved-digest", "saved-authorization", "carried-human"],
+  ["saved-digest", 0, null],
 ] as const) {
-  test(`human merge authorization keeps a saved ${typeof reviewDigest === "number" ? "numeric review digest" : "numeric carry reference"}`, () => {
+  test(`human merge authorization validates the saved carry reference ${JSON.stringify(carriedFrom)}`, () => {
     using f = fixtureWithTasks();
     const { store, taskId } = f;
     const checkVersion = "c".repeat(64);
@@ -462,14 +466,10 @@ for (const [reviewDigest, carriedFrom, trigger] of [
       authorization: v2MergeAuthorization(db, state, versions),
     }));
     assert.equal(approval?.id, approvalId);
-    assert.deepEqual(authorization, {
-      id,
-      origin,
-      method,
-      reviewDigest,
-      carriedFrom,
-      trigger,
-    });
+    assert.deepEqual(
+      authorization,
+      trigger && { id, origin, method, reviewDigest, carriedFrom, trigger },
+    );
   });
 }
 
@@ -687,11 +687,41 @@ for (const [label, extras, configuredVersion, accepted] of [
   ["binding without configuration", {}, false, false],
   ["invalid config version", { configVersion: 7 }, false, false],
   ["malformed optional revision", { revision: "old" }, true, true],
-  // main と違う。決定 2026-12-23 による。変更された入力の記録が壊れていれば承認しない。
+  ["missing input patch", { inputPatch: undefined }, true, false],
+  ["numeric input patch", { inputPatch: 7, inputsOmitted: 1 }, true, false],
+  ["missing changed inputs", { inputsChanged: undefined }, true, false],
   ["non-array changed inputs", { inputsChanged: "not-an-array" }, true, false],
+  ["non-string changed input", { inputsChanged: ["a", 7] }, true, false],
+  ["missing definition diff", { definitionDiff: undefined }, true, false],
+  ["non-object definition diff", { definitionDiff: 7 }, true, false],
+  [
+    "incomplete definition diff",
+    { definitionDiff: { before: null } },
+    true,
+    false,
+  ],
   [
     "old definition diff",
     { definitionDiff: { before: { v: 99, gates: "historical" }, after: null } },
+    true,
+    false,
+  ],
+  ["unexplained missing patch", { inputsChanged: ["a"] }, true, false],
+  [
+    "omitted input patch",
+    { inputsChanged: ["a"], inputPatchOmitted: true },
+    true,
+    true,
+  ],
+  [
+    "omitted input paths",
+    { inputsOmitted: 1, inputPatchOmitted: true },
+    true,
+    true,
+  ],
+  [
+    "legacy patch for a subset of paths",
+    { inputPatch: "partial diff", inputsChanged: ["a"], inputsOmitted: 1 },
     true,
     true,
   ],
@@ -702,9 +732,9 @@ for (const [label, extras, configuredVersion, accepted] of [
     true,
   ],
 ] as const) {
-  test(`Check approval retains ${label}`, () => {
+  test(`Check approval validates stored evidence: ${label}`, () => {
     using f = fixtureWithTasks();
-    const { store, taskId, goalId, root } = f;
+    const { store, taskId, goalId, root, siblingId } = f;
     fixtureGit(root, "init", "--template=", "--object-format=sha1");
     const tree = fixtureGit(root, "mktree");
     const commit = fixtureGit(root, "commit-tree", tree, "-m", "check fixture");
@@ -716,6 +746,10 @@ for (const [label, extras, configuredVersion, accepted] of [
       checkDefinitionVersion: "d".repeat(64),
       reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
       inputPatch: null,
+      inputsChanged: [],
+      inputsOmitted: 0,
+      inputPatchOmitted: false,
+      definitionDiff: null,
       ...(configuredVersion && {
         configVersion: pinnedCheckConfiguration(configuration, commit)
           .configVersion,
@@ -732,8 +766,15 @@ for (const [label, extras, configuredVersion, accepted] of [
         candidateCommit: commit,
       });
       assert.ok(state);
-      saveV2CheckEvidence(db, taskId, state.revision, "approval", request);
-      assert.deepEqual(v2CheckApprovalRequest(db, state), request);
+      saveV2CheckEvidence(
+        db,
+        taskId,
+        state.revision,
+        "approval",
+        Object.fromEntries(
+          Object.entries(request).filter(([, value]) => value !== undefined),
+        ),
+      );
       return state;
     });
     const approve = () =>
@@ -743,8 +784,49 @@ for (const [label, extras, configuredVersion, accepted] of [
         "approve-checks",
         "cli",
       );
-    if (accepted) assert.equal(approve()?.holdReason, null);
-    else assert.throws(approve, { code: "invalid-transition" });
+    if (accepted) {
+      const display = store.workflowRead((db) =>
+        v2CheckApprovalRequest(db, state),
+      );
+      assert.equal(display?.evidenceUnreadable, undefined);
+      assert.equal(display?.inputPatch, null);
+      assert.equal(approve()?.holdReason, null);
+      const approval = store
+        .listEvents({ subjectId: taskId, limit: 10 })
+        .find(({ kind }) => kind === "task.operator-action");
+      assert.partialDeepStrictEqual(approval?.data, {
+        inputPatchDisplayed: false,
+      });
+    } else {
+      assert.throws(approve, (error: unknown) => {
+        assert.ok(error instanceof OrchestratorStoreError);
+        assert.equal(error.constructor.name, "OperatorApprovalRejected");
+        assert.equal(error.code, "invalid-transition");
+        return true;
+      });
+      assert.deepEqual(store.knownV2Task(taskId), state);
+      const events = store.listEvents({ subjectId: taskId, limit: 10 });
+      assert.ok(!events.some(({ kind }) => kind === "task.operator-action"));
+      assert.partialDeepStrictEqual(
+        events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+        { revision: state.revision, request: { route: "approve-checks" } },
+      );
+      if (configuredVersion)
+        assert.deepEqual(
+          store.workflowRead((db) => v2CheckApprovalRequest(db, state)),
+          { revision: state.revision, evidenceUnreadable: true },
+        );
+      const sibling = store.knownV2Task(siblingId)!;
+      assert.equal(
+        store.operatorV2TaskAction(
+          siblingId,
+          sibling.revision,
+          "withdraw",
+          "cli",
+        )?.holdReason,
+        "withdraw-pending",
+      );
+    }
   });
 }
 

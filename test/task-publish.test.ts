@@ -5527,6 +5527,28 @@ test("an unreviewed PR description returns to AI review with a fresh attempt", a
   );
 });
 
+test("human review approval ignores unreadable Check evidence from an earlier revision", async () => {
+  using f = fixture();
+  const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    reason: "check-approval-required",
+    holdReason: "check-approval-required",
+    baseMainCommit: main,
+    candidateCommit: candidate,
+  })!;
+  f.store.workflowWrite((db) =>
+    saveV2CheckEvidence(db, f.taskId, held.revision, "approval", {
+      inputPatch: 7,
+      inputsChanged: false,
+      definitionDiff: "unreadable",
+    }),
+  );
+  f.ready();
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.action("approve")?.stage, "merge-queue");
+});
+
 test("merge precheck reads a pre-upgrade description digest from the review journal", async () => {
   using f = fixture();
   f.ready();
@@ -5567,47 +5589,77 @@ test("merge precheck reads a pre-upgrade description digest from the review jour
   );
 });
 
-test("a numeric saved AI review run does not fall back to the candidate's review", async () => {
+for (const observedPass of [false, true])
+  test(`a malformed saved AI review run cannot skip PR description review (observed pass: ${observedPass})`, () =>
+    assertInvalidReviewRunRequiresReview(observedPass));
+
+async function assertInvalidReviewRunRequiresReview(observedPass: boolean) {
   using f = fixture();
   f.ready();
-  await f.publisher().tick();
-  f.action("approve");
+  const publisher = f.publisher();
+  f.git.screen = async () => `${subject}\n\nCurrent description`;
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
   const state = f.stage();
-  const description = contentDigest([subject, "Original"]);
-  recordReviewPass(f, description);
+  const expected = contentDigest([subject, "Current description"]);
+  recordReviewPass(f, contentDigest([subject, "Original"]));
   const versions = f.store.v2MergeVersions(state);
   const approval = f.store.workflowWrite((db, audit) => {
     const original = v2MergeApproval(db, state, versions);
     assert.ok(original);
-    audit.append("task.operator-action", "task", f.taskId, {
-      ...original.data,
-      aiReviewRunId: 7,
+    db.exec("DROP TRIGGER events_no_update");
+    const pr = f.pr()!;
+    assert.ok(pr.contentDigest);
+    if (observedPass)
+      audit.append("task.pr-content-observed", "task", f.taskId, {
+        number: pr.number,
+        head: pr.head,
+        title: f.title(),
+        body: f.body(),
+        digest: pr.contentDigest,
+      });
+    audit.append("task.ai-review-passed", "task", f.taskId, {
+      run: "unrelated-run",
+      head: state.candidateCommit,
+      base: state.baseMainCommit,
+      journalAttempt: state.journalAttempt,
+      prDescriptionDigest: expected,
+      ...(observedPass && { prContentDigest: pr.contentDigest }),
     });
-    return v2MergeApproval(db, state, versions);
+    return original;
   });
-  assert.ok(approval);
   assert.deepEqual(
     await reviewedPrDescription(f.store, f.root, state, approval),
+    { digest: expected, reviewedObservedContent: observedPass },
+  );
+  for (const aiReviewRunId of [{ run: "review-run" }, null, 7]) {
+    const invalidRun = f.store.workflowWrite((db) => {
+      db.query(
+        "UPDATE events SET data = json_set(data, '$.aiReviewRunId', json(?)) WHERE id = ?",
+      ).run(JSON.stringify(aiReviewRunId), approval.id);
+      return v2MergeApproval(db, state, versions);
+    });
+    assert.ok(invalidRun);
+    assert.deepEqual(
+      await reviewedPrDescription(f.store, f.root, state, invalidRun),
+      { digest: null, invalidRunReference: true },
+    );
+  }
+  await publisher.tick();
+  assert.deepEqual(f.mergeCalls, []);
+  assert.equal(f.stage().stage, "ai-review");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
     {
-      digest: undefined,
-      humanApproved: true,
+      reason: "pr-description-unreviewed",
+      matched: false,
+      expectedPrDescriptionDigest: expected,
+      prDescriptionEvidence: "unavailable",
     },
   );
-  const invalidRun = f.store.workflowWrite((db, audit) => {
-    audit.append("task.operator-action", "task", f.taskId, {
-      ...approval.data,
-      aiReviewRunId: { run: "review-run" },
-    });
-    return v2MergeApproval(db, state, versions);
-  });
-  assert.ok(invalidRun);
-  await assert.rejects(
-    reviewedPrDescription(f.store, f.root, state, invalidRun),
-    { code: "read-failed" },
-  );
-});
+}
 
-test("a truthy saved carry reference still selects the carried AI review evidence", async () => {
+test("a truthy malformed carry reference keeps AI review bound to the current tuple", async () => {
   using f = fixture();
   await prepareAiTier(f);
   goalSwitch(f, "squash");
@@ -5616,18 +5668,26 @@ test("a truthy saved carry reference still selects the carried AI review evidenc
   await publisher.tick();
   const state = f.stage();
   const versions = f.store.v2MergeVersions(state);
+  const current = contentDigest([subject, "Current tuple"]);
   const description = contentDigest([subject, "Older base"]);
+  recordReviewPass(f, current);
   const approval = f.store.workflowWrite((db, audit) => {
     const original = v2MergeApproval(db, state, versions);
     assert.equal(original?.kind, "rule");
     assert.ok(original);
-    audit.append("task.ai-review-passed", "task", f.taskId, {
-      run: original.data.aiReviewRunId,
-      head: candidate,
-      base: main,
-      journalAttempt: state.journalAttempt,
-      prDescriptionDigest: description,
-    });
+    for (const different of [
+      { head: candidate },
+      { base: main },
+      { journalAttempt: state.journalAttempt + 1 },
+    ])
+      audit.append("task.ai-review-passed", "task", f.taskId, {
+        run: original.data.aiReviewRunId,
+        head: state.candidateCommit,
+        base: state.baseMainCommit,
+        journalAttempt: state.journalAttempt,
+        prDescriptionDigest: description,
+        ...different,
+      });
     audit.append("task.rule-approval", "task", f.taskId, {
       ...original.data,
       carriedFrom: 7,
@@ -5637,6 +5697,18 @@ test("a truthy saved carry reference still selects the carried AI review evidenc
   assert.ok(approval);
   assert.deepEqual(
     await reviewedPrDescription(f.store, f.root, state, approval),
+    { digest: current, reviewedObservedContent: false },
+  );
+  const carried = f.store.workflowWrite((db, audit) => {
+    audit.append("task.rule-approval", "task", f.taskId, {
+      ...approval.data,
+      carriedFrom: approval.id,
+    });
+    return v2MergeApproval(db, state, versions);
+  });
+  assert.ok(carried);
+  assert.deepEqual(
+    await reviewedPrDescription(f.store, f.root, state, carried),
     {
       digest: description,
       reviewedObservedContent: false,
@@ -5657,11 +5729,12 @@ test("a truthy saved carry reference still selects the carried AI review evidenc
   }
 });
 
-for (const rate of [0, 1, "1"] as const) {
-  const sampled = Number(rate) === 1;
+for (const rate of [0, 1, "0", -0.5, 1.5, NaN] as const) {
+  const rateInvalid = typeof rate !== "number" || !(rate >= 0 && rate <= 1);
+  const sampled = rateInvalid || rate === 1;
   test(`v2 ai-tier writes a rule approval and samples at saved rate ${JSON.stringify(rate)}`, async () => {
     using f = fixture();
-    const { head } = await prepareAiTier(f, sampled ? 1 : undefined);
+    const { head } = await prepareAiTier(f, rateInvalid ? 0 : rate);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
@@ -5680,11 +5753,12 @@ for (const rate of [0, 1, "1"] as const) {
       goalAutoMergeRevision: f.store.goalAutoMerge(f.goalId).revision,
     });
     assert.ok(rule);
-    if (typeof rate === "string") {
+    if (rateInvalid) {
       f.store.workflowWrite((db, audit) =>
         audit.append("task.rule-approval", "task", f.taskId, {
           ...v2LatestReviewDecision(db, f.taskId)?.data,
-          sampleRate: rate,
+          // JSON.stringify(NaN) は null を保存する。
+          sampleRate: Number.isNaN(rate) ? null : rate,
         }),
       );
     }
@@ -5704,10 +5778,14 @@ for (const rate of [0, 1, "1"] as const) {
       f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
       { matched: true, prDescriptionEvidence: "legacy" },
     );
-    assert.partialDeepStrictEqual(
-      f.events().find(({ kind }) => kind === "task.auto-merge-sampled")?.data,
-      { sampled, rate },
-    );
+    const sampling = f
+      .events()
+      .find(({ kind }) => kind === "task.auto-merge-sampled")?.data;
+    assert.partialDeepStrictEqual(sampling, {
+      sampled,
+      ...(rateInvalid ? { rateInvalid: true } : { rate }),
+    });
+    if (rateInvalid) assert.ok(!Object.hasOwn(sampling as object, "rate"));
     const sample = projectInbox({ store: f.store, target: "test" }).find(
       ({ kind }) => kind === "task-v2-auto-merge-sample",
     );

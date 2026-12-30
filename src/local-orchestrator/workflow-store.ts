@@ -31,6 +31,7 @@ import {
 import {
   approvalText,
   parseCheckApprovalBinding,
+  readableCheckDefinitionDiff,
   validCheckApprovalBinding,
   type CheckApprovalBinding,
   type pinnedCheckConfiguration,
@@ -2102,21 +2103,67 @@ export function v2AdvisoryChecks(
 export function v2CheckApprovalRequest(
   db: Connection,
   state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
-): Partial<Record<keyof V2CheckApprovalRequest, unknown>> | null {
+):
+  | (Partial<Record<keyof V2CheckApprovalRequest, unknown>> & {
+      evidenceUnreadable?: true;
+    })
+  | null {
+  if (state.holdReason !== "check-approval-required") return null;
   const request = storedV2CheckApprovalRequest(db, state);
-  // Older evidence could contain a patch for only the displayed subset of paths.
-  return request?.inputsOmitted
-    ? { ...request, inputPatch: null, inputPatchOmitted: true }
-    : request;
+  const inputs = readV2CheckApprovalInputs(request);
+  return inputs
+    ? { ...request, ...inputs }
+    : { revision: state.revision, evidenceUnreadable: true };
 }
 
 export function storedV2CheckApprovalRequest(
   db: Connection,
   state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
 ) {
-  return state.holdReason === "check-approval-required"
-    ? v2CheckEvidence(db, state, "approval")
-    : null;
+  if (state.holdReason !== "check-approval-required") return null;
+  try {
+    return v2CheckEvidence(db, state, "approval");
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+export function readV2CheckApprovalInputs(
+  request: ReturnType<typeof storedV2CheckApprovalRequest>,
+) {
+  if (!request) return null;
+  const {
+    inputPatch,
+    inputsChanged,
+    definitionDiff,
+    definitionDiffOmitted = false,
+    inputPatchOmitted = false,
+    inputsOmitted = 0,
+  } = request;
+  if (
+    (inputPatch !== null && typeof inputPatch !== "string") ||
+    !storedStrings(inputsChanged) ||
+    typeof inputPatchOmitted !== "boolean" ||
+    typeof inputsOmitted !== "number" ||
+    !Number.isSafeInteger(inputsOmitted) ||
+    inputsOmitted < 0 ||
+    (inputPatchOmitted && inputPatch !== null) ||
+    (inputPatch === null &&
+      (inputsChanged.length > 0 || inputsOmitted > 0) &&
+      !inputPatchOmitted) ||
+    !readableCheckDefinitionDiff(definitionDiff) ||
+    typeof definitionDiffOmitted !== "boolean" ||
+    (definitionDiffOmitted && definitionDiff !== null)
+  )
+    return null;
+  // 古い記録では、一部のパスだけのパッチを保存していた。
+  return {
+    inputsChanged,
+    inputsOmitted,
+    inputPatch: inputsOmitted ? null : inputPatch,
+    inputPatchOmitted: inputPatchOmitted || inputsOmitted > 0,
+  };
 }
 
 function modelCheckApprovalAnchor(
@@ -2354,6 +2401,20 @@ type RecordedReviewDecision = Partial<
   >
 >;
 
+/** undefined は旧記録で参照なし、null は不正な参照。 */
+export function readV2ApprovalReviewRun(value: unknown) {
+  if (value === undefined) return undefined;
+  const run = approvalText(value);
+  return run?.trim() ? run : null;
+}
+
+export function readV2CarriedFrom(value: unknown) {
+  const reference = approvalText(value);
+  return reference && makeMergeApprovalId(reference).ok && reference.trim()
+    ? reference
+    : undefined;
+}
+
 function latestReviewDecisionRow(db: Connection, taskId: string) {
   return db
     .query<{
@@ -2443,7 +2504,7 @@ export function v2MergeApproval(
               answerer,
               rule: approvalText(savedAnswerer?.rule) ?? "",
               approvalId: approval.id,
-              aiReviewRunId: approvalText(data.aiReviewRunId) ?? "",
+              aiReviewRunId: readV2ApprovalReviewRun(data.aiReviewRunId) ?? "",
               ...(approvedRevision !== undefined && {
                 goalRevision: approvedRevision,
               }),
@@ -2598,9 +2659,17 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
     !validMergeApprovalTuple(modelMergeTuple(approval.data))
   )
     return null;
-  if (approval.kind === "rule") return { ...approval, kind: "rule" as const };
-  const { action, origin, humanReasons } = approval.data;
-  const answerer = storedObject(approval.data.answerer);
+  const { action, origin, humanReasons, patchId } = approval.data;
+  const aiReviewRunId = readV2ApprovalReviewRun(approval.data.aiReviewRunId);
+  if (
+    aiReviewRunId === null ||
+    (patchId !== undefined && typeof patchId !== "string")
+  )
+    return null;
+  const data = { ...approval.data, aiReviewRunId, patchId };
+  if (approval.kind === "rule")
+    return { ...approval, kind: "rule" as const, data };
+  const answerer = storedObject(data.answerer);
   return humanReviewApprovalRecorded(
     approvalText(action) ?? "",
     approvalText(answerer?.kind) ?? "",
@@ -2609,7 +2678,7 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
     ? {
         ...approval,
         kind: "human" as const,
-        data: { ...approval.data, humanReasons },
+        data: { ...data, humanReasons },
       }
     : null;
 }
@@ -2685,9 +2754,12 @@ export function v2HumanMergeAuthorization(
     );
   if (!row) return null;
   const { method, origin } = row;
+  const carriedFrom =
+    row.carriedFrom === null ? null : readV2CarriedFrom(row.carriedFrom);
   return isTaskMergeMethod(method) &&
-    (origin === "cli" || origin === "operator-ui")
-    ? { ...row, method, origin }
+    (origin === "cli" || origin === "operator-ui") &&
+    carriedFrom !== undefined
+    ? { ...row, method, origin, carriedFrom }
     : null;
 }
 

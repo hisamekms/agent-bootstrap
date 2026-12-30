@@ -7320,6 +7320,117 @@ test("human approval audit identifies omitted input patches and definition diffs
   });
 });
 
+for (const previouslyApproved of [false, true]) {
+  test(`resuming unreadable Check evidence requires a fresh approval (previous approval: ${previouslyApproved})`, async () => {
+    using repo = checkRepository("input");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async runCheck() {
+        return checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    const request = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    if (previouslyApproved) {
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        f.stage().revision,
+        "approve-checks",
+        "cli",
+      );
+      // 同じ候補と設定に対する新しい要求が、古い承認に優先する。
+      const renewed = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "check",
+        reason: "check-approval-required",
+        holdReason: "check-approval-required",
+      })!;
+      f.store.workflowWrite((db, audit) => {
+        const evidence = { ...request, revision: renewed.revision };
+        audit.append(
+          "task.check-approval-required",
+          "task",
+          f.taskId,
+          evidence,
+        );
+        saveV2CheckEvidence(
+          db,
+          f.taskId,
+          renewed.revision,
+          "approval",
+          evidence,
+        );
+      });
+    }
+    const damaged = f.stage();
+    f.store.workflowWrite((db) =>
+      db
+        .query(
+          "UPDATE v2_check_evidence SET data = json_set(data, '$.inputPatch', 7) WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+        )
+        .run(f.taskId, damaged.revision),
+    );
+
+    const resumed = f.store.resumeV2Task(f.taskId, damaged.revision, "cli");
+    assert.partialDeepStrictEqual(resumed, {
+      stage: "check",
+      holdReason: null,
+    });
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.ok(f.stage().revision > damaged.revision);
+    assert.deepEqual(recordedChecks(f), []);
+    const fresh = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.equal(fresh.inputPatch, request.inputPatch);
+    assert.match(String(fresh.inputPatch), /\+echo changed/);
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      f.stage().revision,
+      "approve-checks",
+      "cli",
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+    assert.equal(recordedChecks(f).length, 1);
+  });
+}
+
+test("resuming a Check approval hold at another stage is refused", async () => {
+  using repo = checkRepository("input");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "check-approval-required");
+  const approvedRevision = f.stage().revision;
+  f.store.workflowWrite((db) => {
+    db.query(
+      "UPDATE task_stages SET stage = 'ai-review', revision = revision + 1 WHERE task_id = ?",
+    ).run(f.taskId);
+    db.query(
+      "UPDATE v2_check_evidence SET revision = revision + 1 WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+    ).run(f.taskId, approvedRevision);
+  });
+  const held = f.stage();
+  assert.throws(() => f.store.resumeV2Task(f.taskId, held.revision, "cli"), {
+    code: "invalid-transition",
+  });
+  await conductor.tick();
+  assert.deepEqual(f.stage(), held);
+  assert.ok(!f.calls.includes("review"));
+  assert.deepEqual(recordedChecks(f), []);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.hold-command-rejected").at(-1),
+    { revision: held.revision, request: { route: "resume" } },
+  );
+});
+
 test("review-rule drift before AI review reruns gates even without CheckApproval", async () => {
   using repo = checkRepository();
   const checks = parseChecksConfig({ definitions: [vmGate] }, "local");

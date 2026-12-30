@@ -28,6 +28,11 @@ test(
     // 保存データの不整合を止める差だけを許容する。Task の状態と監査は
     // 個々のケースで旧実装と新実装の両方について検証する。
     assert.deepEqual(differences, [
+      "resume matrix: plan / check-approval-required",
+      "resume matrix: implement / check-approval-required",
+      "resume matrix: ai-review / check-approval-required",
+      "resume matrix: human-review / check-approval-required",
+      "resume matrix: merge-queue / check-approval-required",
       "corrupt: automatic restart with credential-leak",
       "corrupt: Planner scope replacement from Check",
     ]);

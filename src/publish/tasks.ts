@@ -2627,6 +2627,7 @@ export class TaskPublisher {
       digest: reviewed,
       humanApproved,
       reviewedObservedContent,
+      invalidRunReference,
     } = await reviewedPrDescription(store, this.#o.directory, state, approval);
     // Read the text again after preparing the local evidence and checking GitHub's
     // enforcement. The merge API can only enforce the head on its side.
@@ -2652,7 +2653,11 @@ export class TaskPublisher {
     pr = observed;
     const match = this.#prContentMatch(state, pr, expected.digest);
     const observedText =
-      match.kind === "operator-edit" || match.kind === "prior-review"
+      match.kind === "operator-edit" ||
+      match.kind === "prior-review" ||
+      (invalidRunReference &&
+        match.kind === "reviewed" &&
+        pr.contentDigest !== expected.digest)
         ? await this.#screenObservedPr(pr)
         : undefined;
     // A pass on the observed text attests only to that text. If the PR was
@@ -2661,9 +2666,10 @@ export class TaskPublisher {
       reviewedObservedContent &&
       (match.kind === "expected" || match.kind === "host-published");
     const descriptionUnreviewed =
-      match.kind !== "reviewed" &&
-      (restoredHostText ||
-        (reviewed !== undefined && reviewed !== expected.descriptionDigest));
+      invalidRunReference ||
+      (match.kind !== "reviewed" &&
+        (restoredHostText ||
+          (reviewed !== undefined && reviewed !== expected.descriptionDigest)));
     const mergeText = match.kind === "reviewed" ? match.text : expected;
     if (match.kind === "reviewed")
       await this.#screenObservedPr({
@@ -2695,7 +2701,7 @@ export class TaskPublisher {
       expectedPrDescriptionDigest: expected.descriptionDigest,
       reviewedPrDescriptionDigest: reviewed ?? null,
       prDescriptionEvidence:
-        match.kind === "reviewed"
+        match.kind === "reviewed" && !invalidRunReference
           ? "reviewed-content"
           : prDescriptionEvidence(reviewed, humanApproved),
     };
@@ -2971,17 +2977,21 @@ export class TaskPublisher {
         (result || detail === "merge-commit-unavailable") &&
         this.#approval(state, pr);
       if (approval && approval.kind === "rule") {
-        const rate = approval.data.sampleRate ?? 0;
+        const rate =
+          approval.data.sampleRate === undefined ? 0 : approval.data.sampleRate;
+        const rateInvalid =
+          typeof rate !== "number" || !(rate >= 0 && rate <= 1);
         const sampled =
-          !!pr.mergeCommit &&
-          createHash("sha256")
-            .update(state.taskId + pr.mergeCommit)
-            .digest()[0]! /
-            256 <
-            Number(rate);
+          rateInvalid ||
+          (!!pr.mergeCommit &&
+            createHash("sha256")
+              .update(state.taskId + pr.mergeCommit)
+              .digest()[0]! /
+              256 <
+              rate);
         audit.append("task.auto-merge-sampled", "task", state.taskId, {
           sampled,
-          rate,
+          ...(rateInvalid ? { rateInvalid: true } : { rate }),
           number: pr.number,
           prUrl: pr.url,
           mergeCommit: pr.mergeCommit ?? null,

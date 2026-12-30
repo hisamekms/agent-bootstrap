@@ -1895,6 +1895,11 @@ for (const { label, fields, malformedDisplay, omitted } of [
     fields: { inputsChanged: ["docs/guide.md", 7] },
     malformedDisplay: true,
   },
+  {
+    label: "unreadable definition diff",
+    fields: { definitionDiff: { before: "unreadable", after: null } },
+    malformedDisplay: true,
+  },
   { label: "valid evidence", fields: {} },
 ]) {
   test(`CLI confirms and audits Check hold actions with ${label}`, async () => {
@@ -1929,8 +1934,6 @@ for (const { label, fields, malformedDisplay, omitted } of [
     store.configureWorkflow("v2");
     const brokenAnchor = "base" in fields || "head" in fields;
 
-    // main confirms all five operations. Invalid anchors prevent Check decisions.
-    // main と違う。決定 2026-12-23 による。壊れた差分は承認時に監査して拒否する。
     for (const [action, code, rejected] of [
       ["withdraw", 0, false],
       ["resume", 0, false],
@@ -1940,7 +1943,7 @@ for (const { label, fields, malformedDisplay, omitted } of [
         Boolean(brokenAnchor || malformedDisplay),
       ],
       ["reject-checks", brokenAnchor ? 1 : 0, false],
-      ["approve", 1, Boolean(malformedDisplay)],
+      ["approve", 1, false],
     ] as const) {
       const proposal = store.proposeGoal(
         { ...goal, title: `Check hold for ${action}` },
@@ -1970,8 +1973,9 @@ for (const { label, fields, malformedDisplay, omitted } of [
             reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
             inputPatchOmitted: omitted ?? false,
             definitionDiffOmitted: omitted ?? false,
-            inputPatch: null,
+            inputPatch: omitted ? null : "fixture diff",
             inputsChanged: ["docs/guide.md"],
+            definitionDiff: null,
           },
           fields,
         );
@@ -2001,6 +2005,8 @@ for (const { label, fields, malformedDisplay, omitted } of [
       assert.equal(result.code, code, `${action}: ${result.stderr}`);
       assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
       if (code) assert.match(result.stderr, /invalid-transition/);
+      if (malformedDisplay)
+        assert.match(result.stdout, /Check approval evidence is unreadable/);
       if (omitted) {
         assert.match(
           result.stdout,

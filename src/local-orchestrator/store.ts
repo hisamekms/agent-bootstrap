@@ -223,6 +223,8 @@ import {
   v2CheckGateEvidence,
   v2CheckApprovalRequest,
   storedV2CheckApprovalRequest,
+  readV2CheckApprovalInputs,
+  readV2ApprovalReviewRun,
   type V2Task,
   v2HeldMerge,
   v2LegacyVerificationReviewRules,
@@ -249,7 +251,7 @@ import {
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
-import { storedObject, storedStrings } from "./stored-json.ts";
+import { storedObject } from "./stored-json.ts";
 import {
   isRecoverableHold,
   REVIEW_CONCERN_RECOVERY_MS,
@@ -3745,10 +3747,11 @@ export class OrchestratorStore {
   }
 
   v2ReviewRun(db: Connection, state: V2Task) {
-    return db
-      .query<{ run: string }>(
+    const pass = db
+      .query<{ run: unknown }>(
         `SELECT json_extract(data, '$.run') AS run
-      FROM events WHERE subject_id = ? AND kind = 'task.ai-review-passed'
+      FROM events WHERE subject_id = ? AND subject_kind = 'task'
+        AND kind = 'task.ai-review-passed'
         AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
         AND json_extract(data, '$.journalAttempt') = ? ORDER BY rowid DESC LIMIT 1`,
       )
@@ -3757,7 +3760,8 @@ export class OrchestratorStore {
         state.candidateCommit,
         state.baseMainCommit,
         state.journalAttempt,
-      )?.run;
+      );
+    return readV2ApprovalReviewRun(pass?.run) ?? undefined;
   }
 
   #v2ApprovalVoided(db: Connection, state: V2Task) {
@@ -3926,13 +3930,13 @@ export class OrchestratorStore {
     const source = v2RebaseApprovalSource(db, state);
     if (source?.kind !== "rule") return null;
     const { data } = source;
+    const { aiReviewRunId, patchId } = data;
     const answerer = storedObject(data.answerer);
-    const aiReviewRunId = approvalText(data.aiReviewRunId);
     return carriesRuleMergeApproval(
       approvalText(answerer?.kind) ?? "",
       approvalText(answerer?.rule) ?? "",
       Boolean(aiReviewRunId),
-      approvalText(data.patchId),
+      patchId,
       state.patchId ?? undefined,
       approvalText(data.checkVersion),
       state.checkDigest ?? undefined,
@@ -3945,7 +3949,7 @@ export class OrchestratorStore {
       Boolean(versions.pinnedChecks),
       versions.humanPathPolicyUnavailable,
       v2ChecksCurrent(db, state, versions),
-    ) && aiReviewRunId !== undefined
+    ) && aiReviewRunId
       ? { ...source, data: { ...data, aiReviewRunId } }
       : null;
   }
@@ -4875,20 +4879,25 @@ ${text}`,
         v2UnresolvedMergeIntents(db, state.taskId).length > 0;
       const decidingChecks =
         action === "approve-checks" || action === "reject-checks";
-      const approving = action === "approve-checks" || action === "approve";
-      const checkApproval =
-        decidingChecks || approving
-          ? storedV2CheckApprovalRequest(db, state)
+      const checkApproval = decidingChecks
+        ? storedV2CheckApprovalRequest(db, state)
+        : null;
+      const checkInputs =
+        action === "approve-checks"
+          ? readV2CheckApprovalInputs(checkApproval)
           : null;
       if (
-        approving &&
-        checkApproval &&
-        ((checkApproval.inputPatch !== null &&
-          typeof checkApproval.inputPatch !== "string") ||
-          (checkApproval.inputsChanged !== undefined &&
-            !storedStrings(checkApproval.inputsChanged)))
+        action === "approve-checks" &&
+        state.holdReason === "check-approval-required" &&
+        !checkInputs
       )
         throw new OperatorApprovalRejected(state);
+      if (
+        action === "resume" &&
+        state.holdReason === "check-approval-required" &&
+        state.stage !== "check"
+      )
+        throw new OperatorTaskFlowRejected(state);
       const checkBinding = parseCheckApprovalBinding(checkApproval);
       const checkConfiguration = this.#v2CheckConfiguration;
       const checkRequestMatches = v2TaskCheckRequestMatches(
@@ -4987,10 +4996,8 @@ ${text}`,
               checkDefinitionVersion: checkApproval.checkDefinitionVersion,
               reviewRuleVersion: checkApproval.reviewRuleVersion,
             },
-            ...(action === "approve-checks" &&
-              Boolean(
-                checkApproval.inputPatchOmitted || checkApproval.inputsOmitted,
-              ) && {
+            ...(checkInputs &&
+              !checkInputs.inputPatch && {
                 inputPatchDisplayed: false,
               }),
             ...(action === "approve-checks" &&

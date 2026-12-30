@@ -720,6 +720,10 @@ async function execute(
         await checkWorkplaceText(scan, JSON.stringify(preview));
         writeJson(io, preview, false);
       } else if (checkApproval) {
+        if (!io.json && checkApproval.evidenceUnreadable)
+          io.stdout.write(
+            "The stored Check approval evidence is unreadable.\n",
+          );
         const { inputPatch, ...evidence } = checkApproval;
         const preview = { action, ...state };
         await scan?.(JSON.stringify(preview));

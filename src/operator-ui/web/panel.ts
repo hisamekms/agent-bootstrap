@@ -3603,34 +3603,38 @@ export function createInboxPanel(
             workflow.checkApproval,
             workflow.revision,
           );
-          if (check.rebaseComparison)
-            summary.append(
-              textElement(
-                "p",
-                checkApprovalLapseReason(check.rebaseComparison) ?? "",
-              ),
-            );
-          if (check.inputsChanged.length)
-            summary.append(
-              facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
-            );
           full.replaceChildren(...checkDefinitionEvidence(check));
-          if (check.inputsChanged.length)
-            l1.append(
-              group(
-                "div",
-                "stack",
-                decisionScope(check.inputsChanged.map(escapeTerminalControls)),
-              ),
-            );
-          if (check.definitionDiffOmitted || check.inputPatchOmitted)
-            l1.append(
-              textElement(
-                "p",
-                "差分の一部を省略しています。根拠から確認してください。",
-                "warning",
-              ),
-            );
+          if (!check.evidenceUnreadable) {
+            if (check.rebaseComparison)
+              summary.append(
+                textElement(
+                  "p",
+                  checkApprovalLapseReason(check.rebaseComparison) ?? "",
+                ),
+              );
+            if (check.inputsChanged.length) {
+              summary.append(
+                facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
+              );
+              l1.append(
+                group(
+                  "div",
+                  "stack",
+                  decisionScope(
+                    check.inputsChanged.map(escapeTerminalControls),
+                  ),
+                ),
+              );
+            }
+            if (check.definitionDiffOmitted || check.inputPatchOmitted)
+              l1.append(
+                textElement(
+                  "p",
+                  "差分の一部を省略しています。根拠から確認してください。",
+                  "warning",
+                ),
+              );
+          }
           yesNo(
             "変更を承認",
             "承認しない…",
@@ -3654,6 +3658,7 @@ export function createInboxPanel(
                   await draftDestination(question, value),
                 );
               }),
+            check.evidenceUnreadable ? checkApprovalUnreadable : undefined,
           );
         } else if (
           workflow.holdReason === "host-check-required" &&
@@ -9577,22 +9582,26 @@ export function taskWorkflowControls(
     ["approve-checks", "検査の変更を承認"],
     ["reject-checks", "検査の変更を差し戻す"],
   ] as const;
-  const buttons = choices.map(([choice, label]) =>
-    action(label, `${choice}:${task.id}`, () => {
-      buttons.forEach((button) => (button.disabled = true));
-      void channel
-        .request("task.review", {
-          id: task.id,
-          revision: request.revision,
-          action: choice,
-        })
-        .then(refresh, (error: unknown) => {
-          feedback.textContent =
-            error instanceof Error ? error.message : "操作に失敗しました";
-          buttons.forEach((button) => (button.disabled = false));
-        });
-    }),
-  );
+  const buttons = choices
+    .filter(
+      ([choice]) => !request.evidenceUnreadable || choice === "reject-checks",
+    )
+    .map(([choice, label]) =>
+      action(label, `${choice}:${task.id}`, () => {
+        buttons.forEach((button) => (button.disabled = true));
+        void channel
+          .request("task.review", {
+            id: task.id,
+            revision: request.revision,
+            action: choice,
+          })
+          .then(refresh, (error: unknown) => {
+            feedback.textContent =
+              error instanceof Error ? error.message : "操作に失敗しました";
+            buttons.forEach((button) => (button.disabled = false));
+          });
+      }),
+    );
   return group(
     "section",
     "card stack",
@@ -9661,24 +9670,36 @@ function checkApprovalRebaseEvidence(
   ];
 }
 
+const checkApprovalUnreadable = "保存された検査の承認証拠を読めません。";
+
 function checkApprovalDisplay(
   request: NonNullable<NonNullable<TaskDetail["workflow"]>["checkApproval"]>,
   revision: number,
 ) {
+  const displayedRevision =
+    typeof request.revision === "number" ? request.revision : revision;
+  const definitionDiff = storedObject(request.definitionDiff);
+  if (
+    request.evidenceUnreadable ||
+    !storedStrings(request.inputsChanged) ||
+    (request.inputPatch !== null && typeof request.inputPatch !== "string") ||
+    (request.definitionDiff !== null &&
+      (!definitionDiff ||
+        !Object.hasOwn(definitionDiff, "before") ||
+        !Object.hasOwn(definitionDiff, "after")))
+  )
+    return { evidenceUnreadable: true as const, revision: displayedRevision };
   const comparison = storedObject(request.rebaseComparison);
   return {
+    evidenceUnreadable: false as const,
     base: typeof request.base === "string" ? request.base : "",
     head: typeof request.head === "string" ? request.head : "",
-    revision:
-      typeof request.revision === "number" ? request.revision : revision,
-    definitionDiff: storedObject(request.definitionDiff),
+    revision: displayedRevision,
+    definitionDiff,
     definitionDiffOmitted: request.definitionDiffOmitted,
-    inputsChanged: storedStrings(request.inputsChanged)
-      ? request.inputsChanged
-      : [],
+    inputsChanged: request.inputsChanged,
     inputsOmitted: request.inputsOmitted,
-    inputPatch:
-      typeof request.inputPatch === "string" ? request.inputPatch : null,
+    inputPatch: request.inputPatch,
     inputPatchOmitted: request.inputPatchOmitted,
     rebaseComparison: comparison && {
       reason: comparison.reason,
@@ -9698,6 +9719,8 @@ function checkApprovalDisplay(
 function checkDefinitionEvidence(
   request: ReturnType<typeof checkApprovalDisplay>,
 ) {
+  if (request.evidenceUnreadable)
+    return [textElement("p", checkApprovalUnreadable, "warning")];
   const displayDiff = (text: string) =>
     text.split("\n").map(escapeTerminalControls).join("\n");
   return [

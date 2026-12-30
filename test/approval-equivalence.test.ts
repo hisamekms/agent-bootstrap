@@ -1069,6 +1069,8 @@ test("approval rejection: a human approval damaged after rebase cannot be reboun
     [{}, true],
     [{ humanReasons: "human-review-paths" }, false],
     [{ humanReasons: ["human-review-paths", 1] }, false],
+    [{ aiReviewRunId: 7 }, false],
+    [{ patchId: 7 }, false],
     [{ origin: "concierge" }, false],
     [{ answerer: { kind: "rule" } }, false],
     [{ head: null }, false],
