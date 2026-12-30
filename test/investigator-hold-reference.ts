@@ -32,7 +32,8 @@ preloadStoreHoldSource(
           'import { v2Diagnosis } from "./investigator-store.ts";\n' +
           'import { v2RecoverySnapshot } from "./workflow-store.ts";\n' +
           'import { MAX_TASK_REPAIRS, repairActionLimits, repairableStages as retryableStages } from "../../test/fixtures/repair-limits-4ec3385e/repair-store.ts";\n' +
-          'import { repairAttempts } from "./repair-store.ts";\n'
+          'import { repairAttempts } from "./repair-store.ts";\n' +
+          'const hostRetryReasons = new Set(["check-retry", "goal-note-scan-retry", "host-recovery-resumed", "recovery-resumed"]);\n'
         : "";
     return (
       legacyImports +
