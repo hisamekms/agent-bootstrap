@@ -21,6 +21,8 @@ type Mutation = {
   before: string;
   after: string;
   pattern?: string;
+  additional?: { path: string; before: string; after: string }[];
+  expectPass?: true;
 };
 
 const routingTests = "^investigator routing (?!target selection|SQL:)";
@@ -28,6 +30,10 @@ const targetTests = "^investigator routing (target selection|SQL:)";
 const sqlTests = "^investigator routing SQL:";
 
 const generated = readFileSync(model, "utf8");
+const targetRecordFunction = generated.match(
+  /^export function investigatorTargetRecordDecision\([^\n]*\n    return [^\n]*\n}/m,
+)?.[0];
+assert.ok(targetRecordFunction);
 const emptyClassification = generated.match(
   /\(\((\$\d+)\.classification != null\) && \(\1\.classification === ''\)\)/,
 )?.[0];
@@ -152,7 +158,16 @@ const wiring: Mutation[] = [
     path: runtime,
     before: "replacedTaskDiagnosis === null,",
     after: "false,",
-    pattern: targetTests,
+    pattern:
+      "^investigator routing target selection: model drift rejects one Task",
+    additional: [
+      {
+        path: runtime,
+        before:
+          "replacedTaskDiagnosis === null ||\n          snapshot === null",
+        after: "snapshot === null",
+      },
+    ],
   },
   {
     label: "診断後の回復記録の拒否を無視する",
@@ -491,7 +506,7 @@ function targetRule(
   };
 }
 
-const targetRules = [
+const targetRules: Mutation[] = [
   ...[
     "replan-retry-limit",
     "repeated-scope-request",
@@ -715,25 +730,38 @@ const targetRules = [
     "investigatorTargetRecordDecision",
     "(invalidRouting ||",
     "(false ||",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた置き換え元を受け入れる",
     "investigatorTargetRecordDecision",
     "|| invalidOrigin",
     "|| false",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた回復記録を受け入れる",
     "investigatorTargetRecordDecision",
     "|| invalidRecovery",
     "|| false",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた中断記録を受け入れる",
     "investigatorTargetRecordDecision",
     "(interrupted === 'Corrupt')",
     "false",
+    "^investigator routing target selection: record decision truth table",
   ),
+  {
+    label: "モデルが Accept を返すずれでも壊れた Task だけを拒否する",
+    path: model,
+    before: targetRecordFunction,
+    after: targetRecordFunction.replace(/return [^\n]+/, "return 'Accept';"),
+    pattern:
+      "^investigator routing target selection: model drift rejects one Task",
+    expectPass: true,
+  },
   targetRule(
     "正常な記録を振り分け拒否にする",
     "investigatorTargetRecordDecision",
@@ -746,6 +774,7 @@ const targetRules = [
     "reviewConcernCanExpire",
     "!(interrupted === 'Resumable')",
     "false",
+    "^investigator routing target selection: review concern expiry truth table",
   ),
 ];
 
@@ -799,39 +828,81 @@ if (import.meta.main) {
   const baseline = run();
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
-  for (const [index, mutation] of mutations.entries()) {
+  const notDetected: string[] = [];
+  const selected = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
+  const entries =
+    selected === undefined
+      ? mutations.entries()
+      : [[Number(selected), mutations[Number(selected)]!] as const][
+          Symbol.iterator
+        ]();
+  for (const [index, mutation] of entries) {
     const result = run(index);
-    const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(
-      result.stderr,
-    )?.[1];
+    const output = result.stdout + result.stderr;
+    if (mutation.expectPass) {
+      if (result.status === 0) {
+        detected++;
+        console.log("SAFE UNDER MODEL DRIFT " + mutation.label);
+      } else {
+        notDetected.push(mutation.label);
+        console.error(
+          "UNSAFE UNDER MODEL DRIFT " +
+            mutation.label +
+            "\n" +
+            result.stdout +
+            result.stderr,
+        );
+      }
+      continue;
+    }
+    const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(output)?.[1];
     if (
       result.status === 1 &&
       failed &&
-      !result.stderr.includes("Unhandled error between tests")
+      !output.includes("Unhandled error between tests")
     ) {
       detected++;
       console.log("FAILS AS EXPECTED " + mutation.label + " — " + failed);
     } else {
+      notDetected.push(mutation.label);
       console.error(
         "NOT DETECTED " + mutation.label + "\n" + result.stdout + result.stderr,
       );
     }
   }
   console.log(
-    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
+    `Detected ${detected}/${selected === undefined ? mutations.length : 1} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
   );
-  assert.equal(detected, mutations.length);
+  if (notDetected.length)
+    console.error("NOT DETECTED MUTATIONS: " + notDetected.join("、"));
+  assert.equal(
+    detected,
+    selected === undefined ? mutations.length : 1,
+    notDetected.join("、"),
+  );
 } else {
   const mutation =
     mutations[Number(process.env.AB_INVESTIGATOR_ROUTING_MUTATION)];
   assert.ok(mutation);
+  const edits = [mutation, ...(mutation.additional ?? [])];
+  const paths = [...new Set(edits.map(({ path }) => path))];
   preloadStoreHoldSource(
     "investigator-routing-mutation",
-    new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
+    new RegExp(
+      "/(?:" +
+        paths.map((path) => path.replaceAll(".", "\\.")).join("|") +
+        ")$",
+    ),
     (path) => {
-      const source = readFileSync(path, "utf8");
-      assert.equal(source.split(mutation.before).length, 2, mutation.label);
-      return source.replace(mutation.before, mutation.after);
+      return edits
+        .filter((edit) => path.endsWith(edit.path))
+        .reduce(
+          (source, edit) => {
+            assert.equal(source.split(edit.before).length, 2, mutation.label);
+            return source.replace(edit.before, edit.after);
+          },
+          readFileSync(path, "utf8"),
+        );
     },
   );
 }
