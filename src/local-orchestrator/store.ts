@@ -745,7 +745,7 @@ class OperatorTaskFlowRejected extends OrchestratorStoreError {
   }
 }
 
-class OperatorApprovalRejected extends OperatorTaskFlowRejected {
+export class OperatorApprovalRejected extends OperatorTaskFlowRejected {
   readonly reason: ApprovalRejectionReason | undefined;
 
   constructor(
@@ -4899,6 +4899,11 @@ ${text}`,
       const checkApproval = decidingChecks
         ? storedV2CheckApprovalRequest(db, state)
         : null;
+      const checkBinding = parseCheckApprovalBinding(checkApproval);
+      const validCheckBinding =
+        checkBinding !== null && validCheckApprovalBinding(checkBinding);
+      const savedConfigVersion = approvalText(checkApproval?.configVersion);
+      const bindingReadable = validCheckBinding && !!savedConfigVersion?.trim();
       const checkInputs =
         action === "approve-checks"
           ? readV2CheckApprovalInputs(checkApproval)
@@ -4908,14 +4913,16 @@ ${text}`,
         state.holdReason === "check-approval-required" &&
         !checkInputs
       )
-        throw new OperatorApprovalRejected(state, "evidence-unreadable");
+        throw new OperatorApprovalRejected(
+          state,
+          bindingReadable ? "evidence-unreadable" : "binding-unreadable",
+        );
       if (
         action === "resume" &&
         state.holdReason === "check-approval-required" &&
         state.stage !== "check"
       )
         throw new OperatorTaskFlowRejected(state);
-      const checkBinding = parseCheckApprovalBinding(checkApproval);
       const checkConfiguration = this.#v2CheckConfiguration;
       const checkRequestMatches = v2TaskCheckRequestMatches(
         state,
@@ -4932,11 +4939,11 @@ ${text}`,
       ) {
         try {
           checkConfigurationCurrent =
-            validCheckApprovalBinding(checkBinding) &&
+            validCheckBinding &&
             checkRequestConfigurationMatches(
               approvalText(checkApproval.reviewRuleVersion),
               this.#v2ReviewRulesVersion(),
-              approvalText(checkApproval.configVersion),
+              savedConfigVersion,
               pinnedCheckConfiguration(
                 checkConfiguration,
                 checkBinding.base,
@@ -4969,7 +4976,10 @@ ${text}`,
           state.holdReason === "check-approval-required" &&
           (!checkRequestMatches || !checkConfigurationCurrent)
         )
-          throw new OperatorApprovalRejected(state, "stale-display");
+          throw new OperatorApprovalRejected(
+            state,
+            bindingReadable ? "stale-display" : "binding-unreadable",
+          );
         throw new OrchestratorStoreError(decisionError);
       }
       if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
@@ -17752,7 +17762,7 @@ ${result.tail}`,
                    AND e.kind = 'task.hold-command-rejected'
                    AND json_extract(e.data, '$.revision') = CAST(ranked.version AS INTEGER)
                    AND json_extract(e.data, '$.request.route') = 'approve-checks'
-                   AND json_extract(e.data, '$.reason') IN ('evidence-unreadable', 'stale-display')
+                   AND json_extract(e.data, '$.reason') IN ('evidence-unreadable', 'binding-unreadable', 'stale-display')
                  ORDER BY e.rowid DESC LIMIT 1
                ) END AS approvalRejectionReason,
                CASE WHEN kind = 'task-v2-advisory-notice' THEN (

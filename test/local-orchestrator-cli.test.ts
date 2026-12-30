@@ -1900,6 +1900,7 @@ for (const { label, fields, malformedDisplay, omitted } of [
     fields: { definitionDiff: { before: "unreadable", after: null } },
     malformedDisplay: true,
   },
+  { label: "stale configuration", fields: { configVersion: "f".repeat(64) } },
   { label: "valid evidence", fields: {} },
 ]) {
   test(`CLI confirms and audits Check hold actions with ${label}`, async () => {
@@ -1933,15 +1934,18 @@ for (const { label, fields, malformedDisplay, omitted } of [
     store.configureNextTaskSource({ next: goalAcceptanceTask });
     store.configureWorkflow("v2");
     const brokenAnchor = "base" in fields || "head" in fields;
+    const rejection = brokenAnchor
+      ? "binding-unreadable"
+      : malformedDisplay
+        ? "evidence-unreadable"
+        : "configVersion" in fields
+          ? "stale-display"
+          : null;
 
     for (const [action, code, rejected] of [
       ["withdraw", 0, false],
       ["resume", 0, false],
-      [
-        "approve-checks",
-        brokenAnchor || malformedDisplay ? 1 : 0,
-        Boolean(brokenAnchor || malformedDisplay),
-      ],
+      ["approve-checks", rejection ? 1 : 0, Boolean(rejection)],
       ["reject-checks", brokenAnchor ? 1 : 0, false],
       ["approve", 1, false],
     ] as const) {
@@ -2052,10 +2056,14 @@ for (const { label, fields, malformedDisplay, omitted } of [
           revision: held.revision + 1,
         });
       } else if (rejected) {
+        assert.equal(
+          result.stderr.trimEnd().split("\n").at(-1),
+          `invalid-transition: ${rejection}`,
+        );
         assert.partialDeepStrictEqual(audit[0]?.data, {
           revision: held.revision,
           request: { actor: "operator", origin: "cli", route: action },
-          reason: malformedDisplay ? "evidence-unreadable" : "stale-display",
+          reason: rejection,
         });
       }
     }

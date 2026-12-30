@@ -673,6 +673,12 @@ function readInbox(
           next = `show ${taskId}`;
           break;
         }
+        if (row.approvalRejectionReason === "binding-unreadable") {
+          title = `${subject} · 検査の承認に必要な構成やコミットの情報を読めません`;
+          workplaceNext = "Task 詳細で保留理由と監査記録を確認してください。";
+          next = `show ${taskId}`;
+          break;
+        }
         if (row.approvalRejectionReason === "stale-display") {
           title = `${subject} · 表示した検査の承認情報が古くなりました`;
           workplaceNext = "Task 詳細で保留理由と監査記録を確認してください。";

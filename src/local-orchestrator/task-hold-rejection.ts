@@ -12,7 +12,8 @@ import {
 
 export const holdCommandRejected = "hold-command-rejected";
 
-export type ApprovalRejectionReason = "evidence-unreadable" | "stale-display";
+export type ApprovalRejectionReason =
+  "evidence-unreadable" | "binding-unreadable" | "stale-display";
 
 export type TaskHoldRejectionRequest =
   | {
