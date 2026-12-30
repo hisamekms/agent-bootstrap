@@ -117,6 +117,88 @@ const modelPredicates = [
 ];
 
 const wiring = [
+  ...[
+    ["to", "AND json_extract(approved.data, '$.to') = 'merge-queue'"],
+    [
+      "revision",
+      "AND json_extract(approved.data, '$.revision') = json_extract(approval.data, '$.revision') + 1",
+    ],
+    [
+      "base",
+      "AND json_extract(approved.data, '$.base') = json_extract(approval.data, '$.base')",
+    ],
+    [
+      "candidate",
+      "AND json_extract(approved.data, '$.candidate') = json_extract(approval.data, '$.head')",
+    ],
+    [
+      "prNumber",
+      "AND json_extract(approved.data, '$.prNumber') = json_extract(approval.data, '$.prNumber')",
+    ],
+    [
+      "attempt",
+      "AND json_extract(approved.data, '$.attempt') = json_extract(approval.data, '$.journalAttempt')",
+    ],
+    ["approved kind", "AND approved.kind = 'task.stage-changed'"],
+    ["approved after approval", "AND approved.rowid > approval.rowid"],
+    ["action", "AND json_extract(approval.data, '$.action') = 'approve'"],
+    [
+      "carried marker",
+      "AND json_type(approval.data, '$.answerer.carried') IS NULL",
+    ],
+    ["approval kind", "AND approval.kind = 'task.operator-action'"],
+  ].map(([name, condition]) => ({
+    label: `carry wait ignores ${name} binding`,
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: condition!,
+    after: "AND 1 = 1",
+    test: [
+      `carry invalidation binding rejects a mismatch in ${name}`,
+      "test/db-read-boundary.test.ts",
+    ],
+  })),
+  {
+    label: "carry wait accepts an approval with carriedFrom",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "AND json_type(approval.data, '$.carriedFrom') IS NULL",
+    after: "AND 1 = 1",
+    test: [
+      "unverified carry keeps human review after malformed reapproval: carriedFrom only",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "carry wait accepts an approval from another origin",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "AND json_extract(approval.data, '$.origin') IN ('cli', 'operator-ui')",
+    after: "AND 1 = 1",
+    test: [
+      "unverified carry keeps human review after malformed reapproval: different origin",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "carry wait accepts a non-human approval",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "AND json_extract(approval.data, '$.answerer.kind') = 'human'",
+    after: "AND 1 = 1",
+    test: [
+      "unverified carry keeps human review after malformed reapproval: non-human answerer",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "carry wait accepts an unpaired or mismatched stage change",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "ON approved.subject_id = approval.subject_id\n             AND approved.subject_kind = 'task' AND approved.kind = 'task.stage-changed'\n             AND approved.rowid > approval.rowid\n             AND json_extract(approved.data, '$.reason') = 'operator-approve'\n             AND json_extract(approved.data, '$.to') = 'merge-queue'\n             AND json_extract(approved.data, '$.revision') = json_extract(approval.data, '$.revision') + 1\n             AND json_extract(approved.data, '$.base') = json_extract(approval.data, '$.base')\n             AND json_extract(approved.data, '$.candidate') = json_extract(approval.data, '$.head')\n             AND json_extract(approved.data, '$.prNumber') = json_extract(approval.data, '$.prNumber')\n             AND json_extract(approved.data, '$.attempt') = json_extract(approval.data, '$.journalAttempt')",
+    after: "ON approved.subject_id = approval.subject_id",
+    test: [
+      "unverified carry keeps human review after malformed reapproval: unpaired stage change",
+      "test/task-publish.test.ts",
+    ],
+  },
   {
     label: "store approves unreadable Check evidence",
     path: "src/local-orchestrator/store.ts",
@@ -666,6 +748,9 @@ const testArgs = [
     "human merge authorization validates the saved carry reference",
     "human approval carry verifies its source",
     "Publisher waits for renewed human review after an unverified carry",
+    "unverified carry keeps human review after malformed reapproval",
+    "a matching human reapproval and stage change clears the carry review wait",
+    "Publisher replaces malformed saved review reasons with an array",
     "clean rebase preserves renewed human review",
     "a malformed saved AI review run",
   ].join("|"),

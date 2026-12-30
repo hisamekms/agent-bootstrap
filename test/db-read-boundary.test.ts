@@ -1212,6 +1212,83 @@ test("Review tier evidence preserves the fields of a malformed saved event", () 
   });
 });
 
+for (const broken of [
+  "to",
+  "revision",
+  "base",
+  "candidate",
+  "prNumber",
+  "attempt",
+  "approved kind",
+  "approved after approval",
+  "action",
+  "approval kind",
+  "carried marker",
+] as const) {
+  test(`carry invalidation binding rejects a mismatch in ${broken}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const current = store.knownV2Task(taskId)!;
+    const state = store.transitionV2Task(taskId, current.revision, {
+      stage: "human-review",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      prNumber: 17,
+      journalAttempt: 3,
+    });
+    assert.ok(state);
+    store.workflowWrite((db, audit) => {
+      audit.append("task.approval-invalidated", "task", taskId, {
+        reason: "carry-source-unverified",
+      });
+      const approval = {
+        action: broken === "action" ? "revise" : "approve",
+        revision: state.revision,
+        base: broken === "base" ? "f".repeat(40) : base,
+        head,
+        prNumber: broken === "prNumber" ? 18 : 17,
+        journalAttempt: broken === "attempt" ? 4 : 3,
+        answerer: {
+          kind: "human",
+          ...(broken === "carried marker" && { carried: true }),
+        },
+        origin: "operator-ui",
+      };
+      const appendStage = () =>
+        audit.append(
+          broken === "approved kind"
+            ? "task.operator-action"
+            : "task.stage-changed",
+          "task",
+          taskId,
+          {
+            reason: "operator-approve",
+            to: broken === "to" ? "human-review" : "merge-queue",
+            revision:
+              broken === "revision" ? state.revision + 2 : state.revision + 1,
+            base,
+            candidate: broken === "candidate" ? "e".repeat(40) : head,
+            prNumber: 17,
+            attempt: 3,
+          },
+        );
+      if (broken === "approved after approval") appendStage();
+      audit.append(
+        broken === "approval kind"
+          ? "task.rule-approval"
+          : "task.operator-action",
+        "task",
+        taskId,
+        approval,
+      );
+      if (broken !== "approved after approval") appendStage();
+      assert.equal(v2CarrySourceRequiresHumanReview(db, state), true);
+    });
+  });
+}
+
 test("the latest review decision keeps malformed ancillary fields for display and history", () => {
   using f = fixtureWithTasks();
   const { store, taskId } = f;

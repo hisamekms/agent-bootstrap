@@ -98,6 +98,7 @@ import {
   recordV2FailedMergePrecheck,
   saveV2CheckEvidence,
   v2BaseFenced,
+  v2CarrySourceRequiresHumanReview,
   v2CleanRebaseReruns,
   v2LatestReviewDecision,
   v2MergeApproval,
@@ -567,6 +568,7 @@ function fixture(sibling?: {
       recoveryDeadlineMs?: number,
       taskProvider = provider,
       recoveryBudget?: TaskRecoveryBudget,
+      onError?: (error: unknown) => void,
     ) => {
       configureVersions(activeStore);
       return new TaskPublisher({
@@ -578,6 +580,7 @@ function fixture(sibling?: {
         clock: () => now,
         ...(recoveryBudget && { recoveryBudget }),
         ...(recoveryDeadlineMs !== undefined && { recoveryDeadlineMs }),
+        ...(onError && { onError }),
         wakeConductor: () => {
           wakes++;
         },
@@ -4927,6 +4930,150 @@ test("merge approval rejects the automatic tier after a malformed invalidation",
   assert.deepEqual(f.mergeCalls, []);
 });
 
+const malformedReviewReasonShapes = [
+  ["null", null],
+  ["object", {}],
+  ["number", 7],
+  ["string", "xy"],
+  ["missing", undefined],
+] as const;
+
+for (const [shape, malformedReasons] of malformedReviewReasonShapes) {
+  for (const reapprovalPending of [false, true]) {
+    test(`malformed saved review reasons (${shape}, reapproval ${reapprovalPending ? "pending" : "not pending"}) fail closed`, async (t) => {
+      const started = performance.now();
+      using f = fixture();
+      await prepareAiTier(f);
+      goalSwitch(f, "squash");
+      const errors: unknown[] = [];
+      const publisher = f.publisher(
+        f.store,
+        f.git,
+        true,
+        undefined,
+        f.provider,
+        undefined,
+        (error) => errors.push(error),
+      );
+      await publisher.tick();
+      if (reapprovalPending)
+        f.store.workflowWrite((_db, audit) =>
+          audit.append("task.approval-invalidated", "task", f.taskId, {
+            reason: "carry-source-unverified",
+          }),
+        );
+      const priorTier = f
+        .events()
+        .findLast(({ kind }) => kind === "task.review-tier");
+      assert.ok(priorTier);
+      const damaged = { ...(priorTier.data as Record<string, unknown>) };
+      if (malformedReasons === undefined) delete damaged.reasons;
+      else damaged.reasons = malformedReasons;
+      f.store.workflowWrite((_db, audit) =>
+        audit.append("task.review-tier", "task", f.taskId, damaged),
+      );
+
+      await assert.doesNotReject(publisher.tick());
+      await publisher.tick();
+      assert.equal(f.stage().stage, "human-review");
+      assert.deepEqual(f.mergeCalls, []);
+      assert.ok(
+        Array.isArray(
+          f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.reasons,
+        ),
+      );
+      assert.equal(
+        errors.filter(
+          (error) =>
+            error instanceof Error &&
+            error.message === "Saved review tier reasons are malformed",
+        ).length,
+        1,
+      );
+      assert.equal(
+        f
+          .events()
+          .filter(
+            ({ kind, data }) =>
+              kind === "task.review-tier" &&
+              (data as Record<string, unknown>).malformedReasons === true,
+          ).length,
+        1,
+      );
+      t.diagnostic(`test body: ${(performance.now() - started).toFixed(0)}ms`);
+    });
+  }
+}
+
+test("a second malformed review tuple is normalized so later ticks do not keep advancing the Task", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const errors: unknown[] = [];
+  const publisher = f.publisher(
+    f.store,
+    f.git,
+    true,
+    undefined,
+    f.provider,
+    undefined,
+    (error) => errors.push(error),
+  );
+  await publisher.tick();
+  const initialTier = f
+    .events()
+    .findLast(({ kind }) => kind === "task.review-tier");
+  assert.ok(initialTier);
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...(initialTier.data as Record<string, unknown>),
+      reasons: "broken-first-tuple",
+    }),
+  );
+  await publisher.tick();
+
+  const secondHead = "f".repeat(40);
+  f.ready(main, secondHead, "e".repeat(64));
+  const current = f.stage();
+  const priorTier = f
+    .events()
+    .findLast(({ kind }) => kind === "task.review-tier");
+  assert.ok(priorTier);
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...(priorTier.data as Record<string, unknown>),
+      base: current.baseMainCommit,
+      head: current.candidateCommit,
+      journalAttempt: current.journalAttempt,
+      reasons: null,
+    }),
+  );
+  await publisher.tick();
+  assert.equal(f.stage().stage, "human-review");
+  const revisionAfterRepair = f.stage().revision;
+  await publisher.tick();
+  assert.equal(f.stage().revision, revisionAfterRepair);
+  assert.equal(
+    errors.filter(
+      (error) =>
+        error instanceof Error &&
+        error.message === "Saved review tier reasons are malformed",
+    ).length,
+    1,
+  );
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ kind, data }) =>
+          kind === "task.review-tier" &&
+          (data as Record<string, unknown>).malformedReasons === true,
+      ).length,
+    1,
+  );
+  assert.deepEqual(f.mergeCalls, []);
+});
+
 for (const trigger of [
   "ai-tier",
   "human",
@@ -6703,6 +6850,181 @@ function recordUnverifiedCarry(f: ReturnType<typeof fixture>) {
     }),
   );
 }
+
+for (const defect of [
+  "carriedFrom only",
+  "different origin",
+  "non-human answerer",
+  "unpaired stage change",
+] as const) {
+  test(`unverified carry keeps human review after malformed reapproval: ${defect}`, async () => {
+    using f = fixture();
+    f.ready();
+    goalSwitch(f, "squash");
+    f.provider.baseEnforcement = async () => "strict";
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.action("approve");
+    const state = f.stage();
+    const tuple = v2MergeTuple(
+      state,
+      f.store.v2MergeVersions(state).reviewRulesVersion,
+    );
+    f.store.workflowWrite((db) => {
+      const at = new Date().toISOString();
+      appendLegacyFixtureEvent(
+        db,
+        at,
+        "task.approval-invalidated",
+        "task",
+        f.taskId,
+        {
+          approvalId: "old-approval",
+          reason: "carry-source-unverified",
+          tuple,
+        },
+      );
+      appendLegacyFixtureEvent(
+        db,
+        at,
+        "task.operator-action",
+        "task",
+        f.taskId,
+        {
+          ...tuple,
+          action: "approve",
+          revision: state.revision,
+          origin: defect === "different origin" ? "other" : "operator-ui",
+          answerer: {
+            kind: defect === "non-human answerer" ? "rule" : "human",
+          },
+          ...(defect === "carriedFrom only" && { carriedFrom: "old-approval" }),
+        },
+      );
+      appendLegacyFixtureEvent(db, at, "task.stage-changed", "task", f.taskId, {
+        reason:
+          defect === "unpaired stage change"
+            ? "other-action"
+            : "operator-approve",
+        to: "merge-queue",
+        revision: state.revision + 1,
+        base: tuple.base,
+        candidate: tuple.head,
+        prNumber: tuple.prNumber,
+        attempt: tuple.journalAttempt,
+      });
+    });
+    assert.equal(
+      f.store.workflowRead((db) => v2CarrySourceRequiresHumanReview(db, state)),
+      true,
+    );
+    await publisher.tick();
+    await publisher.tick();
+    assert.equal(f.stage().stage, "human-review");
+    assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId)?.wait, {
+      reason: "carry-source-unverified",
+    });
+    assert.deepEqual(f.mergeCalls, []);
+  });
+}
+
+test("a matching human reapproval and stage change clears the carry review wait", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  const state = f.stage();
+  const sourceApproval = f
+    .events()
+    .find(({ kind }) => kind === "task.operator-action");
+  const sourceStage = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.stage-changed" &&
+        (data as { reason?: string }).reason === "operator-approve",
+    );
+  assert.ok(sourceApproval);
+  assert.ok(sourceStage);
+  const tuple = v2MergeTuple(
+    state,
+    f.store.v2MergeVersions(state).reviewRulesVersion,
+  );
+  f.store.workflowWrite((db) => {
+    const at = new Date().toISOString();
+    appendLegacyFixtureEvent(
+      db,
+      at,
+      "task.approval-invalidated",
+      "task",
+      f.taskId,
+      {
+        approvalId: "old-approval",
+        reason: "carry-source-unverified",
+        tuple,
+      },
+    );
+    appendLegacyFixtureEvent(
+      db,
+      at,
+      "task.operator-action",
+      "task",
+      f.taskId,
+      sourceApproval.data as Record<string, unknown>,
+    );
+    appendLegacyFixtureEvent(
+      db,
+      at,
+      "task.stage-changed",
+      "task",
+      f.taskId,
+      sourceStage.data as Record<string, unknown>,
+    );
+  });
+  const approvedState = f.stage();
+  assert.equal(
+    f.store.workflowRead((db) =>
+      v2CarrySourceRequiresHumanReview(db, approvedState),
+    ),
+    false,
+  );
+});
+
+test("Publisher replaces malformed saved review reasons with an array", async () => {
+  using f = fixture();
+  f.ready();
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  recordUnverifiedCarry(f);
+  await publisher.tick();
+  const previous = f
+    .events()
+    .filter(({ kind }) => kind === "task.review-tier")
+    .at(-1);
+  assert.ok(previous);
+  f.store.workflowWrite((db) =>
+    appendLegacyFixtureEvent(
+      db,
+      new Date().toISOString(),
+      "task.review-tier",
+      "task",
+      f.taskId,
+      {
+        ...(previous.data as Record<string, unknown>),
+        tier: "human",
+        reasons: "xy",
+      },
+    ),
+  );
+  await publisher.tick();
+  const reasons = f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.reasons;
+  assert.ok(Array.isArray(reasons));
+  assert.ok(reasons.includes("carry-source-unverified"));
+  assert.ok(reasons.includes("review-tier-reasons-invalid"));
+  assert.deepEqual(f.mergeCalls, []);
+});
 
 for (const [stage, action] of [
   ["merge-queue", "approve"],

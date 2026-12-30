@@ -1609,7 +1609,11 @@ include `ai-review-unavailable` for missing AI review evidence,
 configuration, `rule-approval-void` for a voided rule approval,
 `rebase-collision` when the Task has had a rebase collision, and
 `human-approval-not-carried` if a human-approved Task needs another review
-after rebasing even though it qualifies for the AI tier.
+after rebasing even though it qualifies for the AI tier. The
+`carry-source-unverified` reason means that the host cannot verify the source
+of a carried human approval and requires a new human review. The
+`review-tier-reasons-invalid` reason means that the host found malformed saved
+review reasons and requires a new human review.
 
 Automatic merges require GitHub's **Require branches to be up to date before
 merging** rule. With base enforcement absent or unverified, the host reports
@@ -1667,6 +1671,8 @@ is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
+When saved review reasons are malformed, the host records the damaged evidence,
+reports the error, and keeps the Task in human review.
 
 引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
 確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を

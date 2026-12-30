@@ -19,6 +19,7 @@ import {
   TASK_PR_BODY_LIMIT,
 } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
+import { reviewTierReasonsInvalid } from "../local-orchestrator/review-reasons.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -444,6 +445,7 @@ export class TaskPublisher {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #running = false;
   #wakeRequested = false;
+  readonly #reportedMalformedReviewReasons = new Set<string>();
   readonly #updateWaits = new Map<string, string>();
   #abortCleanup: (() => void) | undefined;
   readonly #wait = new Map<
@@ -1812,10 +1814,21 @@ export class TaskPublisher {
         };
       });
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
+    const malformedReasons = Boolean(
+      previous && !Array.isArray(previous.reasons),
+    );
+    if (
+      malformedReasons &&
+      !this.#reportedMalformedReviewReasons.has(state.taskId)
+    ) {
+      this.#reportedMalformedReviewReasons.add(state.taskId);
+      this.#o.onError?.(new Error("Saved review tier reasons are malformed"));
+    }
     if (
       previous?.tier === "human" &&
       !reviewReasonList(previous.reasons).includes("diff-unavailable") &&
-      !pending
+      !pending &&
+      !malformedReasons
     )
       return {
         versions,
@@ -1849,7 +1862,17 @@ export class TaskPublisher {
       carryRejected,
       run,
       repository,
-      tier,
+      tier: malformedReasons
+        ? {
+            ...tier,
+            tier: "human",
+            reasons: [
+              ...reviewReasonList(tier.reasons),
+              reviewTierReasonsInvalid,
+            ],
+          }
+        : tier,
+      malformedReasons,
       previous,
     };
   }
@@ -1907,6 +1930,19 @@ export class TaskPublisher {
       const currentSource = pending
         ? store.v2CarryApproval(db, state, current)
         : null;
+      const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
+      if (evaluation.malformedReasons) {
+        const malformedAuditExists = db
+          .query(
+            "SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.review-tier' AND json_extract(data, '$.malformedReasons') = 1 LIMIT 1",
+          )
+          .get(state.taskId);
+        audit.append("task.review-tier", "task", state.taskId, {
+          ...evidence,
+          ...(!malformedAuditExists && { malformedReasons: true }),
+        });
+      }
       if (
         pending &&
         (tier.tier !== "ai" ||
@@ -1918,12 +1954,20 @@ export class TaskPublisher {
           stage: "ai-review",
           reason: "carry-review-unavailable",
         });
-      const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (tier.tier === "ai" && (!run || !v2ChecksCurrent(db, state, current)))
         return null;
-      if (!previous || contentDigest(tier) !== contentDigest(previous))
-        audit.append("task.review-tier", "task", state.taskId, evidence);
+      if (
+        !evaluation.malformedReasons &&
+        (!previous || contentDigest(tier) !== contentDigest(previous))
+      )
+        audit.append("task.review-tier", "task", state.taskId, {
+          ...evidence,
+        });
+      if (evaluation.malformedReasons)
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: "human-review",
+          reason: reviewTierReasonsInvalid,
+        });
       if (tier.tier !== "ai" || !run) return null;
       if (currentSource) {
         audit.append("task.approval-carried", "task", state.taskId, {
