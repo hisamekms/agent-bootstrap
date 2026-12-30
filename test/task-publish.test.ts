@@ -38,7 +38,10 @@ import {
 } from "../src/integration-journal.ts";
 import assert from "node:assert/strict";
 import { validReviewTier } from "../src/operator-ui/web/protocol.ts";
-import { reviewTierReasonValues } from "../src/local-orchestrator/review-reasons.ts";
+import {
+  REVIEW_TIER_PATH_LIMIT,
+  reviewTierReasonValues,
+} from "../src/local-orchestrator/review-reasons.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -5013,7 +5016,7 @@ function assertMalformedReviewTierRepaired(
   );
 }
 
-test("15 unique review reasons and 32 paths do not trigger review tier repair", async () => {
+test(`${reviewTierReasonValues.length} unique review reasons and ${REVIEW_TIER_PATH_LIMIT} paths do not trigger review tier repair`, async () => {
   using f = fixture();
   await prepareAiTier(f);
   const publisher = f.publisher();
@@ -5022,29 +5025,16 @@ test("15 unique review reasons and 32 paths do not trigger review tier repair", 
     .events()
     .filter(({ kind }) => kind === "task.review-tier").length;
   damageSavedReviewTier(f, {
-    reasons: [
-      "project-human-only",
-      "goal-auto-merge-off",
-      "human-review-paths",
-      "repository-control-paths",
-      "protected-paths",
-      "check-approval",
-      "size-limit",
-      "diff-unavailable",
-      "rule-approval-void",
-      "rebase-collision",
-      "human-approval-not-carried",
-      "carry-source-unverified",
-      "review-tier-reasons-invalid",
-      "ai-review-unavailable",
-      "check-evidence-unavailable",
-    ],
-    paths: Array.from({ length: 32 }, (_, index) => `src/file-${index}.ts`),
+    reasons: [...reviewTierReasonValues],
+    paths: Array.from(
+      { length: REVIEW_TIER_PATH_LIMIT },
+      (_, index) => `src/file-${index}.ts`,
+    ),
   });
 
   const displayed = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
-  assert.equal(displayed?.reasons.length, 15);
-  assert.equal(displayed?.paths.length, 32);
+  assert.equal(displayed?.reasons.length, reviewTierReasonValues.length);
+  assert.equal(displayed?.paths.length, REVIEW_TIER_PATH_LIMIT);
   assert.ok(validReviewTier(displayed));
   await publisher.tick();
   const afterRepair = f
@@ -5099,12 +5089,17 @@ test("host writes a maximum review tier that the Workplace accepts", async () =>
       checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
     }),
   );
+  const allReasons = [...reviewTierReasonValues];
+  const maximumReasons = allReasons.filter(
+    (reason) => reason !== "review-tier-reasons-invalid",
+  );
   f.store.evaluateV2ReviewTier = async (_state, _gitDir, _versions, _run) => ({
     tier: "human",
-    reasons: reviewTierReasonValues.filter(
-      (reason) => reason !== "review-tier-reasons-invalid",
+    reasons: maximumReasons,
+    paths: Array.from(
+      { length: REVIEW_TIER_PATH_LIMIT },
+      (_, index) => `src/file-${index}.ts`,
     ),
-    paths: Array.from({ length: 32 }, (_, index) => `src/file-${index}.ts`),
     outsidePredicted: 0,
     outsidePredictedPaths: [],
   });
@@ -5117,12 +5112,13 @@ test("host writes a maximum review tier that the Workplace accepts", async () =>
       ({ kind, data }) =>
         kind === "task.review-tier" &&
         Array.isArray((data as Record<string, unknown>).reasons) &&
-        ((data as Record<string, unknown>).reasons as unknown[]).length === 15,
+        ((data as Record<string, unknown>).reasons as unknown[]).length ===
+          allReasons.length,
     );
   assert.ok(written);
   const data = written.data as Record<string, unknown>;
-  assert.equal((data.reasons as unknown[]).length, 15);
-  assert.equal((data.paths as unknown[]).length, 32);
+  assert.equal((data.reasons as unknown[]).length, allReasons.length);
+  assert.equal((data.paths as unknown[]).length, REVIEW_TIER_PATH_LIMIT);
   assert.ok(
     validReviewTier({
       tier: data.tier,
@@ -5136,8 +5132,8 @@ test("host writes a maximum review tier that the Workplace accepts", async () =>
     v2ReviewTierEvidence(db, current, currentVersions),
   );
   assert.equal(saved?.malformed, false);
-  assert.equal(saved?.review.reasons.length, 15);
-  assert.equal(saved?.review.paths.length, 32);
+  assert.equal(saved?.review.reasons.length, allReasons.length);
+  assert.equal(saved?.review.paths.length, REVIEW_TIER_PATH_LIMIT);
   const eventCount = f
     .events()
     .filter(({ kind }) => kind === "task.review-tier").length;
@@ -5146,6 +5142,82 @@ test("host writes a maximum review tier that the Workplace accepts", async () =>
     f.events().filter(({ kind }) => kind === "task.review-tier").length,
     eventCount,
   );
+});
+
+test("host writes evaluated review reasons without duplicates", async () => {
+  using f = fixture();
+  const repo = gitCheckout(f.root);
+  repo.write("guide", "old\n");
+  const base = repo.commit("docs: initialize");
+  repo.write("guide", "new\n");
+  repo.write(".envrc", "changed\n");
+  mkdirSync(join(repo.checkout, ".github/workflows"), { recursive: true });
+  repo.write(".github/workflows/ci.yml", "name: ci\n");
+  const head = repo.commit(subject);
+  const gitDir = await ensurePrivateRepository(f.root);
+  await importGoalBase(repo.checkout, gitDir, head);
+  f.git.repository = async () => gitDir;
+  f.main(base);
+  f.ready(base, head);
+  f.changeAutoMergeRule({ mode: "human-only", sampleRate: 0 });
+  recordCheckApproval(f);
+  const checks = parseChecksConfig(
+    {
+      protectedPaths: ["guide"],
+      definitions: [
+        {
+          name: "unit",
+          argv: ["test"],
+          mode: "gate",
+          where: "verification-vm",
+          when: ["before-ai-review"],
+          inputs: ["test"],
+        },
+      ],
+    },
+    "local",
+  );
+  f.store.configureV2Checks({
+    gitDir,
+    readLocal: () => ({ checks }),
+  });
+
+  const publisher = f.publisher();
+  await publisher.tick();
+
+  const written = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.review-tier" &&
+        Array.isArray((data as Record<string, unknown>).reasons) &&
+        ((data as Record<string, unknown>).reasons as unknown[]).length > 1,
+    );
+  assert.ok(written);
+  const data = written.data as Record<string, unknown>;
+  assert.ok(
+    validReviewTier({
+      tier: data.tier,
+      reasons: data.reasons,
+      paths: data.paths,
+    }),
+  );
+  const reasons = data.reasons as string[];
+  assert.deepEqual(
+    [...reasons].sort(),
+    [
+      "project-human-only",
+      "goal-auto-merge-off",
+      "check-approval",
+      "human-review-paths",
+      "protected-paths",
+      "repository-control-paths",
+      "ai-review-unavailable",
+      "check-evidence-unavailable",
+    ].sort(),
+  );
+  assert.equal(new Set(reasons).size, reasons.length);
+  assert.ok((data.paths as unknown[]).length <= REVIEW_TIER_PATH_LIMIT);
 });
 
 for (const [label, changes] of [
