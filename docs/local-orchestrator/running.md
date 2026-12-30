@@ -1671,8 +1671,22 @@ is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
-When saved review reasons are malformed, the host records the damaged evidence,
-reports the error, and keeps the Task in human review.
+When saved review reasons are malformed, the host records a normalized
+`task.review-tier` event. It adds `malformedReasons: true` to the first
+normalized event per Task and reports the Task ID and
+`review-tier-reasons-invalid`. The normalized event omits the malformed
+value and its shape. The Task enters or stays in human review. The host
+keeps `review-tier-reasons-invalid` when it reevaluates the same tier inputs,
+including after diff access recovers. When inputs such as the base, head, or
+journal attempt change, the host evaluates the new review tuple on its own.
+
+保存済みのレビュー理由が壊れている場合、ホストは正規化した
+`task.review-tier` を記録し、Task ごとに最初の正規化記録に
+`malformedReasons: true` を付けます。通知には Task ID と
+`review-tier-reasons-invalid` を出します。正規化記録には壊れた値や
+壊れ方を残しません。Task を人のレビュー待ちにし、差分が再び読める場合も、
+同じ組の階層を再評価するときは `review-tier-reasons-invalid` を引き継ぎます。
+base、head、試行番号などの入力が変わったら、新しい組の入力で評価します。
 
 引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
 確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を

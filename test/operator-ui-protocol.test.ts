@@ -1403,7 +1403,6 @@ test("Task protocol accepts tier evidence and automatic merge triggers", () => {
         ...task.workflow,
         wait: {
           waitingFor: "human-review",
-          reason: "review-tier-reasons-invalid",
         },
         reviewTier: {
           tier: "human",

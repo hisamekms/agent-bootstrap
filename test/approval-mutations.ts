@@ -152,11 +152,60 @@ const wiring = [
     path: "src/local-orchestrator/workflow-store.ts",
     before: condition!,
     after: "AND 1 = 1",
+    assertionFailure: true,
     test: [
       `carry invalidation binding rejects a mismatch in ${name}`,
       "test/db-read-boundary.test.ts",
     ],
   })),
+  {
+    label: "Publisher marks every malformed review tier record",
+    path: "src/publish/tasks.ts",
+    before:
+      "malformedAuditExists ? evidence : { ...evidence, malformedReasons: true }",
+    after: "{ ...evidence, malformedReasons: true }",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher reports every malformed review tier record",
+    path: "src/publish/tasks.ts",
+    before: "!this.#reportedMalformedReviewReasons.has(state.taskId)",
+    after: "true",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher drops the malformed review reason when the diff recovers",
+    path: "src/publish/tasks.ts",
+    before:
+      "malformedReasons || previousReasons.includes(reviewTierReasonsInvalid)",
+    after: "malformedReasons",
+    assertionFailure: true,
+    test: [
+      "malformed saved review reasons keep human review when the diff recovers",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label:
+      "Publisher skips the transition when repairing malformed review reasons",
+    path: "src/publish/tasks.ts",
+    before:
+      'return transitionV2Task(db, audit, state.taskId, state.revision, {\n          stage: "human-review",\n          reason: reviewTierReasonsInvalid,\n        });',
+    after: "return null;",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
   {
     label: "carry wait accepts an approval with carriedFrom",
     path: "src/local-orchestrator/workflow-store.ts",
@@ -725,6 +774,7 @@ const mutations: readonly {
   after: string;
   also?: readonly { before: string; after: string }[];
   test?: readonly string[];
+  assertionFailure?: boolean;
 }[] = [...invariants, ...requirements, ...modelPredicates, ...wiring];
 const testArgs = [
   "--test-name-pattern",
@@ -751,6 +801,11 @@ const testArgs = [
     "unverified carry keeps human review after malformed reapproval",
     "a matching human reapproval and stage change clears the carry review wait",
     "Publisher replaces malformed saved review reasons with an array",
+    "carry invalidation binding rejects a mismatch",
+    "Review tier evidence preserves malformed saved reason shapes",
+    "two malformed saved review records for one Task",
+    "malformed saved review reasons require human review after approval invalidation",
+    "malformed saved review reasons keep human review when the diff recovers",
     "clean rebase preserves renewed human review",
     "a malformed saved AI review run",
   ].join("|"),
@@ -808,6 +863,7 @@ if (import.meta.main) {
     if (
       result.status === 1 &&
       failed &&
+      (!mutation.assertionFailure || /^AssertionError:/m.test(result.stderr)) &&
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;
