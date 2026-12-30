@@ -1,0 +1,95 @@
+context Workflow {
+  // 記録をたどり、Task が枠を使えるようになった時刻と Pacing の枠が空いた時刻を決める。
+  // 開始の関門を決める SQL とは既知のずれが三つある。
+  // ・拒否された段階記録も再生する。
+  // ・段階が終われば、実行が残っていてもその枠を数えない。
+  // ・候補自身が終わったかどうかは開始可能の判定に使わない。
+  value GoalSlot {
+    // Task が最初に登録された順番。
+    registered: Int
+    // 枠を最後に返した順番。枠を取り直すと消える。
+    released: Int?
+    // Task が終端に達していなければ真。
+    active: Bool
+    // Task が開始に使う base を持っていれば真。
+    started: Bool
+    // Executor の質問への回答を待っていれば真。
+    question: Bool
+  }
+
+  // 開始済みで、現在は枠を返していない Task を判定する。
+  function startedWithoutGoalSlotRelease(slot: GoalSlot): Bool {
+    slot.started && slot.released == null
+  }
+
+  // 終わっていない Task のうち、開始済みで枠を返していないものが枠を持つ。
+  function holdsGoalSlot(slot: GoalSlot): Bool {
+    slot.active && startedWithoutGoalSlotRelease(slot)
+  }
+
+  // 枠を返した Task は返した位置に並び直し、それ以外は登録位置に並ぶ。
+  function goalSlotPosition(slot: GoalSlot): Int {
+    slot.released ?? slot.registered
+  }
+
+  // 終わった Task と質問待ちを除き、枠を持つか候補より先に並ぶ Task を数える。
+  function countsAheadOf(sibling: GoalSlot, candidatePosition: Int): Bool {
+    sibling.active && !sibling.question &&
+      (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
+  }
+
+  // 候補自身は開始済みで未返却なら上限を問わず可。それ以外は先にいる数が上限未満なら可。
+  // 時刻を求める再生では、関門の SQL と違い、候補が終わったかどうかを見ない。
+  function goalSlotEligible(candidate: GoalSlot, ahead: Int, limit: Int): Bool {
+    startedWithoutGoalSlotRelease(candidate) || ahead < limit
+  }
+
+  // Investigator が枠を返した段階変更に付ける理由。
+  function investigatorReleaseSlotReason(): String { "investigator-release-slot" }
+
+  // 登録時点で枠を返したことも分かっている場合は、登録と同じ位置を返却位置にする。
+  union GoalSlotEvent {
+    Reacquired
+    Released
+    StageRecorded
+    Registered { returned: Bool }
+  }
+
+  // 段階の記録から分かる Task の状態。
+  value GoalSlotTaskState {
+    active: Bool
+    started: Bool
+    question: Bool
+  }
+
+  // 登録位置は最初の出来事で決まり、以後は引き継ぐ。
+  function goalSlotRegistrationPosition(current: GoalSlot?, position: Int): Int {
+    current?.registered ?? position
+  }
+
+  // 取り直しは返却を消し、段階記録は返却の有無を引き継ぐ。
+  function goalSlotIsReturned(current: GoalSlot?, event: GoalSlotEvent): Bool {
+    match (event) {
+      Reacquired => false,
+      Released => true,
+      StageRecorded => current?.released != null,
+      Registered { returned } => returned
+    }
+  }
+
+  // 返却済みなら、段階記録では以前の返却位置を使い、返却と登録では今回の位置を使う。
+  function goalSlotReturnPosition(current: GoalSlot?, event: GoalSlotEvent, position: Int): Int {
+    match (event) {
+      StageRecorded => current?.released ?? position,
+      Reacquired | Released | Registered => position
+    }
+  }
+
+  // 枠の取り直しは段階を変えない。それ以外の出来事では、記録された Task の状態を採用する。
+  function goalSlotTaskState(event: GoalSlotEvent, recorded: GoalSlotTaskState, current: GoalSlotTaskState?): GoalSlotTaskState {
+    match (event) {
+      Reacquired => current ?? recorded,
+      Released | StageRecorded | Registered => recorded
+    }
+  }
+}

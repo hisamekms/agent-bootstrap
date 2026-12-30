@@ -29,6 +29,7 @@ import {
   investigatorNeedsNewAttachment,
   investigatorNewDiagnosisDeferred,
   investigatorReplanSource,
+  investigatorReleaseSlotReason,
   investigatorReviewConcernHold,
   investigatorTargetRecordDecision,
   journalAttemptLimitHold,
@@ -1594,7 +1595,7 @@ export async function tickInvestigator(
             reason:
               decision.action === "resume-task"
                 ? "investigator-resume-task"
-                : "investigator-release-slot",
+                : investigatorReleaseSlotReason(),
             holdReason: null,
           });
         return !!change({
