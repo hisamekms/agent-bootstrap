@@ -1,0 +1,44 @@
+context Workflow {
+  value GoalSlot {
+    registered: Int
+    released: Int?
+    active: Bool
+    started: Bool
+    question: Bool
+  }
+
+  // 再生中の候補自身は終端かどうかを見ずに、開始と返却だけで判定する。
+  function startedWithoutGoalSlotRelease(slot: GoalSlot): Bool {
+    slot.started && slot.released == null
+  }
+
+  function holdsGoalSlot(slot: GoalSlot): Bool {
+    slot.active && startedWithoutGoalSlotRelease(slot)
+  }
+
+  function goalSlotPosition(slot: GoalSlot): Int {
+    slot.released ?? slot.registered
+  }
+
+  function countsAheadOf(sibling: GoalSlot, candidatePosition: Int): Bool {
+    sibling.active && !sibling.question &&
+      (holdsGoalSlot(sibling) || goalSlotPosition(sibling) < candidatePosition)
+  }
+
+  function goalSlotEligible(candidateHoldsSlot: Bool, ahead: Int, limit: Int): Bool {
+    candidateHoldsSlot || ahead < limit
+  }
+
+  function slotReleaseReason(reason: String?): Bool {
+    reason == "investigator-release-slot"
+  }
+
+  enum GoalSlotUpdate { Reacquired Released StageObserved }
+
+  // 既存の Task で移動先のない記録は、枠の取り直しとして返却だけを取り消す。
+  // 移動先を欠いた段階変更も再生では同じ扱いになる。
+  function goalSlotUpdate(hasPrevious: Bool, hasStage: Bool, reason: String?): GoalSlotUpdate {
+    hasPrevious && !hasStage ? GoalSlotUpdate.Reacquired :
+    slotReleaseReason(reason) ? GoalSlotUpdate.Released : GoalSlotUpdate.StageObserved
+  }
+}
