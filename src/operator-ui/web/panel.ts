@@ -20,6 +20,7 @@ import {
   MISSING_GOAL_DEPENDENCY,
 } from "../../local-orchestrator/display-text.ts";
 import { declarationPath } from "../../config/project-declaration.ts";
+import { carrySourceUnverified } from "../../local-orchestrator/review-reasons.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import type {
   AdoptedDecisionRule,
@@ -8410,7 +8411,7 @@ function taskWaitFacts(
   const renewedApproval =
     wait.waitingFor === "human-review" &&
     "reason" in wait &&
-    wait.reason === "carry-source-unverified";
+    wait.reason === carrySourceUnverified;
   return facts([
     [
       "待機対象",
@@ -9414,7 +9415,7 @@ export function taskWorkflowControls(
         "rule-approval-void": "Goal の自動マージ設定が変更された",
         "rebase-collision": "rebase で変更が衝突した",
         "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
-        "carry-source-unverified": "人の承認の引き継ぎ元を確認できない",
+        [carrySourceUnverified]: "人の承認の引き継ぎ元を確認できない",
         "ai-review-unavailable": "AI レビューの記録を確認できない",
         "check-evidence-unavailable":
           "現在の設定に対応する検査結果を確認できない",

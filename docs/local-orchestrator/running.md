@@ -1610,6 +1610,8 @@ configuration, `rule-approval-void` for a voided rule approval,
 `rebase-collision` when the Task has had a rebase collision, and
 `human-approval-not-carried` if a human-approved Task needs another review
 after rebasing even though it qualifies for the AI tier.
+`carry-source-unverified` when the host cannot verify the source of a carried
+human approval and requires a new human review.
 
 Automatic merges require GitHub's **Require branches to be up to date before
 merging** rule. With base enforcement absent or unverified, the host reports

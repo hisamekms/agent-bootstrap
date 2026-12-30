@@ -23,6 +23,7 @@ import {
 } from "../publish/port.ts";
 import type { PacingCandidate } from "./pacing.ts";
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
+import { carrySourceUnverified } from "./review-reasons.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
 import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
@@ -2640,7 +2641,7 @@ export function v2UnverifiedHumanApprovalCarry(db: Connection, taskId: string) {
     : null;
 }
 
-export const carrySourceUnverified = "carry-source-unverified";
+export { carrySourceUnverified } from "./review-reasons.ts";
 
 export function v2CarrySourceRequiresHumanReview(
   db: Connection,

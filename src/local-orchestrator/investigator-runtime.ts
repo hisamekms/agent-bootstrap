@@ -11,7 +11,6 @@ import { decideTaskFlowChange, taskFlowFromAnyState } from "./conductor.ts";
 import { ConfigError } from "../config/messages.ts";
 import { v2GoalDiscardAuthorized } from "./goal-discard-store.ts";
 import { containsCredential } from "./policy-answer-schema.ts";
-import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { HostAuditError } from "../trusted-host.ts";
 import {
@@ -170,6 +169,8 @@ export interface InvestigatorOptions {
   goalPlanner?: GoalPlanner;
   hasHostOutage?: () => boolean;
   canResumeRepairAttempt?: (state: V2Task) => Promise<boolean>;
+  /** テスト専用。モデル判定とホストガードのずれを検証する。 */
+  testTargetRecordDecision?: typeof investigatorTargetRecordDecision;
   workplaceRepair?: {
     available(): boolean;
     restart(executionId: string): Promise<boolean>;
@@ -568,7 +569,12 @@ async function readScreenedInvestigatorEvidence(
 
 // 保留中の Task を選定する。拒否の監査と対象への処理は tick で行う。
 export function selectInvestigatorTargets(
-  { store, investigate, goalPlanner }: InvestigatorOptions,
+  {
+    store,
+    investigate,
+    goalPlanner,
+    testTargetRecordDecision,
+  }: InvestigatorOptions,
   budget: TaskRecoveryBudget,
   now: () => number,
   taskBusy?: (taskId: string) => boolean,
@@ -714,9 +720,9 @@ export function selectInvestigatorTargets(
         const lastRepair = latestRepair(db, taskId);
         const replacedTaskDiagnosis =
           lastRepair === null ? undefined : diagnosisOrigin(db, state);
-        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけ。
-        // 壊れた保存履歴と修復記録はモデルの判定に頼る。
-        const records = investigatorTargetRecordDecision(
+        const records = (
+          testTargetRecordDecision ?? investigatorTargetRecordDecision
+        )(
           interrupted,
           lastRepair === null,
           held.malformedRoutingRecord,
@@ -727,7 +733,13 @@ export function selectInvestigatorTargets(
           rejected.push({ state, invalidRepairRecord: true });
           return [];
         }
-        if (records === "RejectRoutingRecord") {
+        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけで、壊れた保存履歴と修復記録はモデルの判定に頼る。
+        if (
+          records === "RejectRoutingRecord" ||
+          run === null ||
+          replacedTaskDiagnosis === null ||
+          snapshot === null
+        ) {
           rejected.push({
             state,
             evidence: {
@@ -741,11 +753,6 @@ export function selectInvestigatorTargets(
           });
           return [];
         }
-        const targetRecords = assertInvestigatorTargetRecords(
-          run,
-          replacedTaskDiagnosis,
-          snapshot,
-        );
         const failedRepair =
           lastRepair?.status === "failed" &&
           lastRepair.revision === state.revision
@@ -753,7 +760,7 @@ export function selectInvestigatorTargets(
             : undefined;
         const failedRepairAction = failedRepair?.action;
         const repair =
-          !targetRecords.run && eligible && isRepairableStage(state.stage)
+          !run && eligible && isRepairableStage(state.stage)
             ? (hostCause ??
               (failedRepairAction ? failedRepair?.cause : undefined) ??
               repairClass(
@@ -769,13 +776,13 @@ export function selectInvestigatorTargets(
               checks: held.checks,
               eligible,
               attachment,
-              run: targetRecords.run,
+              run,
               reviewConcern,
               reviewConcernExpired,
               repair,
               failedRepairAction,
               previous,
-              replacedTaskDiagnosis: targetRecords.replacedTaskDiagnosis,
+              replacedTaskDiagnosis,
               mayReplaceTask:
                 state.prNumber === null &&
                 isRepairableStage(state.stage) &&
@@ -783,7 +790,7 @@ export function selectInvestigatorTargets(
                 plannerCreatedTask(db, state.taskId),
               stageRetries: reviewConcern
                 ? 0
-                : targetRecords.snapshot.attempts.filter(
+                : snapshot.attempts.filter(
                     ({ kind, cause }) =>
                       kind === "investigator-stage-retry" &&
                       validInvestigatorCause(cause) &&
@@ -798,26 +805,6 @@ export function selectInvestigatorTargets(
       }),
   );
   return { candidates, rejected, unreadableStages };
-}
-
-export function assertInvestigatorTargetRecords(
-  run: ReturnType<typeof v2InvestigatorRun>,
-  replacedTaskDiagnosis: ReturnType<typeof diagnosisOrigin>,
-  snapshot: ReturnType<typeof investigatorRecoverySnapshot>,
-): {
-  run: Exclude<ReturnType<typeof v2InvestigatorRun>, null>;
-  replacedTaskDiagnosis: Exclude<ReturnType<typeof diagnosisOrigin>, null>;
-  snapshot: NonNullable<ReturnType<typeof investigatorRecoverySnapshot>>;
-} {
-  assert(
-    run !== null && replacedTaskDiagnosis !== null && snapshot !== null,
-    "Investigator が対象に選んだ Task の保存記録が不正です",
-  );
-  return {
-    run,
-    replacedTaskDiagnosis,
-    snapshot,
-  };
 }
 
 export async function tickInvestigator(

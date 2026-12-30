@@ -21,6 +21,8 @@ type Mutation = {
   before: string;
   after: string;
   pattern?: string;
+  additional?: { path: string; before: string; after: string }[];
+  expectPass?: true;
 };
 
 const routingTests = "^investigator routing (?!target selection|SQL:)";
@@ -28,6 +30,10 @@ const targetTests = "^investigator routing (target selection|SQL:)";
 const sqlTests = "^investigator routing SQL:";
 
 const generated = readFileSync(model, "utf8");
+const targetRecordFunction = generated.match(
+  /^export function investigatorTargetRecordDecision\([^\n]*\n    return [^\n]*\n}/m,
+)?.[0];
+assert.ok(targetRecordFunction);
 const emptyClassification = generated.match(
   /\(\((\$\d+)\.classification != null\) && \(\1\.classification === ''\)\)/,
 )?.[0];
@@ -148,36 +154,28 @@ const wiring: Mutation[] = [
     pattern: targetTests,
   },
   {
-    label: "不正な置き換え元を候補から除外しない",
+    label: "モデルずれ時に置き換え元のガード節を削除する",
     path: runtime,
-    before: "replacedTaskDiagnosis === null,",
-    after: "false,",
-    pattern: targetTests,
+    before: "replacedTaskDiagnosis === null ||\n          snapshot === null",
+    after: "snapshot === null",
+    pattern:
+      "^investigator routing target selection: host guards reject one corrupt Task",
   },
   {
-    label: "モデルずれ時に中断記録のホストガードを削除する",
+    label: "モデルずれ時に中断記録のガード節を削除する",
     path: runtime,
-    before: "run !== null && ",
+    before: "run === null ||",
     after: "",
     pattern:
-      "^investigator routing target guard rejects corrupt 中断記録 when the model accepts$",
+      "^investigator routing target selection: host guards reject one corrupt Task",
   },
   {
-    label: "モデルずれ時に置き換え元のホストガードを削除する",
+    label: "モデルずれ時に回復記録のガード節を削除する",
     path: runtime,
-    before: "replacedTaskDiagnosis !== null && ",
+    before: "||\n          snapshot === null",
     after: "",
     pattern:
-      "^investigator routing target guard rejects corrupt 置き換え元 when the model accepts$",
-  },
-  {
-    label: "モデルずれ時に回復記録のホストガードを削除する",
-    path: runtime,
-    before:
-      "run !== null && replacedTaskDiagnosis !== null && snapshot !== null,",
-    after: "run !== null && replacedTaskDiagnosis !== null,",
-    pattern:
-      "^investigator routing target guard rejects corrupt 回復記録 when the model accepts$",
+      "^investigator routing target selection: host guards reject one corrupt Task",
   },
   {
     label: "診断後の回復記録の拒否を無視する",
@@ -516,7 +514,7 @@ function targetRule(
   };
 }
 
-const targetRules = [
+const targetRules: Mutation[] = [
   ...[
     "replan-retry-limit",
     "repeated-scope-request",
@@ -740,25 +738,38 @@ const targetRules = [
     "investigatorTargetRecordDecision",
     "(invalidRouting ||",
     "(false ||",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた置き換え元を受け入れる",
     "investigatorTargetRecordDecision",
     "|| invalidOrigin",
     "|| false",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた回復記録を受け入れる",
     "investigatorTargetRecordDecision",
     "|| invalidRecovery",
     "|| false",
+    "^investigator routing target selection: record decision truth table",
   ),
   targetRule(
     "壊れた中断記録を受け入れる",
     "investigatorTargetRecordDecision",
     "(interrupted === 'Corrupt')",
     "false",
+    "^investigator routing target selection: record decision truth table",
   ),
+  {
+    label: "モデルが Accept を返すずれでも壊れた Task だけを拒否する",
+    path: model,
+    before: targetRecordFunction,
+    after: targetRecordFunction.replace(/return [^\n]+/, "return 'Accept';"),
+    pattern:
+      "^investigator routing target selection: host guards reject one corrupt Task",
+    expectPass: true,
+  },
   targetRule(
     "正常な記録を振り分け拒否にする",
     "investigatorTargetRecordDecision",
@@ -771,6 +782,7 @@ const targetRules = [
     "reviewConcernCanExpire",
     "!(interrupted === 'Resumable')",
     "false",
+    "^investigator routing target selection: review concern expiry truth table",
   ),
 ];
 
@@ -820,47 +832,101 @@ function run(index?: number) {
   return result;
 }
 
+function selectedMutationIndex() {
+  const rawIndex = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
+  if (rawIndex === undefined) return undefined;
+  assert.match(
+    rawIndex,
+    /^(0|[1-9]\d*)$/,
+    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be a non-negative decimal integer; received ${String(rawIndex)}`,
+  );
+  const index = Number(rawIndex);
+  assert.ok(
+    Number.isInteger(index) && index >= 0 && index < mutations.length,
+    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be an integer from 0 to ${mutations.length - 1}; received ${String(rawIndex)}`,
+  );
+  return index;
+}
+
 if (import.meta.main) {
+  const selectedIndex = selectedMutationIndex();
   const baseline = run();
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   let detected = 0;
-  for (const [index, mutation] of mutations.entries()) {
+  const notDetected: string[] = [];
+  const entries =
+    selectedIndex === undefined
+      ? mutations.entries()
+      : [[selectedIndex, mutations[selectedIndex]!] as const][
+          Symbol.iterator
+        ]();
+  for (const [index, mutation] of entries) {
     const result = run(index);
-    const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(
-      result.stderr,
-    )?.[1];
+    const output = result.stdout + result.stderr;
+    if (mutation.expectPass) {
+      if (result.status === 0) {
+        detected++;
+        console.log("SAFE UNDER MODEL DRIFT " + mutation.label);
+      } else {
+        notDetected.push(mutation.label);
+        console.error(
+          "UNSAFE UNDER MODEL DRIFT " +
+            mutation.label +
+            "\n" +
+            result.stdout +
+            result.stderr,
+        );
+      }
+      continue;
+    }
+    const failed = /^\(fail\) (investigator routing [^\n]+)/m.exec(output)?.[1];
     if (
       result.status === 1 &&
       failed &&
-      !result.stderr.includes("Unhandled error between tests")
+      !output.includes("Unhandled error between tests")
     ) {
       detected++;
       console.log("FAILS AS EXPECTED " + mutation.label + " — " + failed);
     } else {
+      notDetected.push(mutation.label);
       console.error(
         "NOT DETECTED " + mutation.label + "\n" + result.stdout + result.stderr,
       );
     }
   }
   console.log(
-    `Detected ${detected}/${mutations.length} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
+    `Detected ${detected}/${selectedIndex === undefined ? mutations.length : 1} (${invariants.length} invariants, ${requirements.length} requires, ${modelPredicates.length} routing predicates, ${wiring.length} routing wiring, ${targetRules.length} target rules, ${targetWiring.length} target wiring)`,
   );
-  assert.equal(detected, mutations.length);
+  if (notDetected.length)
+    console.error("NOT DETECTED MUTATIONS: " + notDetected.join("、"));
+  assert.equal(
+    detected,
+    selectedIndex === undefined ? mutations.length : 1,
+    notDetected.join("、"),
+  );
 } else {
-  const rawIndex = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
-  const index = rawIndex === undefined ? Number.NaN : Number(rawIndex);
-  assert.ok(
-    Number.isInteger(index) && index >= 0 && index < mutations.length,
-    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be an integer from 0 to ${mutations.length - 1}; received ${String(rawIndex)}`,
-  );
+  const index = selectedMutationIndex();
+  assert.ok(index !== undefined, "Mutation preload requires a selected index");
   const mutation = mutations[index]!;
+  const edits = [mutation, ...(mutation.additional ?? [])];
+  const paths = [...new Set(edits.map(({ path }) => path))];
   preloadStoreHoldSource(
     "investigator-routing-mutation",
-    new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
+    new RegExp(
+      "/(?:" +
+        paths.map((path) => path.replaceAll(".", "\\.")).join("|") +
+        ")$",
+    ),
     (path) => {
-      const source = readFileSync(path, "utf8");
-      assert.equal(source.split(mutation.before).length, 2, mutation.label);
-      return source.replace(mutation.before, mutation.after);
+      return edits
+        .filter((edit) => path.endsWith(edit.path))
+        .reduce(
+          (source, edit) => {
+            assert.equal(source.split(edit.before).length, 2, mutation.label);
+            return source.replace(edit.before, edit.after);
+          },
+          readFileSync(path, "utf8"),
+        );
     },
   );
 }

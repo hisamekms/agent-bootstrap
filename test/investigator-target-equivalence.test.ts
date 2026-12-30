@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import {
   investigatorHoldKind,
+  reviewConcernCanExpire,
   investigatorTargetRecordDecision,
 } from "../src/generated/domain/Workflow.ts";
 import {
-  assertInvestigatorTargetRecords,
   selectInvestigatorTargets,
   type InvestigatorOptions,
 } from "../src/local-orchestrator/investigator-runtime.ts";
@@ -73,7 +73,11 @@ type Case = {
 };
 
 type Fixture = ReturnType<typeof fixture>;
-type RelatedRecords = { sourceTask?: string; dependencyGoal?: string };
+type RelatedRecords = {
+  sourceTask?: string;
+  dependencyGoal?: string;
+  taskId?: string;
+};
 
 function registerDependency(f: Fixture) {
   const proposal = f.store.proposeGoal(
@@ -94,11 +98,18 @@ function seed(
   db: Connection,
   audit: WorkflowAudit,
   input: Case,
-  { sourceTask, dependencyGoal }: RelatedRecords,
+  { sourceTask, dependencyGoal, taskId: targetTaskId }: RelatedRecords,
 ) {
-  const { taskId, goalId } = f;
+  const { goalId } = f;
+  const taskId = targetTaskId ?? f.taskId;
   const stage = input.stage ?? "implement";
-  for (let prior = f.stage().revision; prior < revision - 1; prior++)
+  const currentRevision =
+    db
+      .query<{ revision: number }>(
+        "SELECT revision FROM task_stages WHERE task_id = ?",
+      )
+      .get(taskId)?.revision ?? f.stage().revision;
+  for (let prior = currentRevision; prior < revision - 1; prior++)
     db.query(
       "UPDATE task_stages SET revision = revision + 1 WHERE task_id = ?",
     ).run(taskId);
@@ -269,6 +280,7 @@ function compareOnSavedTask<T>(
     options: InvestigatorOptions,
     clock: () => number,
     taskBusy: (id: string) => boolean,
+    audit: WorkflowAudit,
   ) => T,
   related: RelatedRecords = {},
 ) {
@@ -299,6 +311,7 @@ function compareOnSavedTask<T>(
           },
           () => input.now ?? time,
           (id) => input.busy === true && id === f.taskId,
+          audit,
         ),
       };
     } catch (error) {
@@ -467,83 +480,189 @@ test("investigator routing target hold classification accepts unknown and empty 
     );
 });
 
-test("investigator routing target selection, rejections and SQL match cbf701d0", () => {
-  using f = fixture();
-  f.store.transitionV2Task(f.taskId, f.stage().revision, {
-    stage: "ai-review",
-    reason: "fixture-review",
-    baseMainCommit: base,
-    candidateCommit: candidate,
-    candidateDigest: digest,
-  });
-  const review = f.store.createExecution({
-    actor: "Reviewer",
-    mode: "review",
-    taskId: f.taskId,
-    requestedBy: { kind: "host" },
-  });
-  f.store.startExecution(review.id);
-  f.store.finishExecution(review.id, "failed", {
-    code: "review-concern",
-    pin: { base, candidate, digest },
-    notes: "fixture review evidence",
-  });
-  const original = f.store.getTask(f.taskId)!;
-  const source = f.store.proposeTask(
-    { ...original.content, title: "Source task", paths: ["docs/source.md"] },
-    { kind: "host" },
-  );
-  assert.equal(source.status, "registered");
-  const dependencyGoal = registerDependency(f);
-  let count = 0;
-  const differences: { input: Case; before: unknown; after: unknown }[] = [];
-  for (const input of combinations()) {
-    compareOnSavedTask(
-      f,
-      input,
-      (db, options, clock, busy) => {
-        const before = readWithTrace(db, () =>
-          reference(options, budget, clock, busy),
-        );
-        const after = readWithTrace(db, () =>
-          selectInvestigatorTargets(options, budget, clock, busy),
-        );
-        if (!isDeepStrictEqual(before, after))
-          differences.push({ input, before, after });
-      },
-      { sourceTask: source.taskId, dependencyGoal },
+test("investigator routing target selection: record decision truth table", () => {
+  for (const interrupted of ["None", "Corrupt", "Resumable"] as const)
+    for (const invalidRepair of [false, true])
+      for (const invalidRouting of [false, true])
+        for (const invalidOrigin of [false, true])
+          for (const invalidRecovery of [false, true]) {
+            const expected = invalidRepair
+              ? "RejectRepairRecord"
+              : invalidRouting ||
+                  invalidOrigin ||
+                  invalidRecovery ||
+                  interrupted === "Corrupt"
+                ? "RejectRoutingRecord"
+                : "Accept";
+            assert.equal(
+              investigatorTargetRecordDecision(
+                interrupted,
+                invalidRepair,
+                invalidRouting,
+                invalidOrigin,
+                invalidRecovery,
+              ),
+              expected,
+              JSON.stringify({
+                interrupted,
+                invalidRepair,
+                invalidRouting,
+                invalidOrigin,
+                invalidRecovery,
+              }),
+            );
+          }
+});
+
+test("investigator routing target selection: review concern expiry truth table", () => {
+  for (const interrupted of ["None", "Corrupt", "Resumable"] as const)
+    assert.equal(
+      reviewConcernCanExpire(interrupted),
+      interrupted !== "Resumable",
     );
-    count++;
-  }
-  console.log(
-    `Investigator 対象選定と SQL の旧新比較 ${count} 件、差分 ${differences.length} 件`,
-  );
-  assert.equal(count, 2_550);
-  assert.equal(
-    differences.length,
-    0,
-    JSON.stringify(differences.slice(0, 2), null, 2),
-  );
 });
 
 const driftedTargetRecordDecision: typeof investigatorTargetRecordDecision =
   () => "Accept";
-for (const [name, run, replacedTaskDiagnosis, snapshot] of [
-  ["中断記録", null, undefined, { elapsedMs: 0, attempts: [] }],
-  ["置き換え元", undefined, null, { elapsedMs: 0, attempts: [] }],
-  ["回復記録", undefined, undefined, null],
-] as const)
-  test(`investigator routing target guard rejects corrupt ${name} when the model accepts`, () => {
+test("investigator routing target selection: host guards reject one corrupt Task and keep its sibling when the model accepts", () => {
+  using f = fixture();
+  const content = f.store.getTask(f.taskId)!.content;
+  const source = f.store.proposeTask(
+    { ...content, title: "Replacement origin" },
+    { kind: "host" },
+  );
+  const sibling = f.store.proposeTask(
+    { ...content, title: "Eligible sibling" },
+    { kind: "host" },
+  );
+  assert.equal(source.status, "registered");
+  assert.equal(sibling.status, "registered");
+
+  let expectedEvidence: unknown;
+  const cases: { input: Case; sourceTask?: string }[] = [
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        interrupted: "invalid-cause",
+      },
+    },
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        repair: "failed",
+        origin: "corrupt",
+        recovery: "before-limit",
+      },
+      sourceTask: source.taskId,
+    },
+    {
+      input: {
+        hold: "actor-failed",
+        stop: diagnosableStop,
+        recovery: "corrupt",
+      },
+    },
+  ];
+  for (const { input, sourceTask } of cases) {
+    const evidence: unknown = compareOnSavedTask<unknown>(
+      f,
+      input,
+      (db, options, clock, busy, audit) => {
+        seed(
+          f,
+          db,
+          audit,
+          { hold: "actor-failed", stop: diagnosableStop },
+          { taskId: sibling.taskId },
+        );
+        const result = selectInvestigatorTargets(
+          { ...options, testTargetRecordDecision: driftedTargetRecordDecision },
+          budget,
+          clock,
+          busy,
+        );
+        assert.deepEqual(
+          result.rejected.map(({ state }) => state.taskId),
+          [f.taskId],
+        );
+        assert.deepEqual(
+          result.candidates.map(({ state }) => state.taskId),
+          [sibling.taskId],
+        );
+        assert.equal(result.rejected[0]?.evidence !== undefined, true);
+        return result.rejected[0]?.evidence;
+      },
+      { ...(sourceTask && { sourceTask }) },
+    );
+    if (expectedEvidence === undefined) expectedEvidence = evidence;
+    else assert.deepEqual(evidence, expectedEvidence);
+  }
+});
+
+test(
+  "investigator routing target selection, rejections and SQL match cbf701d0",
+  { timeout: 60_000 },
+  () => {
+    using f = fixture();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "ai-review",
+      reason: "fixture-review",
+      baseMainCommit: base,
+      candidateCommit: candidate,
+      candidateDigest: digest,
+    });
+    const review = f.store.createExecution({
+      actor: "Reviewer",
+      mode: "review",
+      taskId: f.taskId,
+      requestedBy: { kind: "host" },
+    });
+    f.store.startExecution(review.id);
+    f.store.finishExecution(review.id, "failed", {
+      code: "review-concern",
+      pin: { base, candidate, digest },
+      notes: "fixture review evidence",
+    });
+    const original = f.store.getTask(f.taskId)!;
+    const source = f.store.proposeTask(
+      { ...original.content, title: "Source task", paths: ["docs/source.md"] },
+      { kind: "host" },
+    );
+    assert.equal(source.status, "registered");
+    const dependencyGoal = registerDependency(f);
+    let count = 0;
+    const differences: { input: Case; before: unknown; after: unknown }[] = [];
+    for (const input of combinations()) {
+      compareOnSavedTask(
+        f,
+        input,
+        (db, options, clock, busy) => {
+          const before = readWithTrace(db, () =>
+            reference(options, budget, clock, busy),
+          );
+          const after = readWithTrace(db, () =>
+            selectInvestigatorTargets(options, budget, clock, busy),
+          );
+          if (!isDeepStrictEqual(before, after))
+            differences.push({ input, before, after });
+        },
+        { sourceTask: source.taskId, dependencyGoal },
+      );
+      count++;
+    }
+    console.log(
+      `Investigator 対象選定と SQL の旧新比較 ${count} 件、差分 ${differences.length} 件`,
+    );
+    assert.equal(count, 2_550);
     assert.equal(
-      driftedTargetRecordDecision("Corrupt", false, false, false, false),
-      "Accept",
+      differences.length,
+      0,
+      JSON.stringify(differences.slice(0, 2), null, 2),
     );
-    assert.throws(
-      () =>
-        assertInvestigatorTargetRecords(run, replacedTaskDiagnosis, snapshot),
-      /保存記録が不正です/,
-    );
-  });
+  },
+);
 
 type QueryCall = {
   sql: string;
