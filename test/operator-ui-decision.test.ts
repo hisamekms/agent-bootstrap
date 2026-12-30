@@ -9331,6 +9331,55 @@ test("Workplace sends a revision note for a rule-approved merge-queue Task", asy
   ]);
 });
 
+test("Workplace distinguishes an unverified approval source from a failed rebase carry", (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-8" });
+  const since = "2026-12-06T00:00:00.000Z";
+  const controls = (
+    reason: "carry-source-unverified" | "human-approval-not-carried",
+  ) =>
+    checkApprovalControls(
+      {
+        ...task,
+        workflow: {
+          ...task.workflow!,
+          stage: "human-review",
+          holdReason: null,
+          reviewTier: { tier: "human", reasons: [reason], paths: [] },
+          wait: {
+            waitingFor: "human-review",
+            nextAutomatic: null,
+            since,
+            lastProgressAt: since,
+            ...(reason === "carry-source-unverified" && { reason }),
+          },
+        },
+      },
+      { request: async () => assert.fail("Unexpected request") },
+      () => {},
+    ) as unknown as TestElement;
+
+  const unverified = controls("carry-source-unverified");
+  assert.match(
+    unverified.visibleText,
+    /引き継ぎ元を確認できないため、再承認待ち/,
+  );
+  assert.doesNotMatch(
+    unverified.visibleText,
+    /rebase 後に人の承認を引き継げなかった/,
+  );
+  const rebased = controls("human-approval-not-carried");
+  assert.match(rebased.visibleText, /rebase 後に人の承認を引き継げなかった/);
+  assert.doesNotMatch(
+    rebased.visibleText,
+    /引き継ぎ元を確認できないため、再承認待ち/,
+  );
+});
+
 test("Workplace shows the human merge wait with a link to the approved Task PR", async (t) => {
   const { click } = decisionDocument(t);
   const requests: unknown[] = [];

@@ -31,6 +31,7 @@ import {
   saveV2CheckEvidence,
   transitionV2Task,
   v2CheckApprovalRequest,
+  v2CarrySourceRequiresHumanReview,
   v2CarriedRuleReviewTuple,
   v2ChecksCurrent,
   v2HumanMergeAuthorization,
@@ -877,6 +878,297 @@ for (const [label, damage] of [
   });
 }
 
+const malformedCarryMarkers = {
+  "string marker": "true",
+  "number marker": 1,
+  "object marker": {},
+  "false marker": false,
+  "false marker with a source": false,
+  "null marker": null,
+} as const;
+
+for (const scenario of [
+  "missing rebase",
+  "rebase names another approval",
+  "different head",
+  "different patchId",
+  "skipped attempt",
+  "missing reference",
+  "reference is an approval, not an authorization",
+  "different method",
+  "different reviewDigest",
+  "different origin",
+  "different approval origin",
+  "another Task",
+  "rule approval",
+  "self reference",
+  "self authorization reference",
+  "carried marker without a source",
+  "two rebases with a missing first rebase",
+  "two approval-only rebases with a missing first rebase",
+  "one rebase",
+  "two rebases",
+  "approval without a merge authorization",
+  ...(Object.keys(
+    malformedCarryMarkers,
+  ) as (keyof typeof malformedCarryMarkers)[]),
+] as const) {
+  test(`human approval carry verifies its source: ${scenario}`, () => {
+    using f = fixtureWithTasks();
+    const { store, goalId, taskId, siblingId } = f;
+    store.setV2GoalAutoMerge(
+      goalId,
+      "squash",
+      store.goalAutoMergeConfirmations(goalId).squash,
+      "operator-ui",
+    );
+    const checkVersion = "c".repeat(64);
+    store.configureV2MergeVersions(
+      () => ({ checkVersion }),
+      () => undefined,
+    );
+    const missingFirstRebase =
+      scenario === "two rebases with a missing first rebase" ||
+      scenario === "two approval-only rebases with a missing first rebase";
+    const rebases = scenario === "two rebases" || missingFirstRebase ? 2 : 1;
+    const malformedMarker = Object.hasOwn(malformedCarryMarkers, scenario);
+    const state = store.transitionV2Task(
+      taskId,
+      store.knownV2Task(taskId)!.revision,
+      {
+        stage: "merge-queue",
+        reason: "fixture",
+        baseMainCommit: base,
+        candidateCommit: head,
+        candidateDigest: "d".repeat(64),
+        prNumber: 4,
+        checkDigest: checkVersion,
+        journalAttempt: scenario === "skipped attempt" ? 2 : rebases,
+      },
+    )!;
+    const versions = store.v2MergeVersions(state);
+    assert.equal(versions.goalAutoMerge.method, "squash");
+    const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+    const human = { kind: "human" };
+    const original = {
+      ...tuple,
+      base: "e".repeat(40),
+      head: "f".repeat(40),
+      journalAttempt: 0,
+    };
+    const { approval, authorizationId } = store.workflowWrite((db, audit) => {
+      const sourceTask = scenario === "another Task" ? siblingId : taskId;
+      const initialDecision = {
+        ...original,
+        action: "approve",
+        answerer:
+          scenario === "rule approval"
+            ? { kind: "rule", rule: "ai-tier" }
+            : human,
+        origin: "operator-ui",
+        patchId: "patch",
+        humanReasons: [],
+      };
+      let approvalId = audit.append(
+        scenario === "rule approval"
+          ? "task.rule-approval"
+          : "task.operator-action",
+        "task",
+        sourceTask,
+        initialDecision,
+      );
+      const otherApproval =
+        scenario === "rebase names another approval"
+          ? audit.append(
+              "task.operator-action",
+              "task",
+              taskId,
+              initialDecision,
+            )
+          : undefined;
+      const receipt = {
+        answerer: human,
+        method: "squash",
+        origin: "operator-ui",
+        reviewDigest: "review-digest",
+      };
+      let authorizationId: string | undefined =
+        scenario === "approval without a merge authorization" ||
+        scenario === "two approval-only rebases with a missing first rebase" ||
+        scenario === "different approval origin" ||
+        malformedMarker
+          ? undefined
+          : audit.append("task.merge-authorized", "task", sourceTask, {
+              ...receipt,
+              approvalId,
+              tuple: original,
+            });
+      let previousBase = original.base;
+      for (let hop = 1; hop <= rebases; hop++) {
+        const target =
+          hop === rebases
+            ? tuple
+            : {
+                ...tuple,
+                base: "1".repeat(40),
+                head: "2".repeat(40),
+                journalAttempt: hop,
+              };
+        if (scenario !== "missing rebase" && !(missingFirstRebase && hop === 1))
+          audit.append("task.base-updated", "task", taskId, {
+            ...target,
+            previousBase,
+            carryApprovalId: otherApproval ?? approvalId,
+            ...(scenario === "different head" && { head: original.head }),
+          });
+        const sourceId = approvalId;
+        approvalId = audit.append("task.operator-action", "task", taskId, {
+          ...initialDecision,
+          ...target,
+          answerer:
+            scenario === "missing reference"
+              ? human
+              : {
+                  ...human,
+                  carried: malformedMarker
+                    ? malformedCarryMarkers[
+                        scenario as keyof typeof malformedCarryMarkers
+                      ]
+                    : true,
+                },
+          ...((!malformedMarker || scenario === "false marker with a source") &&
+            scenario !== "carried marker without a source" && {
+              carriedFrom:
+                scenario === "missing reference"
+                  ? "missing-approval"
+                  : sourceId,
+            }),
+          ...(scenario === "different patchId" && { patchId: "changed" }),
+          ...(scenario === "different approval origin" && { origin: "cli" }),
+        });
+        if (authorizationId)
+          authorizationId = audit.append(
+            "task.merge-authorized",
+            "task",
+            taskId,
+            {
+              ...receipt,
+              approvalId,
+              tuple: target,
+              carriedFrom:
+                scenario === "reference is an approval, not an authorization"
+                  ? sourceId
+                  : authorizationId,
+              ...(scenario === "different method" && { method: "merge" }),
+              ...(scenario === "different reviewDigest" && {
+                reviewDigest: "changed",
+              }),
+              ...(scenario === "different origin" && { origin: "cli" }),
+            },
+          );
+        if (
+          scenario === "self reference" ||
+          scenario === "self authorization reference"
+        ) {
+          const id =
+            scenario === "self reference" ? approvalId : authorizationId!;
+          db.exec("DROP TRIGGER events_no_update");
+          db.query(
+            "UPDATE events SET data = json_set(data, '$.carriedFrom', ?) WHERE id = ?",
+          ).run(id, id);
+        }
+        previousBase = target.base!;
+      }
+      audit.append("task.publish-ready", "task", taskId, {
+        ...tuple,
+        number: tuple.prNumber,
+      });
+      const recorded = v2LatestReviewDecision(db, taskId)!;
+      return {
+        approval: { ...recorded, data: { ...recorded.data, ...tuple } },
+        authorizationId,
+      };
+    });
+
+    const valid =
+      scenario === "one rebase" ||
+      scenario === "two rebases" ||
+      scenario === "approval without a merge authorization";
+    if (scenario === "missing rebase" || scenario === "one rebase") {
+      const next = {
+        ...state,
+        baseMainCommit: "3".repeat(40),
+        candidateCommit: "4".repeat(40),
+        journalAttempt: state.journalAttempt + 1,
+      };
+      store.workflowWrite((db, audit) => {
+        audit.append("task.base-updated", "task", taskId, {
+          ...v2MergeTuple(next, versions.reviewRulesVersion),
+          previousBase: state.baseMainCommit,
+          carryApprovalId: approval.id,
+          humanApproval: true,
+        });
+        assert.equal(
+          v2RebaseApprovalSource(db, next)?.id,
+          valid ? approval.id : undefined,
+        );
+      });
+    }
+    store.workflowRead((db) => {
+      assert.equal(
+        v2MergeApproval(db, state, versions)?.id,
+        valid ? approval.id : undefined,
+      );
+      const authorization = v2MergeAuthorization(db, state, versions);
+      if (valid) {
+        assert.equal(
+          authorization?.trigger,
+          authorizationId ? "carried-human" : "goal-auto-merge",
+        );
+        if (authorizationId) assert.equal(authorization?.id, authorizationId);
+      } else {
+        assert.equal(authorization, null);
+        assert.equal(v2MergeAuthorization(db, state, versions, approval), null);
+      }
+    });
+    assert.equal(
+      store.restartV2MergeApproval(state)?.stage,
+      valid ? undefined : "human-review",
+    );
+    const invalidations = store
+      .listEvents({ subjectId: taskId, limit: 100 })
+      .filter(({ kind }) => kind === "task.approval-invalidated");
+    assert.equal(invalidations.length, valid ? 0 : 1);
+    if (!valid) {
+      assert.partialDeepStrictEqual(invalidations[0]?.data, {
+        approvalId: approval.id,
+        reason: "carry-source-unverified",
+      });
+      assert.equal(
+        store.v2TaskOperatorView(taskId)?.wait?.waitingFor,
+        "human-review",
+      );
+      if (malformedMarker)
+        store.workflowWrite((db, audit) => {
+          audit.append("task.operator-action", "task", taskId, {
+            ...approval.data,
+            revision: state.revision,
+          });
+          audit.append("task.stage-changed", "task", taskId, {
+            reason: "operator-approve",
+            to: "merge-queue",
+            revision: state.revision + 1,
+            base: tuple.base,
+            candidate: tuple.head,
+            prNumber: tuple.prNumber,
+            attempt: tuple.journalAttempt,
+          });
+          assert.equal(v2CarrySourceRequiresHumanReview(db, state), true);
+        });
+    }
+  });
+}
+
 test("Review tier evidence preserves the fields of a malformed saved event", () => {
   using f = fixtureWithTasks();
   const { store, taskId } = f;
@@ -964,7 +1256,7 @@ test("the latest review decision keeps malformed ancillary fields for display an
       approval,
     );
     assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, approval);
-    assert.equal(v2MergeApproval(db, state, versions)?.id, approvalId);
+    assert.equal(v2MergeApproval(db, state, versions), null);
     audit.append("task.base-updated", "task", taskId, {
       base,
       head,
@@ -974,10 +1266,13 @@ test("the latest review decision keeps malformed ancillary fields for display an
     // Malformed reasons cannot authorize carrying the human decision forward.
     assert.equal(v2RebaseApprovalSource(db, state), null);
   });
-  assert.equal(store.v2TaskOperatorView(taskId)?.merge?.approvalCarriedFrom, 7);
+  assert.equal(
+    store.v2TaskOperatorView(taskId)?.merge?.approvalCarriedFrom,
+    undefined,
+  );
   assert.equal(
     operatorTask(store, taskId)?.workflow?.merge?.approvalCarriedFrom,
-    7,
+    undefined,
   );
 
   store.workflowWrite((db, audit) => {

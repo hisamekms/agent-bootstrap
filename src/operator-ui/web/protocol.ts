@@ -1558,6 +1558,7 @@ export function validReviewTier(value: unknown): value is {
         "rule-approval-void",
         "rebase-collision",
         "human-approval-not-carried",
+        "carry-source-unverified",
         "ai-review-unavailable",
         "check-evidence-unavailable",
       ]),

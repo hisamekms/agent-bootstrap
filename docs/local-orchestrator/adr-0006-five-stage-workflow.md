@@ -985,7 +985,8 @@ Goal Y の Planner が、X の Task が `human-review` に入るまで起動し�
 | 承認の結び付け                                       | 承認を受け付けたとき                             | 承認の種類、基点のコミット、先頭のコミット、Check の定義の版、レビューのルールの版                 |
 | `goal.auto-merge-set`                                | D7 による Goal の承認時、Operator が変更したとき | Goal、設定の版、方法、操作者、来歴                                                                 |
 | `task.review-tier`、`task.rule-approval`             | PR の公開確認時、マージ待ちに入る前              | 階層、その理由、変更量、予測範囲外の件数、結び付けた組、Goal 設定の版、AI レビューの実行 ID        |
-| `task.approval-invalidated`、`task.approval-carried` | 承認の失効時、承認の引き継ぎ時                   | 変わった項目、前の承認 ID、新旧の基点と先頭、パッチ ID                                             |
+| `task.approval-invalidated`                          | 承認の失効時                                     | 変わった項目、対象の組、引き継ぎ元を確認できない場合は `approvalId` と `reason`                    |
+| `task.approval-carried`                              | 承認の引き継ぎ時                                 | 前の承認 ID、新旧の基点と先頭、パッチ ID                                                           |
 | マージキューの更新（rebase の結果）                  | 更新したブランチの push の前                     | 前後の先頭、前後の基点、結果（きれい、衝突、差分なし）、切れた承認、次の段階、続けた通し直しの回数 |
 | マージの直前の確認                                   | マージの前                                       | PR、リモートの先頭と基点、結び付けた組、合ったかどうか、合わなかったときの戻し先                   |
 | 人が承認したマージ                                   | マージの前                                       | PR、先頭と基点のコミット、操作者、結び付いた承認、操作 ID                                          |

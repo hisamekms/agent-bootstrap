@@ -28,6 +28,7 @@ import {
 import { holdReason, researcherUnavailable } from "./operator-attention.ts";
 import { MISSING_GOAL_DEPENDENCY } from "./display-text.ts";
 import type { Connection, OrchestratorStore } from "./store.ts";
+import { carrySourceUnverified } from "./workflow-store.ts";
 
 export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
@@ -731,7 +732,10 @@ function readInbox(
         break;
       }
       case "task-v2-review":
-        title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
+        title =
+          row.code === carrySourceUnverified
+            ? `Task ${task} の引き継ぎ元を確認できません。再承認待ち (PR #${row.prNumber})`
+            : `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
         next = `CLI で \`agent-bootstrap task-review ${shellWord(task ?? "")} approve --merge squash\`、承認のみは \`agent-bootstrap task-review ${shellWord(task ?? "")} approve\`、修正依頼は \`agent-bootstrap task-review ${shellWord(task ?? "")} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
         break;
       case "task-v2-already-applied":
