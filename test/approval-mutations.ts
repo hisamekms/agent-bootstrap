@@ -200,7 +200,7 @@ const wiring = [
     after: "true &&",
     assertionFailure: true,
     test: [
-      "two malformed saved review records for one Task are repaired and reported once",
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
       "test/task-publish.test.ts",
     ],
   },
@@ -218,7 +218,7 @@ const wiring = [
     ],
     assertionFailure: true,
     test: [
-      "same-tuple malformed review reasons are repaired when the open PR is recorded again",
+      "clean sibling rebase uses the correct review path for human-malformed-reasons",
       "test/task-publish.test.ts",
     ],
   },
