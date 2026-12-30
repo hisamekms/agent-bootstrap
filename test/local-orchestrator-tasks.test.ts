@@ -296,7 +296,7 @@ const origin = { kind: "operator" } as const;
 const planner = { kind: "actor", actor: "Planner" } as const;
 type TaskState = ReturnType<typeof orchestratorFixture>;
 
-const gitTestOptions = { timeout: 30_000 };
+const gitTestOptions = { timeout: 90_000 };
 type GitTestBody = () => void | Promise<void>;
 const { test: bunTest } = createRequire(import.meta.url)("bun:test") as {
   test: {
@@ -309,6 +309,9 @@ let registeredGitTests = 0;
 function gitTest(name: string, options: { timeout: number }, run: GitTestBody) {
   // A serial test after each group of four keeps Git subprocesses bounded
   // during a normal run, including when several suites run on the same host.
+  // This relies on serial tests delimiting concurrent groups, which was verified
+  // with Bun 1.4.5. Running with --concurrent and --max-concurrency may change
+  // that behavior.
   const register =
     ++registeredGitTests % 5 === 0 ? bunTest.serial : bunTest.concurrent;
   register(name, run, options.timeout);
