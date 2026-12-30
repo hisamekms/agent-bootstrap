@@ -1680,8 +1680,9 @@ review until an operator approves it. Workplace displays a normalized human
 tier with the `review-tier-reasons-invalid` reason.
 
 The host adds `malformedReasons: true` to the first normalized event per Task
-and reports the Task ID and `review-tier-reasons-invalid`. The normalized event
-omits the malformed value and its shape. The host keeps the reason when it
+and reports the Task ID and `review-tier-reasons-invalid`. If the malformed
+record already has this marker, each repair carries it forward. The normalized
+event omits the malformed value and its shape. The host keeps the reason when it
 reevaluates the same tier inputs, including after diff access recovers. The
 review tuple consists of the head, base, journal attempt, review-rules version,
 Goal auto-merge setting revision, Check configuration version, Check version,
@@ -1696,7 +1697,8 @@ reevaluates the new inputs on their own.
 `review-tier-reasons-invalid` が付いた人の階層を表示します。
 
 Task ごとに最初の正規化記録に `malformedReasons: true` を付け、通知には
-Task ID と `review-tier-reasons-invalid` を出します。正規化記録には壊れた値や
+Task ID と `review-tier-reasons-invalid` を出します。壊れた記録の側にこの印が
+あれば、修復のたびに引き継ぎます。正規化記録には壊れた値や
 壊れ方を残しません。差分が再び読める場合も、同じ組の階層を再評価するときは
 理由を引き継ぎます。組には head、base、試行番号、レビュー規則の版、Goal の
 自動マージ設定の revision、検査設定の版、検査の版、検査が最新かどうかが

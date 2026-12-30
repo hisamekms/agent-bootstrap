@@ -1251,26 +1251,6 @@ for (const [label, overrides] of [
   ["numeric tier", { tier: 7 }],
   ["unknown tier", { tier: "future-tier" }],
   ["string paths", { paths: "x" }],
-  [
-    "too many review reasons",
-    {
-      reasons: [
-        "project-human-only",
-        "goal-auto-merge-off",
-        "human-review-paths",
-        "repository-control-paths",
-        "protected-paths",
-        "check-approval",
-        "size-limit",
-        "diff-unavailable",
-        "rule-approval-void",
-        "rebase-collision",
-        "human-approval-not-carried",
-        "carry-source-unverified",
-        "review-tier-reasons-invalid",
-      ],
-    },
-  ],
   ["duplicate review reasons", { reasons: ["size-limit", "size-limit"] }],
   ["too many review paths", { paths: Array(33).fill("src/file.ts") }],
   ["control character review path", { paths: ["src/\u0001file.ts"] }],
@@ -1356,6 +1336,47 @@ test("Review tier evidence keeps well-formed AI and human tiers", () => {
       paths: savedTierPayload.paths,
     });
   }
+});
+
+test("Review tier evidence preserves the marker on an older matching broken binding", () => {
+  using f = fixtureWithTasks();
+  const damaged = recordSavedTier(f.store, f.taskId, {
+    checksCurrent: 1,
+    malformedReasons: true,
+  });
+  assert.deepEqual(damaged, {
+    malformed: true,
+    marked: true,
+    review: {
+      tier: "human",
+      reasons: ["review-tier-reasons-invalid"],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+    },
+  });
+  const state = f.store.knownV2Task(f.taskId)!;
+  const versions = f.store.v2MergeVersions(state);
+  f.store.workflowWrite((db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...v2MergeTuple(state, versions.reviewRulesVersion),
+      head: "c".repeat(40),
+      tier: "ai",
+      reasons: [],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+      checksCurrent: v2ChecksCurrent(db, state, versions),
+    }),
+  );
+
+  const saved = f.store.workflowRead((db) =>
+    v2ReviewTierEvidence(db, state, versions),
+  );
+  assert.equal(saved?.malformed, true);
+  assert.equal(saved?.marked, true);
 });
 
 test("Review tier evidence checks the latest binding before using an older match", () => {

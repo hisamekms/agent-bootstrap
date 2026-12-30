@@ -25,10 +25,36 @@ import {
   validProjectInstructions,
   validOutputLanguageSettings,
   validTaskChanges,
+  validReviewTier,
   type Activity,
   type PanelInboxItem,
   type Problem,
 } from "../src/operator-ui/web/protocol.ts";
+import {
+  REVIEW_TIER_REASON_LIMIT,
+  reviewTierReasonValues,
+} from "../src/local-orchestrator/review-reasons.ts";
+
+test("Workplace validates review tier reason limits and uniqueness", () => {
+  assert.equal(REVIEW_TIER_REASON_LIMIT, reviewTierReasonValues.length);
+  const base = { tier: "human", reasons: ["size-limit"], paths: [] };
+  assert.equal(validReviewTier(base), true);
+  assert.equal(
+    validReviewTier({ ...base, reasons: ["size-limit", "size-limit"] }),
+    false,
+  );
+  assert.equal(
+    validReviewTier({
+      ...base,
+      reasons: [...reviewTierReasonValues, "bogus"],
+    }),
+    false,
+  );
+  assert.equal(
+    validReviewTier({ ...base, reasons: [...reviewTierReasonValues] }),
+    true,
+  );
+});
 
 test("Workplace accepts bounded review correction metadata", () => {
   const taskRefs = Array.from({ length: 50 }, (_, i) => `G1-${i + 1}`);

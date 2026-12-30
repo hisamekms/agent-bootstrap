@@ -65,8 +65,11 @@ import {
   type ReviewAutoMerge,
   type ReviewTier,
 } from "./review-tier.ts";
-import type { ReviewTierReason } from "./review-reasons.ts";
-import { plainText } from "./review-reasons.ts";
+import {
+  REVIEW_TIER_PATH_LIMIT,
+  plainText,
+  type ReviewTierReason,
+} from "./review-reasons.ts";
 import {
   consecutiveDiagnosisReplans,
   plannerCreatedTask,
@@ -3933,7 +3936,8 @@ export class OrchestratorStore {
       if (!plainText(path)) continue;
       if (path.length > 256) continue;
       pathBytes += Buffer.byteLength(JSON.stringify(path)) + 1;
-      if (preview.length === 32 || pathBytes > byteLimit) break;
+      if (preview.length === REVIEW_TIER_PATH_LIMIT || pathBytes > byteLimit)
+        break;
       preview.push(path);
     }
     return preview;
