@@ -18,6 +18,7 @@ import type {
   v2RecoveryWait,
   v2ReviewTierEvidence,
 } from "./workflow-store.ts";
+import { carrySourceUnverified } from "./workflow-store.ts";
 
 type OperatorViewFacts<Hold extends string> = {
   state: ReadV2Task & { holdReason: Hold | null };
@@ -35,6 +36,7 @@ type OperatorViewFacts<Hold extends string> = {
   originalHoldReason: string | undefined;
   carryPending: boolean;
   publishReady: boolean;
+  carrySourceRejected?: boolean;
   approval: {
     kind: NonNullable<ReturnType<typeof v2MergeApproval>>["kind"];
     ready: number;
@@ -75,6 +77,7 @@ export function buildV2TaskOperatorView<Hold extends string>({
   originalHoldReason,
   carryPending,
   publishReady,
+  carrySourceRejected,
   approval,
   authorization,
   mergeMethodRejected,
@@ -106,7 +109,9 @@ export function buildV2TaskOperatorView<Hold extends string>({
   };
   const humanWait =
     state.stage === "human-review"
-      ? !state.holdReason && publishReady && reviewTier?.tier !== "ai"
+      ? !state.holdReason &&
+        publishReady &&
+        (carrySourceRejected || reviewTier?.tier !== "ai")
         ? "human-review"
         : undefined
       : mergeReady && !hostAuthorized
@@ -254,6 +259,8 @@ export function buildV2TaskOperatorView<Hold extends string>({
       ...(remoteEnforcementUnverified && {
         reason: "remote-enforcement-unverified",
       }),
+      ...(humanWait === "human-review" &&
+        carrySourceRejected && { reason: carrySourceUnverified }),
       nextAutomatic: recoveryWait
         ? recovery?.kind === "time"
           ? new Date(recovery.retryAtMs).toISOString()

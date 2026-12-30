@@ -1656,15 +1656,37 @@ strict remote enforcement for this trigger. If enforcement is absent or
 unverified, the Task waits for `task.merge` with
 `remote-enforcement-unverified`. An operator who authorizes the current
 tuple can proceed with any enforcement status.
-A carried human merge authorization is usable only if the host can trace
-each link to its source approval and matching rebase record. If any link
-cannot be verified, the Task waits for `task.merge` or uses the Goal's
-auto-merge setting when it authorizes the merge.
+The host verifies each link in the chain of carried human approvals against
+its source approval and rebase record. It also verifies any carried merge
+authorization. If any link cannot be verified, the host records
+`task.approval-invalidated` with reason `carry-source-unverified` and waits
+for fresh human approval. Goal auto-merge can use a carried human approval
+only after the host verifies the entire chain.
 A carried approval by itself waits for `task.merge` when Goal auto-merge
 is off. When it is on, the Goal switch authorizes the merge as for any
 valid approval, and verified strict remote enforcement is still required.
 An older approval without recorded patch or tier evidence goes through
 human review again.
+
+引き継がれた人の承認は、rebase の記録を順にたどって元の人の承認を
+確認できたときに有効です。マージの許可も引き継いでいる場合は、元の許可を
+照合します。出所を確認できない場合、ホストは承認 ID と
+`carry-source-unverified` を `task.approval-invalidated` に記録し、
+Goal の自動マージが有効でも、受付箱に再承認待ちとして表示します。
+main の更新で clean rebase が繰り返されたり、修正依頼で候補が変わったり
+しても、改めて人が承認するまで、公開する組ごとにレビューの階層を
+「人」にします。Task 詳細の待機理由と階層の理由は
+`carry-source-unverified` です。`human-approval-not-carried` は、
+rebase 後にそれまでの人の承認を引き継げなかった場合の理由です。
+現在の PR を確認して改めて `approve` してください。承認後に明示的に
+マージを許可するには `task.merge` を使います。続けない場合は
+`withdraw` で取り下げられます。
+
+`answerer.carried` または `carriedFrom` が記録された人の承認は、
+引き継ぎとして検査します。`answerer.carried` の値は `true` のみ有効で、
+`"true"`、`1`、`{}`、`false`、`null` などの値は無効化して監査に記録します。
+デプロイ直後は、旧版が記録した進行中の引き継ぎ承認が受付箱に再承認待ちとして
+出ることがあります。
 
 When a clean rebase from the merge queue requires another Check run, the host
 charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time

@@ -2590,6 +2590,94 @@ function v2ApprovalCarrySource(
   return validDecision ? { id: sourceId, data: source, tuple } : null;
 }
 
+type ReviewDecision = NonNullable<ReturnType<typeof v2LatestReviewDecision>>;
+
+function humanApprovalHasCarry(data: RecordedReviewDecision) {
+  return (
+    storedObject(data.answerer)?.carried !== undefined ||
+    data.carriedFrom !== undefined
+  );
+}
+
+function v2HumanApprovalCarryVerified(
+  db: Connection,
+  taskId: string,
+  approval: ReviewDecision,
+) {
+  if (approval.kind !== "human") return true;
+  let current: Pick<ReviewDecision, "id" | "data"> = approval;
+  while (humanApprovalHasCarry(current.data)) {
+    const marker = storedObject(current.data.answerer)?.carried;
+    if (marker !== undefined && marker !== true) return false;
+    const source = v2ApprovalCarrySource(db, taskId, current, "human");
+    if (!source || source.data.origin !== current.data.origin) return false;
+    // 承認だけを引き継ぐ場合もある。マージ許可の参照があれば、その記録も照合する。
+    const carriedAuthorization = db
+      .query<{ id: string }>(
+        `SELECT id FROM events WHERE subject_id = ? AND subject_kind = 'task'
+           AND kind = 'task.merge-authorized'
+           AND json_extract(data, '$.approvalId') = ?
+           AND json_extract(data, '$.carriedFrom') IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(taskId, current.id);
+    if (
+      carriedAuthorization &&
+      !readV2HumanMergeAuthorization(db, taskId, current, carriedAuthorization)
+    )
+      return false;
+    current = source;
+  }
+  return true;
+}
+
+export function v2UnverifiedHumanApprovalCarry(db: Connection, taskId: string) {
+  const approval = v2LatestReviewDecision(db, taskId);
+  return approval?.data.action === "approve" &&
+    storedObject(approval.data.answerer)?.kind === "human" &&
+    !v2HumanApprovalCarryVerified(db, taskId, approval)
+    ? approval
+    : null;
+}
+
+export const carrySourceUnverified = "carry-source-unverified";
+
+export function v2CarrySourceRequiresHumanReview(
+  db: Connection,
+  state: V2Task,
+) {
+  // 無効化の記録はその組に結び付く。再承認の要求は候補が変わっても残す。
+  return !!db
+    .query(
+      `SELECT 1 FROM events invalidated
+       WHERE invalidated.subject_id = ?1 AND invalidated.subject_kind = 'task'
+         AND invalidated.kind = 'task.approval-invalidated'
+         AND json_extract(invalidated.data, '$.reason') = ?2
+         AND NOT EXISTS (
+           SELECT 1 FROM events approval JOIN events approved
+             ON approved.subject_id = approval.subject_id
+             AND approved.subject_kind = 'task' AND approved.kind = 'task.stage-changed'
+             AND approved.rowid > approval.rowid
+             AND json_extract(approved.data, '$.reason') = 'operator-approve'
+             AND json_extract(approved.data, '$.to') = 'merge-queue'
+             AND json_extract(approved.data, '$.revision') = json_extract(approval.data, '$.revision') + 1
+             AND json_extract(approved.data, '$.base') = json_extract(approval.data, '$.base')
+             AND json_extract(approved.data, '$.candidate') = json_extract(approval.data, '$.head')
+             AND json_extract(approved.data, '$.prNumber') = json_extract(approval.data, '$.prNumber')
+             AND json_extract(approved.data, '$.attempt') = json_extract(approval.data, '$.journalAttempt')
+           WHERE approval.subject_id = invalidated.subject_id AND approval.subject_kind = 'task'
+             AND approval.kind = 'task.operator-action' AND approval.rowid > invalidated.rowid
+             AND json_extract(approval.data, '$.action') = 'approve'
+             AND json_extract(approval.data, '$.answerer.kind') = 'human'
+             AND json_extract(approval.data, '$.origin') IN ('cli', 'operator-ui')
+             AND json_type(approval.data, '$.answerer.carried') IS NULL
+             AND json_type(approval.data, '$.carriedFrom') IS NULL
+         )
+       LIMIT 1`,
+    )
+    .get(state.taskId, carrySourceUnverified);
+}
+
 // レビューは、引き継ぎ元をたどって最初に承認された候補に照合する。
 export function v2CarriedRuleReviewTuple(
   db: Connection,
@@ -2612,6 +2700,8 @@ export function v2MergeApproval(
 ) {
   const approval = v2LatestReviewDecision(db, state.taskId);
   if (!approval) return null;
+  if (v2CarrySourceRequiresHumanReview(db, state)) return null;
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const id = makeMergeApprovalId(approval.id);
   if (!id.ok) return null;
   const { data } = approval;
@@ -2764,7 +2854,11 @@ export function v2RebaseRequiresHumanReview(db: Connection, state: V2Task) {
 }
 
 export function v2RebaseMustKeepHumanReview(db: Connection, state: V2Task) {
-  if (v2RebaseRequiresHumanReview(db, state)) return true;
+  if (
+    v2RebaseRequiresHumanReview(db, state) ||
+    v2CarrySourceRequiresHumanReview(db, state)
+  )
+    return true;
   if (state.stage !== "merge-queue") return false;
   const row = latestReviewDecisionRow(db, state.taskId);
   if (!row || row.kind === "task.rule-approval") return false;
@@ -2800,6 +2894,7 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
   const data = { ...approval.data, aiReviewRunId, patchId };
   if (approval.kind === "rule")
     return { ...approval, kind: "rule" as const, data };
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const answerer = storedObject(data.answerer);
   return humanReviewApprovalRecorded(
     approvalText(action) ?? "",
@@ -2845,7 +2940,7 @@ function readV2HumanMergeAuthorization(
   db: Connection,
   taskId: string,
   approval: { id: string; data: RecordedReviewDecision },
-  reference?: { id: MergeApprovalId; before: number },
+  reference?: { id: string; before?: number },
 ): HumanMergeAuthorization | null {
   const { data: tuple } = approval;
   const {
@@ -2943,6 +3038,8 @@ export function v2MergeAuthorization(
   humanOnly = false,
 ) {
   if (!approval) return null;
+  if (v2CarrySourceRequiresHumanReview(db, state)) return null;
+  if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const human = v2HumanMergeAuthorization(db, state.taskId, approval);
   if (human)
     return {
