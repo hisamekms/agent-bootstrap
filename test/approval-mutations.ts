@@ -158,6 +158,89 @@ const wiring = [
       "test/db-read-boundary.test.ts",
     ],
   })),
+  ...[
+    ["numeric tier", '(tier !== "ai" && tier !== "human") ||'],
+    [
+      "missing reasons",
+      "!Array.isArray(reasons) ||\n    !reasons.every(knownReviewTierReason) ||",
+      "(Array.isArray(reasons) && !reasons.every(knownReviewTierReason)) ||",
+    ],
+    ["unknown reason entry", "!reasons.every(knownReviewTierReason) ||"],
+    ["string paths", "!storedStrings(paths) ||"],
+    ["negative outsidePredicted", "!reviewTierCount(outsidePredicted) ||"],
+    ["null outsidePredictedPaths", "!storedStrings(outsidePredictedPaths) ||"],
+    [
+      "boolean changedFiles",
+      "(changedFiles !== undefined && !reviewTierCount(changedFiles)) ||",
+    ],
+    [
+      "null changedLines",
+      "(changedLines !== undefined && !reviewTierCount(changedLines)) ||",
+    ],
+    ["boolean journalAttempt", "!reviewTierCount(journalAttempt) ||"],
+    [
+      "boolean goalAutoMergeRevision",
+      "!reviewTierCount(goalAutoMergeRevision) ||",
+    ],
+    [
+      "numeric head",
+      'typeof head !== "string" ||\n    typeof base !== "string" ||',
+      'typeof base !== "string" ||',
+    ],
+    [
+      "numeric base",
+      'typeof base !== "string" ||\n    !reviewTierCount(journalAttempt) ||',
+      "!reviewTierCount(journalAttempt) ||",
+    ],
+    [
+      "null reviewRulesVersion",
+      'typeof reviewRulesVersion !== "string" ||\n    !reviewTierCount(goalAutoMergeRevision) ||',
+      "!reviewTierCount(goalAutoMergeRevision) ||",
+    ],
+    [
+      "string checksCurrent",
+      'typeof checksCurrent !== "boolean"\n  )\n    return false;',
+      "false\n  )\n    return false;",
+    ],
+    [
+      "missing checkConfigVersion",
+      '(checkConfigVersion !== null && typeof checkConfigVersion !== "string") ||',
+    ],
+    [
+      "missing checkVersion",
+      '(checkVersion !== null && typeof checkVersion !== "string") ||\n    typeof checksCurrent !== "boolean"',
+      'typeof checksCurrent !== "boolean"',
+    ],
+    ["string prNumber", "(prNumber !== null && !reviewTierCount(prNumber)) ||"],
+    [
+      "numeric malformedReasons marker",
+      '(malformedReasons !== undefined && typeof malformedReasons !== "boolean")',
+      "false",
+    ],
+  ].map(([field, before, after]) => ({
+    label: `saved review tier accepts ${field}`,
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: before!,
+    after: after ?? "",
+    assertionFailure: true,
+    test: [
+      `Review tier evidence normalizes ${field}$`,
+      "test/db-read-boundary.test.ts",
+    ],
+  })),
+  {
+    label: "review tier skips the latest binding check for a nonmatching tuple",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
+    after:
+      "if (!saved) return malformedReviewTier();\n  if (!latest.matchesTuple) {",
+    assertionFailure: true,
+    test: [
+      "Review tier evidence checks the latest binding before using an older match",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
   {
     label: "Publisher marks every malformed review tier record",
     path: "src/publish/tasks.ts",
@@ -166,7 +249,7 @@ const wiring = [
     after: "{ ...evidence, malformedReasons: true }",
     assertionFailure: true,
     test: [
-      "two malformed saved review records for one Task",
+      "multiple malformed saved review records for one Task",
       "test/task-publish.test.ts",
     ],
   },
@@ -177,7 +260,7 @@ const wiring = [
     after: "true",
     assertionFailure: true,
     test: [
-      "two malformed saved review records for one Task",
+      "multiple malformed saved review records for one Task",
       "test/task-publish.test.ts",
     ],
   },
@@ -231,7 +314,7 @@ const wiring = [
     after: "return null;",
     assertionFailure: true,
     test: [
-      "two malformed saved review records for one Task",
+      "multiple malformed saved review records for one Task",
       "test/task-publish.test.ts",
     ],
   },
@@ -831,8 +914,8 @@ const testArgs = [
     "a matching human reapproval and stage change clears the carry review wait",
     "Publisher replaces malformed saved review reasons with an array",
     "carry invalidation binding rejects a mismatch",
-    "Review tier evidence preserves malformed saved reason shapes",
-    "two malformed saved review records for one Task",
+    "Review tier evidence",
+    "multiple malformed saved review records for one Task",
     "malformed saved review reasons require human review after approval invalidation",
     "malformed saved review reasons keep human review when the diff recovers",
     "clean rebase preserves renewed human review",

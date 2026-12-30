@@ -20,6 +20,7 @@ import {
 } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { reviewTierReasonsInvalid } from "../local-orchestrator/review-reasons.ts";
+import type { ReviewTier } from "../local-orchestrator/review-tier.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -110,7 +111,6 @@ import {
   v2PublishReady,
   v2PlannerOverturnBoundaryHeld,
   type V2Task,
-  type RecordedReviewTier,
   type V2AlreadyApplied,
   type V2TaskChange,
   type WorkflowAudit,
@@ -196,10 +196,6 @@ function prDescriptionEvidence(
   if (humanApproved) return "human-approved";
   if (digest === undefined) return "legacy";
   return digest === null ? "unavailable" : "recorded";
-}
-
-function reviewReasonList(reasons: unknown): unknown[] {
-  return Array.isArray(reasons) ? reasons : [];
 }
 
 async function screen(
@@ -1792,7 +1788,7 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: RecordedReviewTier;
+      tier: ReviewTier;
     },
   ) {
     const { versions, tier } = evaluation;
@@ -1808,7 +1804,7 @@ export class TaskPublisher {
   async #reviewTier(state: Candidate) {
     const { store, git } = this.#o;
     const versions = store.v2MergeVersions(state);
-    const { pending, source, humanRebase, carryRejected, reviewRun, previous } =
+    const { pending, source, humanRebase, carryRejected, reviewRun, saved } =
       store.workflowRead((db) => {
         const pending = store.v2CarriedReviewPending(db, state);
         return {
@@ -1817,14 +1813,13 @@ export class TaskPublisher {
           humanRebase: v2RebaseRequiresHumanReview(db, state),
           carryRejected: v2CarrySourceRequiresHumanReview(db, state),
           reviewRun: store.v2ReviewRun(db, state),
-          previous: v2ReviewTierEvidence(db, state, versions),
+          saved: v2ReviewTierEvidence(db, state, versions),
         };
       });
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
-    const malformedReasons = Boolean(
-      previous && !Array.isArray(previous.reasons),
-    );
-    const previousReasons = reviewReasonList(previous?.reasons);
+    const previous = saved?.review;
+    const malformedReasons = saved?.malformed ?? false;
+    const previousReasons = previous?.reasons ?? [];
     const reasonsInvalid =
       malformedReasons || previousReasons.includes(reviewTierReasonsInvalid);
     if (
@@ -1877,11 +1872,8 @@ export class TaskPublisher {
       tier: reasonsInvalid
         ? {
             ...tier,
-            tier: "human",
-            reasons: [
-              ...reviewReasonList(tier.reasons),
-              reviewTierReasonsInvalid,
-            ],
+            tier: "human" as const,
+            reasons: [...tier.reasons, reviewTierReasonsInvalid],
           }
         : tier,
       malformedReasons,
@@ -2009,7 +2001,7 @@ export class TaskPublisher {
   ) {
     const malformedAuditExists = db
       .query(
-        "SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.review-tier' AND json_extract(data, '$.malformedReasons') = 1 LIMIT 1",
+        "SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.review-tier' AND json_type(data, '$.malformedReasons') = 'true' LIMIT 1",
       )
       .get(taskId);
     audit.append(
@@ -2024,14 +2016,11 @@ export class TaskPublisher {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
-  #forceHumanReviewTier(
-    tier: RecordedReviewTier,
-    carryRejected: boolean,
-  ): RecordedReviewTier {
+  #forceHumanReviewTier(tier: ReviewTier, carryRejected: boolean): ReviewTier {
     const reason = carryRejected
       ? carrySourceUnverified
       : "human-approval-not-carried";
-    const savedReasons = reviewReasonList(tier.reasons);
+    const savedReasons = tier.reasons;
     const reasons = carryRejected
       ? savedReasons.filter((reason) => reason !== "human-approval-not-carried")
       : savedReasons;
@@ -2055,7 +2044,7 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: Pick<RecordedReviewTier, "reasons">;
+      tier: Pick<ReviewTier, "reasons">;
       run: string | undefined;
     },
     patchId: string,
@@ -2069,15 +2058,13 @@ export class TaskPublisher {
       source.data.reviewRulesVersion !== versions.reviewRulesVersion ||
       !v2ChecksCurrent(db, state, versions) ||
       !run ||
-      reviewReasonList(tier.reasons).includes("diff-unavailable")
+      tier.reasons.includes("diff-unavailable")
     )
       return false;
     const approvedReasons = source.data.humanReasons;
-    if (!Array.isArray(tier.reasons))
-      throw new TypeError("Invalid saved review tier reasons");
     if (
       tier.reasons.some(
-        (reason: unknown) =>
+        (reason) =>
           reason !== "goal-auto-merge-off" &&
           reason !== "project-human-only" &&
           !approvedReasons.some((approved) => approved === reason),
@@ -2195,7 +2182,11 @@ export class TaskPublisher {
             evaluation.tier.tier !== "ai" ||
             v2ChecksCurrent(db, candidate, current)
           ) {
-            const previous = v2ReviewTierEvidence(db, candidate, current);
+            const previous = v2ReviewTierEvidence(
+              db,
+              candidate,
+              current,
+            )?.review;
             if (
               !previous ||
               (!carried &&

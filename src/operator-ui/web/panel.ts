@@ -9419,7 +9419,8 @@ export function taskWorkflowControls(
         "rebase-collision": "rebase で変更が衝突した",
         "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
         [carrySourceUnverified]: "人の承認の引き継ぎ元を確認できない",
-        [reviewTierReasonsInvalid]: "保存されたレビュー理由の形式が正しくない",
+        [reviewTierReasonsInvalid]:
+          "保存されたレビュー階層の記録形式が正しくない",
         "ai-review-unavailable": "AI レビューの記録を確認できない",
         "check-evidence-unavailable":
           "現在の設定に対応する検査結果を確認できない",
