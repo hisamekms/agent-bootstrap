@@ -155,6 +155,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
@@ -171,7 +172,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { CLAUDE_WORKER_USAGE_MARKER } from "../src/claude-code.ts";
 import {
@@ -295,10 +296,26 @@ const origin = { kind: "operator" } as const;
 const planner = { kind: "actor", actor: "Planner" } as const;
 type TaskState = ReturnType<typeof orchestratorFixture>;
 
-// Serial tests delimit groups of concurrent Git tests; this ordering behavior was
-// verified with Bun 1.4.5. Running with --concurrent and --max-concurrency may
-// change that grouping, so keep the per-test timeout independent of the group size.
 const gitTestOptions = { timeout: 90_000 };
+type GitTestBody = () => void | Promise<void>;
+const { test: bunTest } = createRequire(import.meta.url)("bun:test") as {
+  test: {
+    concurrent(name: string, run: GitTestBody, timeout: number): void;
+    serial(name: string, run: GitTestBody, timeout: number): void;
+  };
+};
+let registeredGitTests = 0;
+
+function gitTest(name: string, options: { timeout: number }, run: GitTestBody) {
+  // A serial test after each group of four keeps Git subprocesses bounded
+  // during a normal run, including when several suites run on the same host.
+  // This relies on serial tests delimiting concurrent groups, which was verified
+  // with Bun 1.4.5. Running with --concurrent and --max-concurrency may change
+  // that behavior.
+  const register =
+    ++registeredGitTests % 5 === 0 ? bunTest.serial : bunTest.concurrent;
+  register(name, run, options.timeout);
+}
 
 function privateMsbHome(parent: string): string {
   const home = join(parent, "msb-home");
@@ -1028,6 +1045,51 @@ function command(
   return result.stdout;
 }
 
+const goalBaseTemplates = new Map<
+  boolean,
+  ReturnType<typeof createGoalBaseTemplate>
+>();
+
+after(() => {
+  for (const template of goalBaseTemplates.values()) template.temp.remove();
+});
+
+function createGoalBaseTemplate(mainAhead: boolean) {
+  const temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-goal-base-template-"),
+  );
+  const root = temp.path;
+  const repoRoot = join(root, "source");
+  const bare = join(root, "repository.git");
+  const git = (args: string[]) => fixtureGit(repoRoot, ...args).trim();
+  const bareGit = (args: string[]) => git([`--git-dir=${bare}`, ...args]);
+  try {
+    mkdirSync(repoRoot);
+    git(["init", "--template=", "--initial-branch=main"]);
+    git(["commit", "--allow-empty", "-m", "old main"]);
+    const remoteBase = git(["rev-parse", "HEAD"]);
+    if (mainAhead) {
+      writeFileSync(join(repoRoot, "local-only-config"), "protected change\n");
+      git(["add", "local-only-config"]);
+      git(["commit", "-m", "local main ahead"]);
+    }
+    const base = git(["rev-parse", "HEAD"]);
+    mkdirSync(bare, { mode: 0o700 });
+    bareGit(["init", "--bare", "--template="]);
+    git(["push", bare, `${base}:refs/heads/template`]);
+    bareGit(["update-ref", "-d", "refs/heads/template"]);
+    writeFileSync(join(repoRoot, "on-new-main"), "new main\n");
+    git(["add", "on-new-main"]);
+    git(["commit", "-m", "new main"]);
+    const next = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-b", "work", base]);
+    return { temp, repoRoot, bare, base, next, remoteBase };
+  } catch (error) {
+    temp.remove();
+    throw error;
+  }
+}
+
 function goalBaseFixture(
   state: TaskState,
   recordBase = true,
@@ -1041,31 +1103,24 @@ function goalBaseFixture(
   const env = configEnv(root);
   const directory = projectStateDirectory("source", env);
   const bare = join(directory, "repository.git");
-  mkdirSync(repoRoot);
+  let template = goalBaseTemplates.get(mainAhead);
+  if (!template) {
+    template = createGoalBaseTemplate(mainAhead);
+    goalBaseTemplates.set(mainAhead, template);
+  }
+  // Copy both repositories so refs, objects and working files are test-local.
+  cpSync(template.repoRoot, repoRoot, { recursive: true });
+  addProject(repoRoot, undefined, env);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  cpSync(template.bare, bare, { recursive: true });
+  const { base, next, remoteBase } = template;
   const git = (args: string[]) =>
     String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
   const bareGit = (args: string[]) => git([`--git-dir=${bare}`, ...args]);
-  git(["init", "--template=", "--initial-branch=main"]);
-  git(["commit", "--allow-empty", "-m", "old main"]);
-  const remoteBase = git(["rev-parse", "HEAD"]);
-  if (mainAhead) {
-    writeFileSync(join(repoRoot, "local-only-config"), "protected change\n");
-    git(["add", "local-only-config"]);
-    git(["commit", "-m", "local main ahead"]);
-  }
-  addProject(repoRoot, undefined, env);
-  mkdirSync(bare, { recursive: true, mode: 0o700 });
-  const base = git(["rev-parse", "HEAD"]);
   const goalId = goal(store, policies, "base", title, extraPath);
   const ref = `refs/heads/${goalBranch(goalId)}`;
-  bareGit(["init", "--bare", "--template="]);
-  git(["push", bare, `${base}:${ref}`]);
+  bareGit(["update-ref", ref, base]);
   if (recordBase) store.recordGoalCommit(goalId, base, "base");
-  writeFileSync(join(repoRoot, "on-new-main"), "new main\n");
-  git(["add", "on-new-main"]);
-  git(["commit", "-m", "new main"]);
-  const next = git(["rev-parse", "HEAD"]);
-  git(["checkout", "-b", "work", base]);
   const phrase = `update-goal-base ${goalId} ${next.slice(0, 12)}`;
   const events = () =>
     store
@@ -1398,7 +1453,7 @@ for (const scenario of [
   "timeout with masking error",
   "timeout with cleanup failure",
 ] as const) {
-  test(
+  gitTest(
     `Verification revision notes with ${scenario}`,
     gitTestOptions,
     async () => {
@@ -2196,7 +2251,7 @@ test("v2 raw Reviewer diagnostics screen the full answer before clipping", () =>
   }
 });
 
-test(
+gitTest(
   "strict review concerns retain raw answers and operator retries start fresh journals",
   gitTestOptions,
   async () => {
@@ -2389,7 +2444,7 @@ for (const scenario of [
   "structured-output-exhausted",
   "correction-error",
 ] as const)
-  test(
+  gitTest(
     {
       "screened-findings":
         "Task Reviewer keeps only the final malformed answer for screened operator findings",
@@ -2893,7 +2948,7 @@ function reviewerCorrectionTest(
   };
 }
 
-test(
+gitTest(
   "Worker and Task Reviewer receive fresh instruction records from the pinned Goal base on every run",
   gitTestOptions,
   async () => {
@@ -3203,7 +3258,7 @@ test(
 );
 
 for (const role of ["Worker", "Reviewer"] as const) {
-  test(
+  gitTest(
     `an oversized ${role} instruction blocks that role before launch`,
     gitTestOptions,
     async () => {
@@ -3281,7 +3336,7 @@ for (const role of ["Worker", "Reviewer"] as const) {
   );
 }
 
-test(
+gitTest(
   "a missing pinned instruction base fails the Task before any sandbox",
   gitTestOptions,
   async () => {
@@ -3391,7 +3446,7 @@ test("a Task setup fallback reports base-unavailable before launching an Executo
 });
 
 for (const injected of [false, true])
-  test(
+  gitTest(
     `the first Task of an unpinned dependent Goal imports ${injected ? "the freshly checked live base" : "local main in standalone mode"}`,
     gitTestOptions,
     async () => {
@@ -3455,7 +3510,7 @@ for (const injected of [false, true])
     },
   );
 
-test(
+gitTest(
   "Task setup preserves localMainCommit errors",
   gitTestOptions,
   async () => {
@@ -3496,7 +3551,7 @@ for (const history of [
   "missing base",
   "missing base and branch",
 ] as const) {
-  test(
+  gitTest(
     `legacy Task setup ${history === "none" ? "pins the existing branch before any integration" : `fails closed without a recorded integration base (${history})`}`,
     gitTestOptions,
     async () => {
@@ -5486,7 +5541,7 @@ for (const [check, failure] of [
   ["configured Check", "env-fetch-failed"],
   ["configured Check", "env-build-failed"],
 ] as const) {
-  test(
+  gitTest(
     failure
       ? `v2 ${check} handles ${failure} during environment preparation`
       : "v2 builds the combined manifest environment before requesting host approval after a clean rebase",
@@ -5496,7 +5551,7 @@ for (const [check, failure] of [
 }
 
 for (const configured of [false, true]) {
-  test(
+  gitTest(
     `v2 real Git pins fresh main and reviews a classified candidate after ${configured ? "configured Checks" : "legacy verification"}`,
     gitTestOptions,
     v2RealGitCase(configured),
@@ -5511,7 +5566,7 @@ for (const scenario of [
   "override",
   "override-limit",
 ] as const) {
-  test(
+  gitTest(
     scenario === "credential"
       ? "v2 withholds Reviewer PR text containing a credential"
       : scenario === "missing-check"
@@ -5979,7 +6034,7 @@ for (const scenario of [
   "env-output-collision",
   "env-missing",
 ] as const) {
-  test(
+  gitTest(
     `v2 Bun verification Check handles ${scenario} environment`,
     gitTestOptions,
     async () => {
@@ -6317,7 +6372,7 @@ for (const scenario of [
   );
 }
 
-test(
+gitTest(
   "v2 Reviewer reserves Goal note files in the near-limit candidate diff budget",
   gitTestOptions,
   v2RealGitCase(false, true),
@@ -6372,9 +6427,6 @@ function stage3Fixture(
         ? { paths: ["docs/", instructionPath] }
         : {},
   );
-  const scratch = join(root, "candidate");
-  mkdirSync(join(scratch, "docs"), { recursive: true });
-  if (link) symlinkSync("a.md", join(scratch, "docs/link.md"));
   let workers = 0;
   const verificationIds: string[] = [];
   const audit =
@@ -6424,51 +6476,50 @@ function stage3Fixture(
     host: {
       async runWorker(_plan, id) {
         const attempt = ++workers;
-        writeFileSync(
-          join(scratch, "docs/a.md"),
+        const entries: TarEntryView[] = [
+          {
+            path: "docs",
+            type: "directory",
+            mode: 0o755,
+            linkname: "",
+            data: Buffer.alloc(0),
+          },
+        ];
+        const file = (path: string, text: string) =>
+          entries.push({
+            path,
+            type: "file",
+            mode: 0o644,
+            linkname: "",
+            data: Buffer.from(text),
+          });
+        file(
+          "docs/a.md",
           (attempt === 1 ? firstCandidateText : undefined) ??
             `Candidate ${attempt}\n`,
         );
-        if (stableTrigger)
-          writeFileSync(join(scratch, "docs/trigger.md"), "Stable input\n");
-        const paths = ["docs"];
-        if (scopeGrowth && (!scopeGrowth.secondOnly || attempt > 1)) {
-          const path = scopeGrowth.path ?? "docs/follow-up.md";
-          writeFileSync(join(scratch, path), "Scope grant\n");
-          if (!path.startsWith("docs/")) paths.push(path);
-        }
-        if (instructionPath) {
-          writeFileSync(
-            join(scratch, instructionPath),
-            "Candidate project instructions\n",
-          );
-          paths.push(instructionPath);
-        }
-        if (mainAhead) {
-          writeFileSync(
-            join(scratch, "local-only-config"),
-            "protected change\n",
-          );
-          paths.push("local-only-config");
-        }
-        if (hostChecks && f.bareGit(["rev-parse", f.ref]) === f.next) {
-          writeFileSync(join(scratch, "on-new-main"), "new main\n");
-          paths.push("on-new-main");
-        }
+        if (link)
+          entries.push({
+            path: "docs/link.md",
+            type: "symlink",
+            mode: 0o777,
+            linkname: "a.md",
+            data: Buffer.alloc(0),
+          });
+        if (stableTrigger) file("docs/trigger.md", "Stable input\n");
+        if (scopeGrowth && (!scopeGrowth.secondOnly || attempt > 1))
+          file(scopeGrowth.path ?? "docs/follow-up.md", "Scope grant\n");
+        if (instructionPath)
+          file(instructionPath, "Candidate project instructions\n");
+        if (mainAhead) file("local-only-config", "protected change\n");
+        if (hostChecks && f.head() === f.next)
+          file("on-new-main", "new main\n");
         return {
           id: id!,
           outcome: "ok",
           artifacts: {
             files: [],
-            tree: Buffer.from(
-              command("/usr/bin/tar", scratch, [
-                "--format",
-                "ustar",
-                "-cf",
-                "-",
-                ...paths,
-              ]),
-            ),
+            tree: Buffer.from(writeWorkspaceTar(entries)),
           },
         };
       },
@@ -6828,7 +6879,7 @@ test(
 );
 
 for (const change of ["timeout", "removed"] as const) {
-  test(
+  gitTest(
     `a ${change === "timeout" ? "changed overall verification timeout" : "removed steps configuration"} lapses an approved step selection`,
     gitTestOptions,
     async () => {
@@ -6932,7 +6983,7 @@ for (const change of ["timeout", "removed"] as const) {
   );
 }
 
-test(
+gitTest(
   "retry instruction is mounted for the full attempt and cleared on the next retry",
   gitTestOptions,
   async () => {
@@ -7112,7 +7163,7 @@ for (const policy of [
   "binding-goal",
   "task-human",
 ] as const) {
-  test(
+  gitTest(
     `needs-scope reaches the operator under ${policy}`,
     gitTestOptions,
     async () => {
@@ -7237,7 +7288,7 @@ for (const policy of [
   );
 }
 
-test(
+gitTest(
   "oversized human path rules fail before Worker launch",
   gitTestOptions,
   async () => {
@@ -7277,7 +7328,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "needs-scope records screened evidence and preserves scope across retries",
   gitTestOptions,
   async () => {
@@ -7451,7 +7502,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "failed Executor attempts journal a specific reason and only a screened final report",
   gitTestOptions,
   async () => {
@@ -7765,7 +7816,7 @@ const checkPassed = {
 };
 
 for (const touchesTrigger of [false, true]) {
-  test(
+  gitTest(
     `host-check revision ${touchesTrigger ? "shows the changed trigger path" : "carries approval across unrelated changes"}`,
     gitTestOptions,
     async () => {
@@ -7874,7 +7925,7 @@ for (const touchesTrigger of [false, true]) {
   );
 }
 
-test(
+gitTest(
   "approved host checks run in order in the actor slot and combine with integration",
   gitTestOptions,
   async () => {
@@ -7959,7 +8010,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a humanPaths change before running an approved check requires a separate integration answer",
   gitTestOptions,
   async () => {
@@ -7998,7 +8049,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "separate integration approval needs a pass for the current host-check digest",
   gitTestOptions,
   async () => {
@@ -8045,7 +8096,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a host-check-bound proposal cannot integrate after its passed record is invalidated",
   gitTestOptions,
   async () => {
@@ -8177,7 +8228,7 @@ for (const fault of [
   "no-exit-status",
   "cleanup",
 ] as const) {
-  test(
+  gitTest(
     `host check ${fault} blocks without spending a Worker attempt`,
     gitTestOptions,
     async () => {
@@ -8263,7 +8314,7 @@ for (const fault of [
 }
 
 for (const when of ["started", "finished"] as const) {
-  test(
+  gitTest(
     `host check fails closed when the ${when} audit write fails`,
     gitTestOptions,
     async () => {
@@ -8299,7 +8350,7 @@ for (const when of ["started", "finished"] as const) {
   );
 }
 
-test(
+gitTest(
   "a missing approved executable blocks as a setup fault",
   gitTestOptions,
   async () => {
@@ -8329,7 +8380,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a legacy host fault queued for revision blocks when the Task is claimed after upgrade",
   gitTestOptions,
   async () => {
@@ -8369,7 +8420,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a busy slot defers rechecking an approved executable until the slot is available",
   gitTestOptions,
   async () => {
@@ -8400,7 +8451,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "changed host check inputs block integration and revision after the run",
   gitTestOptions,
   async () => {
@@ -8432,7 +8483,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "tampered delegation rules block the target and VM slot until the operator clears the run",
   gitTestOptions,
   async () => {
@@ -8521,7 +8572,7 @@ test(
 );
 
 for (const kind of ["passed row", "passed event", "failure event"] as const) {
-  test(
+  gitTest(
     `tamper detection covers a forged host check ${kind} for a different Task`,
     gitTestOptions,
     async () => {
@@ -8572,7 +8623,7 @@ for (const kind of ["passed row", "passed event", "failure event"] as const) {
   );
 }
 
-test(
+gitTest(
   "startup marks a dead host check interrupted and blocks every slot until operator clear",
   gitTestOptions,
   async () => {
@@ -8634,7 +8685,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate follows Verification and Review and exposes only names",
   gitTestOptions,
   async () => {
@@ -8801,7 +8852,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check detail fails closed for a credential beyond the displayed patch",
   gitTestOptions,
   async () => {
@@ -8817,7 +8868,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check detail bounds path previews and renders tabs with spaces",
   gitTestOptions,
   async () => {
@@ -8863,7 +8914,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate refuses CLI, delegates, Reviewer, Concierge, rule policy and takeover",
   gitTestOptions,
   async () => {
@@ -9000,7 +9051,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate requires Verification and pins the accepted revision",
   gitTestOptions,
   async () => {
@@ -9033,7 +9084,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate requires explicit protected-path acknowledgement for combined approval",
   gitTestOptions,
   async () => {
@@ -9083,7 +9134,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate journals a skip and proceeds through ordinary integration",
   gitTestOptions,
   async () => {
@@ -9105,7 +9156,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate lapses a combined approval when the expected base moves",
   gitTestOptions,
   async () => {
@@ -9157,7 +9208,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate lapses when a candidate is superseded on the same base",
   gitTestOptions,
   async () => {
@@ -9196,7 +9247,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate supersedes an ordinary approval if a check becomes required",
   gitTestOptions,
   async () => {
@@ -9225,7 +9276,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "leaving the host-check gate journals every proposal lapsed by the Task transition",
   gitTestOptions,
   async () => {
@@ -9274,7 +9325,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "ordinary integration refuses a path protected after approval",
   gitTestOptions,
   async () => {
@@ -9301,7 +9352,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate reopens on changed executable or private declaration",
   gitTestOptions,
   async () => {
@@ -9333,7 +9384,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate reopens with the integration plan's protected paths",
   gitTestOptions,
   async () => {
@@ -9372,7 +9423,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate retries temporarily unavailable inputs before and after opening",
   gitTestOptions,
   async () => {
@@ -9421,7 +9472,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "stale gates cannot lapse the latest gate and all open gates close on exit",
   gitTestOptions,
   async () => {
@@ -9457,7 +9508,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate rolls back an answer if its audit event cannot be written",
   gitTestOptions,
   async () => {
@@ -9489,7 +9540,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "host-check gate rejection fails the Task and bypasses integration",
   gitTestOptions,
   async () => {
@@ -9516,7 +9567,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "integrates a verified approval and uses its committed head for a dependent",
   gitTestOptions,
   async () => {
@@ -9563,7 +9614,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "integration verification denial fails the Task before moving the branch",
   gitTestOptions,
   async () => {
@@ -9594,7 +9645,7 @@ test(
 );
 
 for (const phase of ["executor", "integration"] as const) {
-  test(
+  gitTest(
     `${phase} Verification infrastructure failure stops the Task`,
     gitTestOptions,
     async () => {
@@ -9639,7 +9690,7 @@ for (const phase of ["executor", "integration"] as const) {
   );
 }
 
-test(
+gitTest(
   "an invalid Verification checkout stops the Task and exposes the runtime code",
   gitTestOptions,
   async () => {
@@ -9669,7 +9720,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a deterministic M5 decision failure leaves the Goal schedulable",
   gitTestOptions,
   async () => {
@@ -9727,7 +9778,7 @@ test("runner skips raced integrations and processes another Goal in the same dra
   );
 });
 
-test(
+gitTest(
   "a verified agent approval records the agent answer in M5",
   gitTestOptions,
   async () => {
@@ -9755,7 +9806,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a legacy unverified proposal can be approved and integrated without a rewrite",
   gitTestOptions,
   async () => {
@@ -9781,7 +9832,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "unverified integration refuses an agent answer and accepts a delegated human",
   gitTestOptions,
   async () => {
@@ -9845,7 +9896,7 @@ for (const mismatch of [
   "paths",
   "stale-base",
 ]) {
-  test(
+  gitTest(
     `approved integration refuses ${mismatch} before the M5 decision`,
     gitTestOptions,
     async () => {
@@ -9899,7 +9950,7 @@ for (const mismatch of [
   );
 }
 
-test(
+gitTest(
   "an earlier approval cannot consume a retried Task's proposal",
   gitTestOptions,
   async () => {
@@ -9926,7 +9977,7 @@ test(
 );
 
 for (const updated of [false, true]) {
-  test(
+  gitTest(
     `an uncertain integration pauses its Goal and reconcile handles ${updated ? "an advanced ref" : "an unchanged ref"}`,
     gitTestOptions,
     async () => {
@@ -9975,7 +10026,7 @@ for (const updated of [false, true]) {
   );
 }
 
-test(
+gitTest(
   "credential text in candidate content, commit messages, or review answers fails the Task",
   gitTestOptions,
   async () => {
@@ -10073,7 +10124,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "integration rules use real Git counts and are outranked by Goal and Task settings",
   gitTestOptions,
   async () => {
@@ -10340,7 +10391,7 @@ for (const change of [
   "missing cache entry",
   "missing archive bytes",
 ] as const)
-  test(
+  gitTest(
     `host-check gate pins the candidate lockfile archive and handles ${change}`,
     gitTestOptions,
     async () => {
@@ -11769,7 +11820,7 @@ for (const scenario of [
   "manifest conflict",
   "autoBuild off",
 ] as const) {
-  test(
+  gitTest(
     `stale Task replays declarations and resolves only for ${scenario}`,
     gitTestOptions,
     async () => {
@@ -12249,7 +12300,7 @@ const commitConvention = {
   maxSubjectLength: 32,
 } as const satisfies CommitConvention;
 
-test(
+gitTest(
   "Claude JSON Worker proposal prompt states the UTF-8 byte budget",
   gitTestOptions,
   async () => {
@@ -12293,7 +12344,7 @@ for (const worker of [
   codexRoleHarness({ model, endpoint: { kind: "host-port", port: 8080 } }, []),
   harness,
 ]) {
-  test(
+  gitTest(
     `commit convention revises ${worker.harness} messages and formats the first conforming integrated subject`,
     gitTestOptions,
     async () => {
@@ -12459,7 +12510,7 @@ for (const worker of [
   );
 }
 
-test(
+gitTest(
   "human review paths require a direct Workplace integration answer",
   gitTestOptions,
   async () => {
@@ -12591,7 +12642,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "human review policy is checked again after integration verification",
   gitTestOptions,
   async () => {
@@ -12635,7 +12686,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "answering one integration allows read-only review of another pending integration",
   gitTestOptions,
   async () => {
@@ -12685,7 +12736,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a legacy integration approval cannot advance a path now covered by human review",
   gitTestOptions,
   async () => {
@@ -12710,7 +12761,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "CLI leaves a legacy integration proposal in history when its Goal ref moves",
   gitTestOptions,
   async () => {
@@ -12734,7 +12785,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "a candidate earns scope growth and integrates after review",
   gitTestOptions,
   async () => {
@@ -12801,7 +12852,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "out-of-Goal changes are audited, reviewed and integrated",
   gitTestOptions,
   async () => {
@@ -12883,7 +12934,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "integration ignores proposal-granted paths without host journal confirmation",
   gitTestOptions,
   async () => {
@@ -12919,7 +12970,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "integration rechecks scope settings after verification",
   gitTestOptions,
   async () => {
@@ -12954,7 +13005,7 @@ test(
   },
 );
 
-test(
+gitTest(
   "scope growth rejects a pinned Git candidate with a case collision, credential content, and protected path",
   gitTestOptions,
   async () => {
@@ -13324,7 +13375,7 @@ for (const failureKind of ["gray-write", "journal"] as const) {
   });
 }
 
-test(
+gitTest(
   "a scope grant after direct host-check approval disables carry-over",
   gitTestOptions,
   async () => {
@@ -13597,9 +13648,9 @@ for (const scenario of [
   "stale-task-stage",
   "limit",
 ] as const) {
-  test(
+  gitTest(
     `v2 Executor WorkSession handles ${scenario}`,
-    { timeout: 30_000 },
+    gitTestOptions,
     async () => {
       using fixture = orchestratorFixture("v2-work-session-");
       const { root } = fixture;
