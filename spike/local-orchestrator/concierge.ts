@@ -310,6 +310,17 @@ export function conciergeFailure(stage: string, error: unknown): string {
   return message;
 }
 
+export function reportTaskPublisherError(
+  error: unknown,
+  log: (message: string) => void = console.error,
+) {
+  log(
+    error instanceof InvalidReviewTierReasons
+      ? error.message
+      : "task-publisher-cycle-failed",
+  );
+}
+
 export function recordWorkplaceCheckConfiguration(
   store: Pick<OrchestratorStore, "recordCheckConfiguration">,
   layers: Pick<ReturnType<typeof loadConfig>, "config" | "approved">,
@@ -946,12 +957,7 @@ async function launchConcierge(
       wakeConductor: () => wakeConductor?.(),
       canStart: canStartWork,
       updateAuditFailed: () => update?.fail(),
-      onError: (error) =>
-        console.error(
-          error instanceof InvalidReviewTierReasons
-            ? error.message
-            : "task-publisher-cycle-failed",
-        ),
+      onError: (error) => reportTaskPublisherError(error),
     });
     const environmentStore = new EnvironmentStore(
       target.project.id,

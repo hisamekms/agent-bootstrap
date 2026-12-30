@@ -5005,6 +5005,39 @@ test("two malformed saved review records for one Task are repaired and reported 
   );
 });
 
+test("same-tuple malformed review reasons are repaired when the open PR is recorded again", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  const { revision } = f.stage();
+  damageSavedReviewReasons(f, "broken");
+
+  await publisher.tick();
+
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.stage().revision, revision + 1);
+  const invalidEvents = f
+    .events()
+    .filter(
+      ({ kind, data }) =>
+        kind === "task.review-tier" &&
+        (data as Record<string, unknown>).malformedReasons === true,
+    );
+  assert.equal(invalidEvents.length, 1);
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ kind, data }) =>
+          kind === "task.stage-changed" &&
+          (data as Record<string, unknown>).reason ===
+            "review-tier-reasons-invalid",
+      ).length,
+    1,
+  );
+});
+
 test("malformed saved review reasons require human review after approval invalidation", async () => {
   using f = fixture();
   await prepareAiTier(f);

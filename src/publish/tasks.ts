@@ -367,6 +367,7 @@ interface TaskPublisherOptions {
 export class InvalidReviewTierReasons extends Error {
   constructor(taskId: string) {
     super(`${reviewTierReasonsInvalid} task=${taskId}`);
+    this.name = "InvalidReviewTierReasons";
   }
 }
 

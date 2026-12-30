@@ -194,6 +194,35 @@ const wiring = [
     ],
   },
   {
+    label: "Publisher carries a malformed saved reason into human approval",
+    path: "src/publish/tasks.ts",
+    before: "!evaluation.reasonsInvalid &&",
+    after: "true &&",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task are repaired and reported once",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher skips malformed review repair during PR recording",
+    path: "src/publish/tasks.ts",
+    before: "if (evaluation.malformedReasons) {",
+    after: "if (false) {",
+    also: [
+      {
+        before:
+          'state.stage === "human-review" && evaluation?.malformedReasons',
+        after: "false",
+      },
+    ],
+    assertionFailure: true,
+    test: [
+      "same-tuple malformed review reasons are repaired when the open PR is recorded again",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label:
       "Publisher skips the transition when repairing malformed review reasons",
     path: "src/publish/tasks.ts",
