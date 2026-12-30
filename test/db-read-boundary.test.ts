@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { pinnedCheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
+import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { fixtureGit } from "./config-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -416,7 +417,7 @@ test("a merge result retains a partial destination and an unfamiliar method", ()
 
 for (const [reviewDigest, carriedFrom, trigger] of [
   [7, null, "human"],
-  ["saved-digest", "saved-authorization", "carried-human"],
+  ["saved-digest", "saved-authorization", null],
   ["saved-digest", 0, null],
 ] as const) {
   test(`human merge authorization validates the saved carry reference ${JSON.stringify(carriedFrom)}`, () => {
@@ -686,6 +687,7 @@ test("diagnosis and scope history keeps unknown decisions and malformed fields",
 for (const [label, extras, configuredVersion, accepted] of [
   ["binding without configuration", {}, false, false],
   ["invalid config version", { configVersion: 7 }, false, false],
+  ["empty patch", { inputPatch: "" }, true, true],
   ["malformed optional revision", { revision: "old" }, true, true],
   ["missing input patch", { inputPatch: undefined }, true, false],
   ["numeric input patch", { inputPatch: 7, inputsOmitted: 1 }, true, false],
@@ -789,19 +791,31 @@ for (const [label, extras, configuredVersion, accepted] of [
         v2CheckApprovalRequest(db, state),
       );
       assert.equal(display?.evidenceUnreadable, undefined);
-      assert.equal(display?.inputPatch, null);
+      assert.equal(
+        display?.inputPatch,
+        request.inputsOmitted ? null : request.inputPatch,
+      );
       assert.equal(approve()?.holdReason, null);
       const approval = store
         .listEvents({ subjectId: taskId, limit: 10 })
         .find(({ kind }) => kind === "task.operator-action");
-      assert.partialDeepStrictEqual(approval?.data, {
-        inputPatchDisplayed: false,
-      });
+      assert.ok(approval);
+      assert.equal(
+        (approval.data as Record<string, unknown>).inputPatchDisplayed,
+        request.inputPatchOmitted || request.inputsOmitted > 0
+          ? false
+          : undefined,
+      );
     } else {
+      const stale =
+        label === "binding without configuration" ||
+        label === "invalid config version";
+      const reason = stale ? "stale-display" : "evidence-unreadable";
       assert.throws(approve, (error: unknown) => {
         assert.ok(error instanceof OrchestratorStoreError);
         assert.equal(error.constructor.name, "OperatorApprovalRejected");
         assert.equal(error.code, "invalid-transition");
+        assert.equal("reason" in error && error.reason, reason);
         return true;
       });
       assert.deepEqual(store.knownV2Task(taskId), state);
@@ -809,13 +823,38 @@ for (const [label, extras, configuredVersion, accepted] of [
       assert.ok(!events.some(({ kind }) => kind === "task.operator-action"));
       assert.partialDeepStrictEqual(
         events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
-        { revision: state.revision, request: { route: "approve-checks" } },
+        {
+          revision: state.revision,
+          request: { route: "approve-checks" },
+          reason,
+        },
       );
-      if (configuredVersion)
-        assert.deepEqual(
-          store.workflowRead((db) => v2CheckApprovalRequest(db, state)),
-          { revision: state.revision, evidenceUnreadable: true },
-        );
+      const item = projectInbox({ store, target: "test" }).find(
+        ({ kind }) => kind === "task-v2-held",
+      );
+      assert.match(
+        item?.title ?? "",
+        stale ? /承認情報が古く/ : /承認証拠を読めません/,
+      );
+      const display = store.workflowRead((db) =>
+        v2CheckApprovalRequest(db, state),
+      );
+      assert.equal(display?.base, commit);
+      assert.equal(display?.head, commit);
+      assert.equal(display?.evidenceUnreadable, stale ? undefined : true);
+      if (!stale) {
+        const field = label.includes("definition")
+          ? "definitionDiff"
+          : label.includes("changed input")
+            ? "inputsChanged"
+            : "inputPatch";
+        assert.deepEqual(display?.unreadableEvidence, [field]);
+        assert.equal(display?.[field], undefined);
+        if (field !== "inputsChanged")
+          assert.deepEqual(display?.inputsChanged, request.inputsChanged);
+        if (field !== "definitionDiff")
+          assert.equal(display?.definitionDiff, null);
+      }
       const sibling = store.knownV2Task(siblingId)!;
       assert.equal(
         store.operatorV2TaskAction(

@@ -8,7 +8,7 @@ import type { OrchestratorStore } from "../local-orchestrator/store.ts";
 import { v2AttemptJournalName } from "../local-orchestrator/host-outage-probe.ts";
 import {
   readV2ApprovalReviewRun,
-  readV2CarriedFrom,
+  v2CarriedRuleReviewTuple,
   type V2Task,
   type v2MergeApproval,
 } from "../local-orchestrator/workflow-store.ts";
@@ -29,10 +29,11 @@ export async function reviewedPrDescription(
 }> {
   const run = readV2ApprovalReviewRun(approval.data.aiReviewRunId);
   if (run === null) return { digest: null, invalidRunReference: true };
-  const carriedReview =
-    approval.kind === "rule" &&
-    readV2CarriedFrom(approval.data.carriedFrom) !== undefined;
   const pass = store.workflowRead((db) => {
+    const carried =
+      approval.kind === "rule"
+        ? v2CarriedRuleReviewTuple(db, state.taskId, approval)
+        : null;
     return db
       .query<{
         run: unknown;
@@ -51,18 +52,17 @@ export async function reviewedPrDescription(
         FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
           AND kind = 'task.ai-review-passed'
           AND (?2 IS NULL OR json_extract(data, '$.run') = ?2)
-          AND (?3 OR (json_extract(data, '$.head') = ?4
-            AND json_extract(data, '$.base') = ?5
-            AND json_extract(data, '$.journalAttempt') = ?6))
+          AND json_extract(data, '$.head') = ?3
+          AND json_extract(data, '$.base') = ?4
+          AND json_extract(data, '$.journalAttempt') = ?5
         ORDER BY rowid DESC LIMIT 1`,
       )
       .get(
         state.taskId,
         run ?? null,
-        Number(carriedReview),
-        state.candidateCommit,
-        state.baseMainCommit,
-        state.journalAttempt,
+        carried?.head ?? state.candidateCommit,
+        carried?.base ?? state.baseMainCommit,
+        carried?.journalAttempt ?? state.journalAttempt,
       );
   });
   const passRun = readV2ApprovalReviewRun(pass?.run);

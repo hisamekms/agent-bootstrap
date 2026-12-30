@@ -5699,21 +5699,20 @@ test("a truthy malformed carry reference keeps AI review bound to the current tu
     await reviewedPrDescription(f.store, f.root, state, approval),
     { digest: current, reviewedObservedContent: false },
   );
-  const carried = f.store.workflowWrite((db, audit) => {
-    audit.append("task.rule-approval", "task", f.taskId, {
-      ...approval.data,
-      carriedFrom: approval.id,
+  for (const reference of ["missing-approval", approval.id]) {
+    const carried = f.store.workflowWrite((db, audit) => {
+      audit.append("task.rule-approval", "task", f.taskId, {
+        ...approval.data,
+        carriedFrom: reference,
+      });
+      return v2MergeApproval(db, state, versions);
     });
-    return v2MergeApproval(db, state, versions);
-  });
-  assert.ok(carried);
-  assert.deepEqual(
-    await reviewedPrDescription(f.store, f.root, state, carried),
-    {
-      digest: description,
-      reviewedObservedContent: false,
-    },
-  );
+    assert.ok(carried);
+    assert.deepEqual(
+      await reviewedPrDescription(f.store, f.root, state, carried),
+      { digest: current, reviewedObservedContent: false },
+    );
+  }
 
   for (const fields of [
     { aiReviewRunId: 7 },
@@ -6826,6 +6825,7 @@ test("an ai-tier Goal with the switch off waits for human review and a separate 
 
 for (const outcome of [
   "carry",
+  "carried-source-missing",
   "restart-while-carry-pending",
   "retry-carry-write-race",
   "carried-description-changed",
@@ -7495,6 +7495,7 @@ for (const outcome of [
       );
     } else if (
       outcome === "carry" ||
+      outcome === "carried-source-missing" ||
       outcome === "restart-while-carry-pending" ||
       outcome === "retry-carry-write-race" ||
       outcome === "carried-description-changed" ||
@@ -7531,6 +7532,28 @@ for (const outcome of [
             .checkVersion,
         },
       );
+      if (outcome === "carried-source-missing") {
+        const state = f.stage();
+        const approval = f.store.workflowWrite((db, audit) => {
+          const versions = f.store.v2MergeVersions(state);
+          const bound = v2MergeApproval(db, state, versions);
+          assert.ok(bound);
+          audit.append("task.rule-approval", "task", f.taskId, {
+            ...bound.data,
+            carriedFrom: "missing-approval",
+          });
+          return v2MergeApproval(db, state, versions);
+        });
+        assert.ok(approval);
+        assert.deepEqual(
+          await reviewedPrDescription(f.store, f.root, state, approval),
+          { digest: null },
+        );
+        await publisher.tick();
+        assert.deepEqual(f.mergeCalls, []);
+        assert.equal(f.stage().stage, "ai-review");
+        return;
+      }
       if (outcome === "carried-body-edited")
         f.editPr(f.title(), f.body() + "\nOperator edit");
       const mutations = [...f.mutations];

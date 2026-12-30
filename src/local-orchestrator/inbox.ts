@@ -98,6 +98,7 @@ export interface InboxRow {
   info: 0 | 1;
   code: string | null;
   holdCommandRejected: 0 | 1 | null;
+  approvalRejectionReason: string | null;
   checkName: string | null;
   rejectedCount: number | null;
   rejectedPathsJson: string | null;
@@ -665,6 +666,18 @@ function readInbox(
           ? `Task ${task}`
           : `Goal ${goalRef ?? goalId?.slice(0, 8)}`;
         const code = row.code;
+        if (row.approvalRejectionReason === "evidence-unreadable") {
+          title = `${subject} · 検査の承認証拠を読めません`;
+          workplaceNext = "Task 詳細で残っている証拠を確認してください。";
+          next = `show ${taskId}`;
+          break;
+        }
+        if (row.approvalRejectionReason === "stale-display") {
+          title = `${subject} · 表示した検査の承認情報が古くなりました`;
+          workplaceNext = "Task 詳細で保留理由と監査記録を確認してください。";
+          next = `show ${taskId}`;
+          break;
+        }
         if (row.holdCommandRejected) {
           title = `${subject} が止まっています（保留コマンドが拒否されました）`;
           workplaceNext = "Task 詳細で保留理由と監査記録を確認してください。";
