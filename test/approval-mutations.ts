@@ -938,6 +938,18 @@ const wiring = [
     ],
   },
   {
+    label: "review tier records the same reason twice",
+    path: "src/local-orchestrator/store.ts",
+    before: 'if (human.length) reasons.push("human-review-paths");',
+    after:
+      'if (human.length) reasons.push("human-review-paths", "human-review-paths");',
+    assertionFailure: true,
+    test: [
+      "host writes evaluated review reasons without duplicates$",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label: "Conductor ignores the Check approval binding",
     path: "src/local-orchestrator/conductor-runtime.ts",
     before: "!matchesCheckApprovalBinding(approved.binding, binding)",
