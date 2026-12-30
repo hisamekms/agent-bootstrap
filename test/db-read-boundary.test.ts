@@ -1251,6 +1251,13 @@ for (const [label, overrides] of [
   ["numeric tier", { tier: 7 }],
   ["unknown tier", { tier: "future-tier" }],
   ["string paths", { paths: "x" }],
+  ["duplicate review reasons", { reasons: ["size-limit", "size-limit"] }],
+  ["too many review paths", { paths: Array(33).fill("src/file.ts") }],
+  ["control character review path", { paths: ["src/\u0001file.ts"] }],
+  [
+    "already marked malformed review tier",
+    { reasons: "broken", malformedReasons: true },
+  ],
   ["numeric path entry", { paths: [4] }],
   ["negative outsidePredicted", { outsidePredicted: -1 }],
   ["null outsidePredictedPaths", { outsidePredictedPaths: null }],
@@ -1270,6 +1277,7 @@ for (const [label, overrides] of [
   ["string checksCurrent", { checksCurrent: "true" }],
   ["missing checksCurrent", { checksCurrent: undefined }],
   ["numeric head", { head: 7 }],
+  ["malformed binding with marker", { head: 7, malformedReasons: true }],
   ["numeric base", { base: 7 }],
   ["null reviewRulesVersion", { reviewRulesVersion: null }],
 ] as const) {
@@ -1280,10 +1288,16 @@ for (const [label, overrides] of [
       reasons: ["review-tier-reasons-invalid"],
       paths: [],
     };
-    assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
-      malformed: true,
-      review: { ...expected, outsidePredicted: 0, outsidePredictedPaths: [] },
-    });
+    assert.doesNotThrow(() =>
+      assert.deepEqual(recordSavedTier(f.store, f.taskId, overrides), {
+        malformed: true,
+        ...((label === "already marked malformed review tier" ||
+          label === "malformed binding with marker") && {
+          marked: true,
+        }),
+        review: { ...expected, outsidePredicted: 0, outsidePredictedPaths: [] },
+      }),
+    );
     assert.deepEqual(
       f.store.v2TaskOperatorView(f.taskId)?.reviewTier,
       expected,
@@ -1322,6 +1336,47 @@ test("Review tier evidence keeps well-formed AI and human tiers", () => {
       paths: savedTierPayload.paths,
     });
   }
+});
+
+test("Review tier evidence preserves the marker on an older matching broken binding", () => {
+  using f = fixtureWithTasks();
+  const damaged = recordSavedTier(f.store, f.taskId, {
+    checksCurrent: 1,
+    malformedReasons: true,
+  });
+  assert.deepEqual(damaged, {
+    malformed: true,
+    marked: true,
+    review: {
+      tier: "human",
+      reasons: ["review-tier-reasons-invalid"],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+    },
+  });
+  const state = f.store.knownV2Task(f.taskId)!;
+  const versions = f.store.v2MergeVersions(state);
+  f.store.workflowWrite((db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, {
+      ...v2MergeTuple(state, versions.reviewRulesVersion),
+      head: "c".repeat(40),
+      tier: "ai",
+      reasons: [],
+      paths: [],
+      outsidePredicted: 0,
+      outsidePredictedPaths: [],
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+      checksCurrent: v2ChecksCurrent(db, state, versions),
+    }),
+  );
+
+  const saved = f.store.workflowRead((db) =>
+    v2ReviewTierEvidence(db, state, versions),
+  );
+  assert.equal(saved?.malformed, true);
+  assert.equal(saved?.marked, true);
 });
 
 test("Review tier evidence checks the latest binding before using an older match", () => {

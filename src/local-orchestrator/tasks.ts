@@ -161,7 +161,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { operatorInstructionFile } from "../operator-instruction.ts";
 import { taskFieldsFile } from "./task-fields.ts";
-import { lstat, mkdir, readdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -443,14 +443,36 @@ async function privateDirectory(path: string) {
 /** Initialize only a missing or empty private Goal repository. */
 export async function ensurePrivateRepository(directory: string) {
   const repository = join(directory, "repository.git");
-  await privateDirectory(repository);
-  if (!(await readdir(repository)).length)
-    await git(repository, [
+  const exists = await checkPrivateDirectory(repository).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    },
+  );
+  if (exists && (await readdir(repository)).length) return repository;
+
+  // Parallel Task preparations must see a complete repository. Rename can
+  // replace an empty directory and leaves a concurrently published repo intact.
+  const staging = await mkdtemp(join(directory, ".repository-"));
+  try {
+    await checkPrivateDirectory(staging);
+    await git(staging, [
       "init",
       "--bare",
       "--template=",
       "--object-format=sha1",
     ]);
+    try {
+      await rename(staging, repository);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+      await checkPrivateDirectory(repository);
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
   return repository;
 }
 

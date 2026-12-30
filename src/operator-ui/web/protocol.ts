@@ -1,5 +1,10 @@
 import { acceptedUnknownVerdictRefLimit } from "../../local-orchestrator/review-criteria.ts";
-import { knownReviewTierReason } from "../../local-orchestrator/review-reasons.ts";
+import {
+  knownReviewTierReason,
+  plainText,
+  REVIEW_TIER_PATH_LIMIT,
+  REVIEW_TIER_REASON_LIMIT,
+} from "../../local-orchestrator/review-reasons.ts";
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type {
   ConciergeDraftFailureReason,
@@ -750,12 +755,6 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function keys(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).every((key) => allowed.includes(key));
-}
-
-function plainText(value: unknown): value is string {
-  return (
-    typeof value === "string" && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)
-  );
 }
 
 function multilineText(value: unknown): value is string {
@@ -1545,10 +1544,11 @@ export function validReviewTier(value: unknown): value is {
     keys(value, ["tier", "reasons", "paths"]) &&
     choice(value.tier, ["human", "ai"]) &&
     Array.isArray(value.reasons) &&
-    value.reasons.length <= 12 &&
+    value.reasons.length <= REVIEW_TIER_REASON_LIMIT &&
+    new Set(value.reasons).size === value.reasons.length &&
     value.reasons.every(knownReviewTierReason) &&
     Array.isArray(value.paths) &&
-    value.paths.length <= 32 &&
+    value.paths.length <= REVIEW_TIER_PATH_LIMIT &&
     value.paths.every(plainText)
   );
 }

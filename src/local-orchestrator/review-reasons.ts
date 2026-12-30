@@ -1,7 +1,7 @@
 export const carrySourceUnverified = "carry-source-unverified";
 export const reviewTierReasonsInvalid = "review-tier-reasons-invalid";
 
-const reviewTierReasons: ReadonlySet<unknown> = new Set([
+export const reviewTierReasonValues = [
   "project-human-only",
   "goal-auto-merge-off",
   "human-review-paths",
@@ -17,8 +17,23 @@ const reviewTierReasons: ReadonlySet<unknown> = new Set([
   reviewTierReasonsInvalid,
   "ai-review-unavailable",
   "check-evidence-unavailable",
-]);
+] as const;
 
-export function knownReviewTierReason(value: unknown): value is string {
+export const REVIEW_TIER_REASON_LIMIT = reviewTierReasonValues.length;
+export const REVIEW_TIER_PATH_LIMIT = 32;
+
+export type ReviewTierReason = (typeof reviewTierReasonValues)[number];
+
+const reviewTierReasons: ReadonlySet<unknown> = new Set(reviewTierReasonValues);
+
+export function knownReviewTierReason(
+  value: unknown,
+): value is ReviewTierReason {
   return reviewTierReasons.has(value);
+}
+
+export function plainText(value: unknown): value is string {
+  return (
+    typeof value === "string" && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)
+  );
 }

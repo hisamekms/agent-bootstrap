@@ -21,6 +21,7 @@ import {
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { reviewTierReasonsInvalid } from "../local-orchestrator/review-reasons.ts";
 import type { ReviewTier } from "../local-orchestrator/review-tier.ts";
+import type { ReviewTierReason } from "../local-orchestrator/review-reasons.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -1819,6 +1820,7 @@ export class TaskPublisher {
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
     const previous = saved?.review;
     const malformedReasons = saved?.malformed ?? false;
+    const malformedReasonsMarked = saved?.marked ?? false;
     const previousReasons = previous?.reasons ?? [];
     const reasonsInvalid =
       malformedReasons || previousReasons.includes(reviewTierReasonsInvalid);
@@ -1845,6 +1847,7 @@ export class TaskPublisher {
         repository: undefined,
         tier: previous,
         malformedReasons,
+        malformedReasonsMarked,
         reasonsInvalid,
         previous,
       };
@@ -1861,6 +1864,9 @@ export class TaskPublisher {
       tier.paths = [];
       tier.outsidePredictedPaths = [];
     }
+    const reasons: ReviewTierReason[] = reasonsInvalid
+      ? [...tier.reasons, reviewTierReasonsInvalid]
+      : tier.reasons;
     return {
       versions,
       pending,
@@ -1870,13 +1876,10 @@ export class TaskPublisher {
       run,
       repository,
       tier: reasonsInvalid
-        ? {
-            ...tier,
-            tier: "human" as const,
-            reasons: [...tier.reasons, reviewTierReasonsInvalid],
-          }
+        ? { ...tier, tier: "human" as const, reasons }
         : tier,
       malformedReasons,
+      malformedReasonsMarked,
       reasonsInvalid,
       previous,
     };
@@ -1938,7 +1941,13 @@ export class TaskPublisher {
       const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
       const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (evaluation.malformedReasons)
-        this.#recordMalformedReviewTier(db, audit, state.taskId, evidence);
+        this.#recordMalformedReviewTier(
+          db,
+          audit,
+          state.taskId,
+          evidence,
+          evaluation.malformedReasonsMarked,
+        );
       if (
         pending &&
         (tier.tier !== "ai" ||
@@ -1998,6 +2007,7 @@ export class TaskPublisher {
     audit: WorkflowAudit,
     taskId: string,
     evidence: Record<string, unknown>,
+    preserveMarker = false,
   ) {
     const malformedAuditExists = db
       .query(
@@ -2008,7 +2018,9 @@ export class TaskPublisher {
       "task.review-tier",
       "task",
       taskId,
-      malformedAuditExists ? evidence : { ...evidence, malformedReasons: true },
+      malformedAuditExists && !preserveMarker
+        ? evidence
+        : { ...evidence, malformedReasons: true },
     );
   }
 
@@ -2017,7 +2029,7 @@ export class TaskPublisher {
   }
 
   #forceHumanReviewTier(tier: ReviewTier, carryRejected: boolean): ReviewTier {
-    const reason = carryRejected
+    const reason: ReviewTier["reasons"][number] = carryRejected
       ? carrySourceUnverified
       : "human-approval-not-carried";
     const savedReasons = tier.reasons;
@@ -2177,6 +2189,7 @@ export class TaskPublisher {
               audit,
               state.taskId,
               this.#tierEvidence(db, candidate, evaluation),
+              evaluation.malformedReasonsMarked,
             );
           } else if (
             evaluation.tier.tier !== "ai" ||

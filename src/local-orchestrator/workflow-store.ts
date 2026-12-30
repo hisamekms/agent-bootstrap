@@ -26,6 +26,9 @@ import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
 import {
   carrySourceUnverified,
   knownReviewTierReason,
+  REVIEW_TIER_PATH_LIMIT,
+  REVIEW_TIER_REASON_LIMIT,
+  plainText,
   reviewTierReasonsInvalid,
 } from "./review-reasons.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
@@ -2826,9 +2829,14 @@ function validReviewTierBinding(saved: Record<string, unknown>) {
   return true;
 }
 
-function malformedReviewTier(): { review: ReviewTier; malformed: true } {
+function malformedReviewTier(marked = false): {
+  review: ReviewTier;
+  malformed: true;
+  marked?: true;
+} {
   return {
     malformed: true,
+    ...(marked && { marked: true }),
     review: {
       tier: "human",
       reasons: [reviewTierReasonsInvalid],
@@ -2843,7 +2851,7 @@ export function v2ReviewTierEvidence(
   db: Connection,
   state: V2Task,
   versions: MergeVersions & { pinnedChecks?: { configVersion: string } },
-): { review: ReviewTier; malformed: boolean } | null {
+): { review: ReviewTier; malformed: boolean; marked?: boolean } | null {
   const taskEvents = `FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
     AND kind = 'task.review-tier'`;
   const matchesTuple = `json_extract(data, '$.head') = ?2
@@ -2874,7 +2882,9 @@ export function v2ReviewTierEvidence(
 
   // A broken binding must not hide the newest record behind an older match.
   let saved = storedJsonObject(latest.data);
-  if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();
+  // Preserve the marker when repairing the latest record's binding as well.
+  if (!saved || !validReviewTierBinding(saved))
+    return malformedReviewTier(saved?.malformedReasons === true);
   if (!latest.matchesTuple) {
     const matching = db
       .query<{ data: string }>(
@@ -2883,7 +2893,8 @@ export function v2ReviewTierEvidence(
       .get(...args);
     if (!matching) return null;
     saved = storedJsonObject(matching.data);
-    if (!saved || !validReviewTierBinding(saved)) return malformedReviewTier();
+    if (!saved || !validReviewTierBinding(saved))
+      return malformedReviewTier(saved?.malformedReasons === true);
   }
   const {
     tier,
@@ -2899,8 +2910,12 @@ export function v2ReviewTierEvidence(
   if (
     (tier !== "ai" && tier !== "human") ||
     !Array.isArray(reasons) ||
+    reasons.length > REVIEW_TIER_REASON_LIMIT ||
+    new Set(reasons).size !== reasons.length ||
     !reasons.every(knownReviewTierReason) ||
     !storedStrings(paths) ||
+    paths.length > REVIEW_TIER_PATH_LIMIT ||
+    !paths.every(plainText) ||
     !reviewTierCount(outsidePredicted) ||
     !storedStrings(outsidePredictedPaths) ||
     (changedFiles !== undefined && !reviewTierCount(changedFiles)) ||
@@ -2908,7 +2923,7 @@ export function v2ReviewTierEvidence(
     (prNumber !== null && !reviewTierCount(prNumber)) ||
     (malformedReasons !== undefined && typeof malformedReasons !== "boolean")
   )
-    return malformedReviewTier();
+    return malformedReviewTier(malformedReasons === true);
   return {
     malformed: false,
     review: {
