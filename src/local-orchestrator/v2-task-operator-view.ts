@@ -104,7 +104,9 @@ export function buildV2TaskOperatorView<Hold extends string>({
     approval?.ready === 1 && !state.holdReason && !mergeCommitPending;
   const reviewTier = reviewTierEvidence && {
     tier: reviewTierEvidence.tier,
-    reasons: reviewTierEvidence.reasons,
+    reasons: Array.isArray(reviewTierEvidence.reasons)
+      ? reviewTierEvidence.reasons
+      : [],
     paths: includeMergeReview ? reviewTierEvidence.paths : [],
   };
   const humanWait =

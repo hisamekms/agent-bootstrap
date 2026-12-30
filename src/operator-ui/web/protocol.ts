@@ -1,4 +1,8 @@
 import { acceptedUnknownVerdictRefLimit } from "../../local-orchestrator/review-criteria.ts";
+import {
+  carrySourceUnverified,
+  reviewTierReasonsInvalid,
+} from "../../local-orchestrator/review-reasons.ts";
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type {
   ConciergeDraftFailureReason,
@@ -1558,7 +1562,8 @@ export function validReviewTier(value: unknown): value is {
         "rule-approval-void",
         "rebase-collision",
         "human-approval-not-carried",
-        "carry-source-unverified",
+        carrySourceUnverified,
+        reviewTierReasonsInvalid,
         "ai-review-unavailable",
         "check-evidence-unavailable",
       ]),

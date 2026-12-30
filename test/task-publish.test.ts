@@ -568,6 +568,7 @@ function fixture(sibling?: {
       recoveryDeadlineMs?: number,
       taskProvider = provider,
       recoveryBudget?: TaskRecoveryBudget,
+      onError?: (error: unknown) => void,
     ) => {
       configureVersions(activeStore);
       return new TaskPublisher({
@@ -579,6 +580,7 @@ function fixture(sibling?: {
         clock: () => now,
         ...(recoveryBudget && { recoveryBudget }),
         ...(recoveryDeadlineMs !== undefined && { recoveryDeadlineMs }),
+        ...(onError && { onError }),
         wakeConductor: () => {
           wakes++;
         },
@@ -871,7 +873,7 @@ async function assertCrashSweepRecovery(
 test(
   "Task crash sweep from plan through merge",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     using baseline = conductorFixture();
     const original = fixture({ db: baseline, goalId: baseline.goalId });
     startTestScheduler(baseline.store);
@@ -910,9 +912,6 @@ test(
         throw new Error(`INSERT #${ordinal} ${event}`, { cause });
       }
     }
-    t.diagnostic(
-      `Replayed ${trace.inserts.length} event INSERT failure points`,
-    );
   },
 );
 
@@ -4928,6 +4927,136 @@ test("merge approval rejects the automatic tier after a malformed invalidation",
   assert.deepEqual(f.mergeCalls, []);
 });
 
+function damageSavedReviewReasons(
+  f: ReturnType<typeof fixture>,
+  reasons: unknown,
+) {
+  const prior = f.events().find(({ kind }) => kind === "task.review-tier");
+  assert.ok(prior);
+  const damaged = { ...(prior.data as Record<string, unknown>) };
+  delete damaged.malformedReasons;
+  if (reasons === undefined) delete damaged.reasons;
+  else damaged.reasons = reasons;
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.review-tier", "task", f.taskId, damaged),
+  );
+}
+
+function assertMalformedReviewReasonsRepaired(
+  f: ReturnType<typeof fixture>,
+  previousRevision: number,
+) {
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.stage().revision, previousRevision + 1);
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.stage-changed")?.data,
+    {
+      from: "human-review",
+      to: "human-review",
+      reason: "review-tier-reasons-invalid",
+      revision: previousRevision + 1,
+    },
+  );
+  const tier = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
+  assert.equal(tier?.tier, "human");
+  assert.ok(tier.reasons.includes("review-tier-reasons-invalid"));
+  assert.deepEqual(f.mergeCalls, []);
+}
+
+test("two malformed saved review records for one Task are repaired and reported once", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const errors: unknown[] = [];
+  const publisher = f.publisher(
+    f.store,
+    f.git,
+    true,
+    undefined,
+    f.provider,
+    undefined,
+    (error) => errors.push(error),
+  );
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier, "ai");
+  for (const reasons of [null, "broken-again"]) {
+    const { revision } = f.stage();
+    damageSavedReviewReasons(f, reasons);
+    await publisher.tick();
+    assertMalformedReviewReasonsRepaired(f, revision);
+  }
+
+  const revisionAfterRepair = f.stage().revision;
+  await publisher.tick();
+  assert.equal(f.stage().revision, revisionAfterRepair);
+  assert.equal(errors.length, 1);
+  const [error] = errors;
+  assert.ok(error instanceof Error);
+  assert.equal(error.message, `review-tier-reasons-invalid task=${f.taskId}`);
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ kind, data }) =>
+          kind === "task.review-tier" &&
+          (data as Record<string, unknown>).malformedReasons === true,
+      ).length,
+    1,
+  );
+});
+
+test("malformed saved review reasons require human review after approval invalidation", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.approval-invalidated", "task", f.taskId, {
+      reason: "carry-source-unverified",
+    }),
+  );
+  const { revision } = f.stage();
+  damageSavedReviewReasons(f, undefined);
+  await publisher.tick();
+  assertMalformedReviewReasonsRepaired(f, revision);
+  await publisher.tick();
+  assert.equal(f.stage().revision, revision + 1);
+});
+
+test("malformed saved review reasons keep human review when the diff recovers", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier, "ai");
+
+  const repository = f.git.repository;
+  f.git.repository = async () => {
+    throw new Error("fixture repository unavailable");
+  };
+  const { revision } = f.stage();
+  damageSavedReviewReasons(f, {});
+  await publisher.tick();
+  assertMalformedReviewReasonsRepaired(f, revision);
+  assert.ok(
+    f.store
+      .v2TaskOperatorView(f.taskId)
+      ?.reviewTier?.reasons.includes("diff-unavailable"),
+  );
+
+  f.git.repository = repository;
+  for (let tick = 0; tick < 4; tick++) await publisher.tick();
+
+  assert.equal(f.stage().stage, "human-review");
+  const tier = f.store.v2TaskOperatorView(f.taskId)?.reviewTier;
+  assert.equal(tier?.tier, "human");
+  assert.ok(tier.reasons.includes("review-tier-reasons-invalid"));
+  assert.ok(!tier.reasons.includes("diff-unavailable"));
+  assert.deepEqual(f.mergeCalls, []);
+});
+
 for (const trigger of [
   "ai-tier",
   "human",
@@ -6874,7 +7003,9 @@ test("Publisher replaces malformed saved review reasons with an array", async ()
   );
   await publisher.tick();
   const reasons = f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.reasons;
-  assert.deepEqual(reasons, ["carry-source-unverified"]);
+  assert.ok(Array.isArray(reasons));
+  assert.ok(reasons.includes("carry-source-unverified"));
+  assert.ok(reasons.includes("review-tier-reasons-invalid"));
   assert.deepEqual(f.mergeCalls, []);
 });
 

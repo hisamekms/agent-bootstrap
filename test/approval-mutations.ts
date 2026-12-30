@@ -117,6 +117,95 @@ const modelPredicates = [
 ];
 
 const wiring = [
+  ...[
+    ["to", "AND json_extract(approved.data, '$.to') = 'merge-queue'"],
+    [
+      "revision",
+      "AND json_extract(approved.data, '$.revision') = json_extract(approval.data, '$.revision') + 1",
+    ],
+    [
+      "base",
+      "AND json_extract(approved.data, '$.base') = json_extract(approval.data, '$.base')",
+    ],
+    [
+      "candidate",
+      "AND json_extract(approved.data, '$.candidate') = json_extract(approval.data, '$.head')",
+    ],
+    [
+      "prNumber",
+      "AND json_extract(approved.data, '$.prNumber') = json_extract(approval.data, '$.prNumber')",
+    ],
+    [
+      "attempt",
+      "AND json_extract(approved.data, '$.attempt') = json_extract(approval.data, '$.journalAttempt')",
+    ],
+    ["approved kind", "AND approved.kind = 'task.stage-changed'"],
+    ["approved after approval", "AND approved.rowid > approval.rowid"],
+    ["action", "AND json_extract(approval.data, '$.action') = 'approve'"],
+    [
+      "carried marker",
+      "AND json_type(approval.data, '$.answerer.carried') IS NULL",
+    ],
+    ["approval kind", "AND approval.kind = 'task.operator-action'"],
+  ].map(([name, condition]) => ({
+    label: `carry wait ignores ${name} binding`,
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: condition!,
+    after: "AND 1 = 1",
+    assertionFailure: true,
+    test: [
+      `carry invalidation binding rejects a mismatch in ${name}`,
+      "test/db-read-boundary.test.ts",
+    ],
+  })),
+  {
+    label: "Publisher marks every malformed review tier record",
+    path: "src/publish/tasks.ts",
+    before:
+      "malformedAuditExists ? evidence : { ...evidence, malformedReasons: true }",
+    after: "{ ...evidence, malformedReasons: true }",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher reports every malformed review tier record",
+    path: "src/publish/tasks.ts",
+    before: "!this.#reportedMalformedReviewReasons.has(state.taskId)",
+    after: "true",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher drops the malformed review reason when the diff recovers",
+    path: "src/publish/tasks.ts",
+    before:
+      "malformedReasons || previousReasons.includes(reviewTierReasonsInvalid)",
+    after: "malformedReasons",
+    assertionFailure: true,
+    test: [
+      "malformed saved review reasons keep human review when the diff recovers",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label:
+      "Publisher skips the transition when repairing malformed review reasons",
+    path: "src/publish/tasks.ts",
+    before:
+      'return transitionV2Task(db, audit, state.taskId, state.revision, {\n          stage: "human-review",\n          reason: reviewTierReasonsInvalid,\n        });',
+    after: "return null;",
+    assertionFailure: true,
+    test: [
+      "two malformed saved review records for one Task",
+      "test/task-publish.test.ts",
+    ],
+  },
   {
     label: "carry wait accepts an approval with carriedFrom",
     path: "src/local-orchestrator/workflow-store.ts",
@@ -685,6 +774,7 @@ const mutations: readonly {
   after: string;
   also?: readonly { before: string; after: string }[];
   test?: readonly string[];
+  assertionFailure?: boolean;
 }[] = [...invariants, ...requirements, ...modelPredicates, ...wiring];
 const testArgs = [
   "--test-name-pattern",
@@ -711,6 +801,11 @@ const testArgs = [
     "unverified carry keeps human review after malformed reapproval",
     "a matching human reapproval and stage change clears the carry review wait",
     "Publisher replaces malformed saved review reasons with an array",
+    "carry invalidation binding rejects a mismatch",
+    "Review tier evidence preserves malformed saved reason shapes",
+    "two malformed saved review records for one Task",
+    "malformed saved review reasons require human review after approval invalidation",
+    "malformed saved review reasons keep human review when the diff recovers",
     "clean rebase preserves renewed human review",
     "a malformed saved AI review run",
   ].join("|"),
@@ -768,6 +863,7 @@ if (import.meta.main) {
     if (
       result.status === 1 &&
       failed &&
+      (!mutation.assertionFailure || /^AssertionError:/m.test(result.stderr)) &&
       !result.stderr.includes("Unhandled error between tests")
     ) {
       detected++;

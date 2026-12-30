@@ -6,6 +6,7 @@ import { readInvocationTrace } from "../../src/task-trace.ts";
 import { contentDigest } from "../../src/local-orchestrator/model.ts";
 import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
+  InvalidReviewTierReasons,
   requireV2Publish,
   TaskPublisher,
   taskPublishGit,
@@ -945,7 +946,12 @@ async function launchConcierge(
       wakeConductor: () => wakeConductor?.(),
       canStart: canStartWork,
       updateAuditFailed: () => update?.fail(),
-      onError: () => console.error("task-publisher-cycle-failed"),
+      onError: (error) =>
+        console.error(
+          error instanceof InvalidReviewTierReasons
+            ? error.message
+            : "task-publisher-cycle-failed",
+        ),
     });
     const environmentStore = new EnvironmentStore(
       target.project.id,

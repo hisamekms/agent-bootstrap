@@ -1396,6 +1396,23 @@ test("Task protocol accepts tier evidence and automatic merge triggers", () => {
     }),
     true,
   );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...task.workflow,
+        wait: {
+          waitingFor: "human-review",
+        },
+        reviewTier: {
+          tier: "human",
+          reasons: ["review-tier-reasons-invalid"],
+          paths: [],
+        },
+      },
+    }),
+    true,
+  );
   for (const reviewTier of [
     { tier: "unknown", reasons: [], paths: [] },
     { tier: "human", reasons: ["unknown"], paths: [] },
