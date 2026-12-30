@@ -532,7 +532,7 @@ function appendCarryRebase(
   fields: object = {},
   kind: "task.base-updated" | "task.merge-ready" = "task.base-updated",
 ) {
-  audit.append(kind, "task", taskId, {
+  return audit.append(kind, "task", taskId, {
     previousBase: source.data.base,
     base: target.base,
     head: target.head,
@@ -629,6 +629,8 @@ for (const [label, damage] of [
   ["rebase attempt mismatch", { rebase: { journalAttempt: 3 } }],
   ["rebase base mismatch", { rebase: { base: "9".repeat(40) } }],
   ["rebase after carried approval", { lateRebase: true }],
+  ["rebase before source approval", { earlyRebase: true }],
+  ["rebase on another Task", { otherTaskRebase: true }],
   ["rebase kind mismatch", { wrongRebaseKind: true }],
   ["patchId mismatch", { approval: { patchId: "different-patch" } }],
   [
@@ -645,6 +647,9 @@ for (const [label, damage] of [
   ],
   ["prNumber mismatch", { source: { prNumber: 5 } }],
   ["source revised", { source: { action: "revise" } }],
+  ["non-human source answerer", { source: { answerer: { kind: "rule" } } }],
+  ["different source origin", { sourceOriginMismatch: true }],
+  ["source subject kind is not Task", { nonTaskSource: true }],
   ["invalid source tuple", { source: { head: "invalid-commit" } }],
   ["invalid carried tuple", { target: { head: "invalid-commit" } }],
   ["attempt gap", { attemptGap: true }],
@@ -679,11 +684,17 @@ for (const [label, damage] of [
       const sourceTask = "otherTask" in damage ? siblingId : taskId;
       const source = appendCarryApproval(
         audit,
-        sourceTask,
+        "otherTaskRebase" in damage ? siblingId : sourceTask,
         "ruleSource" in damage ? "rule" : "human",
         carryTuples[0]!,
         "source" in damage ? damage.source : {},
       );
+      if ("sourceOriginMismatch" in damage) {
+        db.exec("DROP TRIGGER events_no_update");
+        db.exec(
+          `UPDATE events SET data = json_set(data, '$.origin', 'cli') WHERE id = '${source.id}'`,
+        );
+      }
       const requested = {
         ...("attemptGap" in damage ? carryTuples[2]! : carryTuples[1]!),
         ...("target" in damage && damage.target),
@@ -699,7 +710,7 @@ for (const [label, damage] of [
           "otherRebaseApproval" in damage
             ? appendCarryApproval(audit, taskId, "human", carryTuples[0]!).id
             : source.id;
-        appendCarryRebase(
+        const id = appendCarryRebase(
           audit,
           sourceTask,
           source,
@@ -712,6 +723,10 @@ for (const [label, damage] of [
             ? "task.merge-ready"
             : "task.base-updated",
         );
+        if ("earlyRebase" in damage) {
+          db.exec("DROP TRIGGER events_no_update");
+          db.query("UPDATE events SET rowid = 0 WHERE id = ?").run(id);
+        }
       };
       if (
         !("missingRebase" in damage) &&
@@ -730,6 +745,15 @@ for (const [label, damage] of [
         ...("approval" in damage && damage.approval),
       });
       if ("lateRebase" in damage) rebase();
+      if ("earlyRebase" in damage) {
+        // rebase rowid was moved below the source when it was appended.
+      }
+      if ("nonTaskSource" in damage) {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query("UPDATE events SET subject_kind = 'goal' WHERE id = ?").run(
+          source.id,
+        );
+      }
       if ("selfApproval" in damage)
         appendCarryRebase(audit, taskId, carried, requested);
       const authorization = appendCarryAuthorization(
