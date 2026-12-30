@@ -19,6 +19,7 @@ import {
   TASK_PR_BODY_LIMIT,
 } from "./pr-content.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
+import { reviewTierReasonsInvalid } from "../local-orchestrator/review-reasons.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -197,7 +198,7 @@ function prDescriptionEvidence(
   return digest === null ? "unavailable" : "recorded";
 }
 
-function reviewReasonList(reasons: unknown): string | unknown[] {
+function reviewReasonList(reasons: unknown): unknown[] {
   return Array.isArray(reasons) ? reasons : [];
 }
 
@@ -363,6 +364,12 @@ interface TaskPublisherOptions {
   updateAuditFailed?: () => void;
 }
 
+export class InvalidReviewTierReasons extends Error {
+  constructor(taskId: string) {
+    super(`${reviewTierReasonsInvalid} task=${taskId}`);
+  }
+}
+
 class RemoteHeadMismatch extends PublishError {
   constructor() {
     super("publish-poll-failed");
@@ -444,6 +451,7 @@ export class TaskPublisher {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #running = false;
   #wakeRequested = false;
+  readonly #reportedMalformedReviewReasons = new Set<string>();
   readonly #updateWaits = new Map<string, string>();
   #abortCleanup: (() => void) | undefined;
   readonly #wait = new Map<
@@ -1812,10 +1820,24 @@ export class TaskPublisher {
         };
       });
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
+    const malformedReasons = Boolean(
+      previous && !Array.isArray(previous.reasons),
+    );
+    const previousReasons = reviewReasonList(previous?.reasons);
+    const reasonsInvalid =
+      malformedReasons || previousReasons.includes(reviewTierReasonsInvalid);
+    if (
+      malformedReasons &&
+      !this.#reportedMalformedReviewReasons.has(state.taskId)
+    ) {
+      this.#reportedMalformedReviewReasons.add(state.taskId);
+      this.#o.onError?.(new InvalidReviewTierReasons(state.taskId));
+    }
     if (
       previous?.tier === "human" &&
-      !reviewReasonList(previous.reasons).includes("diff-unavailable") &&
-      !pending
+      !previousReasons.includes("diff-unavailable") &&
+      !pending &&
+      !malformedReasons
     )
       return {
         versions,
@@ -1826,6 +1848,8 @@ export class TaskPublisher {
         run,
         repository: undefined,
         tier: previous,
+        malformedReasons,
+        reasonsInvalid,
         previous,
       };
     const repository = await git.repository(state).catch(() => undefined);
@@ -1849,7 +1873,18 @@ export class TaskPublisher {
       carryRejected,
       run,
       repository,
-      tier,
+      tier: reasonsInvalid
+        ? {
+            ...tier,
+            tier: "human",
+            reasons: [
+              ...reviewReasonList(tier.reasons),
+              reviewTierReasonsInvalid,
+            ],
+          }
+        : tier,
+      malformedReasons,
+      reasonsInvalid,
       previous,
     };
   }
@@ -1907,6 +1942,10 @@ export class TaskPublisher {
       const currentSource = pending
         ? store.v2CarryApproval(db, state, current)
         : null;
+      const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
+      if (evaluation.malformedReasons)
+        this.#recordMalformedReviewTier(db, audit, state.taskId, evidence);
       if (
         pending &&
         (tier.tier !== "ai" ||
@@ -1918,10 +1957,13 @@ export class TaskPublisher {
           stage: "ai-review",
           reason: "carry-review-unavailable",
         });
-      const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
-      const evidence = this.#tierEvidence(db, state, { ...evaluation, tier });
       if (tier.tier === "ai" && (!run || !v2ChecksCurrent(db, state, current)))
         return null;
+      if (evaluation.malformedReasons)
+        return transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: "human-review",
+          reason: reviewTierReasonsInvalid,
+        });
       if (!previous || contentDigest(tier) !== contentDigest(previous))
         audit.append("task.review-tier", "task", state.taskId, evidence);
       if (tier.tier !== "ai" || !run) return null;
@@ -1958,6 +2000,25 @@ export class TaskPublisher {
     if (changed) this.#o.wakeConductor?.();
   }
 
+  #recordMalformedReviewTier(
+    db: Connection,
+    audit: WorkflowAudit,
+    taskId: string,
+    evidence: Record<string, unknown>,
+  ) {
+    const malformedAuditExists = db
+      .query(
+        "SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.review-tier' AND json_extract(data, '$.malformedReasons') = 1 LIMIT 1",
+      )
+      .get(taskId);
+    audit.append(
+      "task.review-tier",
+      "task",
+      taskId,
+      malformedAuditExists ? evidence : { ...evidence, malformedReasons: true },
+    );
+  }
+
   #published(state: Candidate) {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
@@ -1970,12 +2031,9 @@ export class TaskPublisher {
       ? carrySourceUnverified
       : "human-approval-not-carried";
     const savedReasons = reviewReasonList(tier.reasons);
-    const reasons =
-      carryRejected && Array.isArray(savedReasons)
-        ? savedReasons.filter(
-            (reason) => reason !== "human-approval-not-carried",
-          )
-        : savedReasons;
+    const reasons = carryRejected
+      ? savedReasons.filter((reason) => reason !== "human-approval-not-carried")
+      : savedReasons;
     const recorded = reasons.includes(reason);
     if (
       recorded &&
@@ -2108,6 +2166,7 @@ export class TaskPublisher {
             patchId &&
             evaluation.humanRebase &&
             !evaluation.carryRejected &&
+            !evaluation.reasonsInvalid &&
             store.getGoal(state.goalId)?.status === "active" &&
             !goalNoteBoundaryHold(db, state.goalId)
           ) {
@@ -2124,7 +2183,14 @@ export class TaskPublisher {
               evaluation.tier,
               evaluation.carryRejected,
             );
-          if (
+          if (evaluation.malformedReasons) {
+            this.#recordMalformedReviewTier(
+              db,
+              audit,
+              state.taskId,
+              this.#tierEvidence(db, candidate, evaluation),
+            );
+          } else if (
             evaluation.tier.tier !== "ai" ||
             v2ChecksCurrent(db, candidate, current)
           ) {
@@ -2163,11 +2229,14 @@ export class TaskPublisher {
           });
         return {
           stage: carried ? "merge-queue" : state.stage,
-          reason: carried
-            ? "human-approval-carried"
-            : ready
-              ? "pr-opened"
-              : "pr-reconciled",
+          reason:
+            state.stage === "human-review" && evaluation?.malformedReasons
+              ? reviewTierReasonsInvalid
+              : carried
+                ? "human-approval-carried"
+                : ready
+                  ? "pr-opened"
+                  : "pr-reconciled",
           prNumber: pr.number,
         };
       }),

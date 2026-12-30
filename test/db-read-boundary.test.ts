@@ -1148,8 +1148,8 @@ for (const scenario of [
         store.v2TaskOperatorView(taskId)?.wait?.waitingFor,
         "human-review",
       );
-      if (malformedMarker)
-        store.workflowWrite((db, audit) => {
+      if (malformedMarker) {
+        const requiresHumanReview = store.workflowWrite((db, audit) => {
           audit.append("task.operator-action", "task", taskId, {
             ...approval.data,
             revision: state.revision,
@@ -1163,13 +1163,15 @@ for (const scenario of [
             prNumber: tuple.prNumber,
             attempt: tuple.journalAttempt,
           });
-          assert.equal(v2CarrySourceRequiresHumanReview(db, state), true);
+          return v2CarrySourceRequiresHumanReview(db, state);
         });
+        assert.equal(requiresHumanReview, true);
+      }
     }
   });
 }
 
-test("Review tier evidence preserves the fields of a malformed saved event", () => {
+test("Review tier evidence preserves malformed saved reason shapes for the publisher", () => {
   using f = fixtureWithTasks();
   const { store, taskId } = f;
   const current = store.knownV2Task(taskId)!;
@@ -1184,33 +1186,118 @@ test("Review tier evidence preserves the fields of a malformed saved event", () 
   const versions = store.v2MergeVersions(state);
   const evidence = {
     tier: "future-tier",
-    reasons: "old-reasons",
     paths: [4],
     outsidePredicted: "4",
     outsidePredictedPaths: null,
     changedFiles: false,
     changedLines: null,
   };
-  store.workflowWrite((db, audit) => {
-    audit.append("task.review-tier", "task", taskId, {
-      head,
-      base,
-      journalAttempt: state.journalAttempt,
-      reviewRulesVersion: versions.reviewRulesVersion,
-      goalAutoMergeRevision: versions.goalAutoMerge.revision,
-      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
-      checkVersion: state.checkDigest,
-      checksCurrent: v2ChecksCurrent(db, state, versions),
-      ...evidence,
+  for (const reasons of [null, {}, 7, "xy", undefined]) {
+    store.workflowWrite((db, audit) => {
+      audit.append("task.review-tier", "task", taskId, {
+        head,
+        base,
+        journalAttempt: state.journalAttempt,
+        reviewRulesVersion: versions.reviewRulesVersion,
+        goalAutoMergeRevision: versions.goalAutoMerge.revision,
+        checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+        checkVersion: state.checkDigest,
+        checksCurrent: v2ChecksCurrent(db, state, versions),
+        ...evidence,
+        ...(reasons !== undefined && { reasons }),
+      });
     });
-    assert.deepEqual(v2ReviewTierEvidence(db, state, versions), evidence);
-  });
-  assert.deepEqual(store.v2TaskOperatorView(taskId)?.reviewTier, {
-    tier: "future-tier",
-    reasons: "old-reasons",
-    paths: [4],
-  });
+    assert.deepEqual(
+      store.workflowRead<ReturnType<typeof v2ReviewTierEvidence>>((db) =>
+        v2ReviewTierEvidence(db, state, versions),
+      ),
+      { ...evidence, reasons },
+    );
+    assert.deepEqual(store.v2TaskOperatorView(taskId)?.reviewTier, {
+      tier: "future-tier",
+      reasons: [],
+      paths: [4],
+    });
+  }
 });
+
+for (const broken of [
+  "to",
+  "revision",
+  "base",
+  "candidate",
+  "prNumber",
+  "attempt",
+  "approved kind",
+  "approved after approval",
+  "action",
+  "approval kind",
+  "carried marker",
+] as const) {
+  test(`carry invalidation binding rejects a mismatch in ${broken}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const current = store.knownV2Task(taskId)!;
+    const state = store.transitionV2Task(taskId, current.revision, {
+      stage: "human-review",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      prNumber: 17,
+      journalAttempt: 3,
+    });
+    assert.ok(state);
+    const requiresHumanReview = store.workflowWrite((db, audit) => {
+      audit.append("task.approval-invalidated", "task", taskId, {
+        reason: "carry-source-unverified",
+      });
+      const approval = {
+        action: broken === "action" ? "revise" : "approve",
+        revision: state.revision,
+        base: broken === "base" ? "f".repeat(40) : base,
+        head,
+        prNumber: broken === "prNumber" ? 18 : 17,
+        journalAttempt: broken === "attempt" ? 4 : 3,
+        answerer: {
+          kind: "human",
+          ...(broken === "carried marker" && { carried: true }),
+        },
+        origin: "operator-ui",
+      };
+      const appendStage = () =>
+        audit.append(
+          broken === "approved kind"
+            ? "task.operator-action"
+            : "task.stage-changed",
+          "task",
+          taskId,
+          {
+            reason: "operator-approve",
+            to: broken === "to" ? "human-review" : "merge-queue",
+            revision:
+              broken === "revision" ? state.revision + 2 : state.revision + 1,
+            base,
+            candidate: broken === "candidate" ? "e".repeat(40) : head,
+            prNumber: 17,
+            attempt: 3,
+          },
+        );
+      if (broken === "approved after approval") appendStage();
+      audit.append(
+        broken === "approval kind"
+          ? "task.rule-approval"
+          : "task.operator-action",
+        "task",
+        taskId,
+        approval,
+      );
+      if (broken !== "approved after approval") appendStage();
+      return v2CarrySourceRequiresHumanReview(db, state);
+    });
+    assert.equal(requiresHumanReview, true);
+  });
+}
 
 test("the latest review decision keeps malformed ancillary fields for display and history", () => {
   using f = fixtureWithTasks();
