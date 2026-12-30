@@ -4913,10 +4913,7 @@ ${text}`,
         state.holdReason === "check-approval-required" &&
         !checkInputs
       )
-        throw new OperatorApprovalRejected(
-          state,
-          bindingReadable ? "evidence-unreadable" : "binding-unreadable",
-        );
+        throw new OperatorApprovalRejected(state, "evidence-unreadable");
       if (
         action === "resume" &&
         state.holdReason === "check-approval-required" &&

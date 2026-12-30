@@ -3158,11 +3158,14 @@ cannot be read, the store rejects `approve-checks`. The CLI and Workplace
 identify the unreadable evidence and retain readable details such as the
 base, candidate head, and remaining diffs. Workplace hides the approval
 button and still offers rejection. The Task audit
-(`task.hold-command-rejected`) records `reason: "evidence-unreadable"`.
-If the stored binding cannot be read, including its configuration version,
-base, or head, the audit records `reason: "binding-unreadable"`.
+(`task.hold-command-rejected`) records `reason: "evidence-unreadable"` even
+if the binding is also unreadable. If the evidence is readable but the stored
+binding cannot be read, including its configuration version, base, or head,
+the audit records `reason: "binding-unreadable"`.
 If the displayed binding or Check configuration has gone stale, the audit
-records `reason: "stale-display"`. The CLI prints the rejection reason code.
+records `reason: "stale-display"`. The CLI prints `invalid-transition: <reason>`
+for these `approve-checks` refusals. The reason suffix is specific to
+`approve-checks` refusals.
 The Workplace inbox uses the recorded reason in the hold title. The title
 「検査の承認証拠を読めません」 appears after an approval attempt is rejected
 for unreadable evidence.

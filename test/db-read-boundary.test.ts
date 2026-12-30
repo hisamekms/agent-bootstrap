@@ -530,8 +530,9 @@ function appendCarryRebase(
   source: { id: string; data: CarryTuple },
   target: CarryTuple,
   fields: object = {},
+  kind: "task.base-updated" | "task.merge-ready" = "task.base-updated",
 ) {
-  audit.append("task.base-updated", "task", taskId, {
+  audit.append(kind, "task", taskId, {
     previousBase: source.data.base,
     base: target.base,
     head: target.head,
@@ -621,9 +622,37 @@ for (const [label, damage] of [
   ["missing rebase", { missingRebase: true }],
   ["rebase points to another approval", { otherRebaseApproval: true }],
   ["rebase head mismatch", { rebase: { head: "9".repeat(40) } }],
+  [
+    "rebase previousBase mismatch",
+    { rebase: { previousBase: "9".repeat(40) } },
+  ],
+  ["rebase attempt mismatch", { rebase: { journalAttempt: 3 } }],
+  ["rebase base mismatch", { rebase: { base: "9".repeat(40) } }],
+  ["rebase after carried approval", { lateRebase: true }],
+  ["rebase kind mismatch", { wrongRebaseKind: true }],
   ["patchId mismatch", { approval: { patchId: "different-patch" } }],
+  [
+    "empty source patchId",
+    { source: { patchId: "" }, approval: { patchId: "" } },
+  ],
+  [
+    "non-string source patchId",
+    { source: { patchId: 7 }, approval: { patchId: 7 } },
+  ],
+  [
+    "reviewRulesVersion mismatch",
+    { source: { reviewRulesVersion: "old-rules" } },
+  ],
+  ["prNumber mismatch", { source: { prNumber: 5 } }],
+  ["source revised", { source: { action: "revise" } }],
+  ["invalid source tuple", { source: { head: "invalid-commit" } }],
+  ["invalid carried tuple", { target: { head: "invalid-commit" } }],
   ["attempt gap", { attemptGap: true }],
   ["missing source approval", { missingApproval: true }],
+  [
+    "source authorization after carried authorization",
+    { lateAuthorization: true },
+  ],
   [
     "authorization points to an approval event",
     { approvalAsAuthorization: true },
@@ -653,25 +682,43 @@ for (const [label, damage] of [
         sourceTask,
         "ruleSource" in damage ? "rule" : "human",
         carryTuples[0]!,
+        "source" in damage ? damage.source : {},
       );
+      const requested = {
+        ...("attemptGap" in damage ? carryTuples[2]! : carryTuples[1]!),
+        ...("target" in damage && damage.target),
+      };
       const sourceAuthorization = appendCarryAuthorization(
         audit,
-        sourceTask,
+        taskId,
         source,
         null,
       );
-      const requested =
-        "attemptGap" in damage ? carryTuples[2]! : carryTuples[1]!;
-      if (!("missingRebase" in damage)) {
+      const rebase = () => {
         const otherApproval =
           "otherRebaseApproval" in damage
             ? appendCarryApproval(audit, taskId, "human", carryTuples[0]!).id
             : source.id;
-        appendCarryRebase(audit, taskId, source, requested, {
-          carryApprovalId: otherApproval,
-          ...("rebase" in damage && damage.rebase),
-        });
-      }
+        appendCarryRebase(
+          audit,
+          sourceTask,
+          source,
+          requested,
+          {
+            carryApprovalId: otherApproval,
+            ...("rebase" in damage && damage.rebase),
+          },
+          "wrongRebaseKind" in damage
+            ? "task.merge-ready"
+            : "task.base-updated",
+        );
+      };
+      if (
+        !("missingRebase" in damage) &&
+        !("lateRebase" in damage) &&
+        !("selfApproval" in damage)
+      )
+        rebase();
       const carried = appendCarryApproval(audit, taskId, "human", requested, {
         carriedFrom:
           "missingApproval" in damage
@@ -682,11 +729,18 @@ for (const [label, damage] of [
         answerer: { kind: "human", carried: true },
         ...("approval" in damage && damage.approval),
       });
+      if ("lateRebase" in damage) rebase();
+      if ("selfApproval" in damage)
+        appendCarryRebase(audit, taskId, carried, requested);
       const authorization = appendCarryAuthorization(
         audit,
         taskId,
         carried,
-        "approvalAsAuthorization" in damage ? source.id : sourceAuthorization,
+        "approvalAsAuthorization" in damage
+          ? source.id
+          : "selfApproval" in damage
+            ? appendCarryAuthorization(audit, taskId, carried, null)
+            : sourceAuthorization,
         "authorization" in damage ? damage.authorization : {},
       );
       if ("selfApproval" in damage || "selfAuthorization" in damage) {
@@ -695,6 +749,13 @@ for (const [label, damage] of [
         db.query(
           "UPDATE events SET data = json_set(data, '$.carriedFrom', id) WHERE id = ?",
         ).run(id);
+      }
+      if ("lateAuthorization" in damage) {
+        // 参照と承認の組を保ったまま、監査上の順序だけを逆にする。
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET rowid = (SELECT max(rowid) + 1 FROM events) WHERE id = ?",
+        ).run(sourceAuthorization);
       }
       const latest = v2LatestReviewDecision(db, taskId);
       assert.ok(latest);
@@ -1235,6 +1296,12 @@ test("diagnosis and scope history keeps unknown decisions and malformed fields",
 for (const [label, extras, configuredVersion, accepted] of [
   ["binding without configuration", {}, false, false],
   ["invalid config version", { configVersion: 7 }, false, false],
+  [
+    "unreadable binding and evidence",
+    { configVersion: 7, inputPatch: undefined },
+    false,
+    false,
+  ],
   ["stale config version", { configVersion: "f".repeat(64) }, false, false],
   ["empty patch", { inputPatch: "" }, true, true],
   ["malformed optional revision", { revision: "old" }, true, true],
