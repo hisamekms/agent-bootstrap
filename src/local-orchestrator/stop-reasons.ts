@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import {
   stopCodesByKind,
   stopKindOfCode,
@@ -5,6 +6,7 @@ import {
 } from "../generated/domain/stop-codes.ts";
 import {
   capStopDeadline,
+  checkInvestigatorCause,
   evaluateStopResume,
   normalizeStopCode,
   recoverableStopDecision,
@@ -24,6 +26,18 @@ export interface RecoveryCause {
   readonly target: string;
   /** Fingerprint of the relevant evidence, computed or verified by the host. */
   readonly evidence: string;
+}
+
+export function parseRecoveryCause(value: unknown): RecoveryCause | undefined {
+  const cause = storedObject(value);
+  if (!cause) return;
+  const { stage, target, evidence } = cause;
+  if (
+    typeof stage === "string" &&
+    typeof target === "string" &&
+    typeof evidence === "string"
+  )
+    return { ...cause, stage, target, evidence };
 }
 
 export function sameRecoveryCause(a: RecoveryCause, b: RecoveryCause): boolean {
@@ -75,6 +89,13 @@ export function reviewConcernRecoveryPending(
 export const CHECK_INFRASTRUCTURE_RETRIES = 2;
 export const BASE_RETRY_MS = 15_000;
 
+export interface RecordedRecoveryAttempt {
+  readonly kind?: unknown;
+  readonly cause?: unknown;
+  readonly stageRun?: unknown;
+  readonly waitMs?: unknown;
+}
+
 export interface TaskRecoverySnapshot {
   /** Completed time spent executing automatic recovery work. */
   readonly elapsedMs: number;
@@ -86,6 +107,39 @@ export const EMPTY_RECOVERY_SNAPSHOT: TaskRecoverySnapshot = {
   attempts: [],
 };
 
+export function parseRecoverySnapshot(
+  value: Record<string, unknown> | null,
+): { elapsedMs: number; attempts: readonly RecordedRecoveryAttempt[] } | null {
+  if (!value) return null;
+  // 旧記録の壁時計は能動回復時間として使えない。
+  const elapsedMs =
+    value.elapsedMs === undefined ? 0 : safeTime(value.elapsedMs);
+  if (
+    elapsedMs === undefined ||
+    elapsedMs < 0 ||
+    !Array.isArray(value.attempts)
+  )
+    return null;
+  const entries: unknown[] = value.attempts;
+  const attempts: RecordedRecoveryAttempt[] = [];
+  for (const entry of entries) {
+    const attempt = storedObject(entry);
+    if (!attempt) return null;
+    const { stageRun, waitMs, ...saved } = attempt;
+    const kind = recoveryAttemptKinds.find((kind) => kind === attempt.kind);
+    const cause = parseRecoveryCause(attempt.cause);
+    if (!kind || !cause || checkInvestigatorCause(cause).length) return null;
+    attempts.push({
+      ...saved,
+      kind,
+      cause,
+      ...(stageRun !== undefined && { stageRun }),
+      ...(waitMs !== undefined && { waitMs }),
+    });
+  }
+  return { attempts, elapsedMs };
+}
+
 const exhaustionNames = {
   None: null,
   Attempts: "attempts",
@@ -94,11 +148,12 @@ const exhaustionNames = {
 
 export function assessRecoveryBudget(
   budget: TaskRecoveryBudget,
-  snapshot: TaskRecoverySnapshot,
+  snapshot: { attempts: unknown; elapsedMs: unknown },
 ) {
   const { attempts, elapsedMs } = snapshot;
   if (
     !Array.isArray(attempts) ||
+    typeof elapsedMs !== "number" ||
     !Number.isSafeInteger(elapsedMs) ||
     elapsedMs < 0 ||
     !Number.isSafeInteger(budget.maxAttempts) ||
@@ -124,15 +179,18 @@ export function assessRecoveryBudget(
   } as const;
 }
 
-export function accountRecoveryAttempt(
+export function accountRecoveryAttempt<Attempt>(
   budget: TaskRecoveryBudget,
-  snapshot: TaskRecoverySnapshot,
+  snapshot: { attempts: readonly Attempt[]; elapsedMs: unknown },
   attempt: RecoveryAttempt,
 ) {
   const usage = assessRecoveryBudget(budget, snapshot);
   if (!recoveryAttemptAllowed(usage.exhaustion !== null))
     return { ok: false, usage } as const;
-  const next = { ...snapshot, attempts: [...snapshot.attempts, attempt] };
+  const next = {
+    elapsedMs: usage.elapsedMs,
+    attempts: [...snapshot.attempts, attempt],
+  };
   return {
     ok: true,
     snapshot: next,
@@ -187,6 +245,10 @@ type TimedRecoveryCode =
   "rate-limited" | "rate-limit" | "transient-stage-retry";
 
 type RecoverableCode = TimedRecoveryCode | "host-network-outage";
+
+export function isRecoverableCode(value: unknown): value is RecoverableCode {
+  return typeof value === "string" && isRecoverableHold(value);
+}
 
 export function isRecoverableHold(hold: string | null): boolean {
   return (
@@ -388,7 +450,10 @@ const resumeDecisionNames = {
 
 /** Network recovery observations come from the host's network events. */
 export function evaluateResume(
-  stop: Extract<StopReason, { kind: "recoverable" }>,
+  stop: Pick<
+    Extract<StopReason, { kind: "recoverable" }>,
+    "condition" | "deadlineMs"
+  >,
   nowMs: number,
   recoveredOutageEventIds: readonly string[] = [],
 ): "wait" | "resume" | "human" {

@@ -112,10 +112,36 @@ export function corruptGoalStatus(store: OrchestratorStore, goalId: string) {
   });
 }
 
+export function savedTaskStage(store: OrchestratorStore, taskId: string) {
+  return store.workflowRead((db) => {
+    const row = db
+      .query<Record<string, unknown>>(
+        "SELECT * FROM task_stages WHERE task_id = ?",
+      )
+      .get(taskId);
+    if (!row) return null;
+    assert.equal(typeof row.revision, "number");
+    return { ...row, stage: row.stage, revision: Number(row.revision) };
+  });
+}
+
 // 保存済みの待ち・予約・承認との revision の照合は通る破損行を作る。
 export function corruptStageCollisions(
   store: OrchestratorStore,
   taskId: string,
+) {
+  corruptStageField(store, taskId, "collisions", -1);
+}
+
+export function corruptTaskStageName(store: OrchestratorStore, taskId: string) {
+  corruptStageField(store, taskId, "stage", "future-stage");
+}
+
+function corruptStageField(
+  store: OrchestratorStore,
+  taskId: string,
+  field: "collisions" | "stage",
+  value: number | string,
 ) {
   store.workflowWrite((db) => {
     const stageTriggers = db
@@ -128,7 +154,8 @@ export function corruptStageCollisions(
     try {
       db.exec(`DROP TRIGGER task_stages_revision_update;
         DROP TRIGGER task_stages_no_terminal_update`);
-      db.query("UPDATE task_stages SET collisions = -1 WHERE task_id = ?").run(
+      db.query(`UPDATE task_stages SET ${field} = ? WHERE task_id = ?`).run(
+        value,
         taskId,
       );
       for (const { sql } of stageTriggers) db.exec(sql);

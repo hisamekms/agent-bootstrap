@@ -1,4 +1,5 @@
 import { latestObservedPrText } from "../src/publish/observed-pr.ts";
+import { reviewedPrDescription } from "../src/publish/review-evidence.ts";
 import { parseConfig } from "../src/config/layers.ts";
 import { mergeQueuePatchId } from "../src/local-orchestrator/merge-queue.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
@@ -119,6 +120,8 @@ import {
 import {
   appendLegacyFixtureEvent,
   corruptStageCollisions,
+  corruptTaskStageName,
+  savedTaskStage,
   orchestratorFixture,
   openTestStore,
   reopenAfterSchedulerStop,
@@ -212,7 +215,7 @@ function fixture(sibling?: {
         url: "https://github.com/example/docs/pull/8",
       }
     : prIdentity;
-  const stage = () => store.v2Task(taskId)!;
+  const stage = () => store.knownV2Task(taskId)!;
   let currentCheck = checkVersion;
   let autoMergeRule:
     | import("../src/local-orchestrator/review-tier.ts").ReviewAutoMerge
@@ -638,7 +641,7 @@ async function driveCrashSweep(
   const publisher = remote.publisher(store);
   try {
     for (let turn = 0; turn < 20; turn++) {
-      const state = store.v2Task(taskId)!;
+      const state = store.knownV2Task(taskId)!;
       if (state.stage === "done") break;
       if (trace) trace.phase = state.stage;
       const view = store.v2TaskOperatorView(taskId)!;
@@ -682,7 +685,7 @@ async function driveCrashSweep(
       }
       if (trace?.interrupted) return;
     }
-    return store.v2Task(taskId)!;
+    return store.knownV2Task(taskId)!;
   } finally {
     await conductor.stop();
   }
@@ -1592,7 +1595,7 @@ for (const step of ["push", "create-pr", "update-pr", "close-pr"] as const)
     );
     using reopened = openTestStore(f.filename);
     await f.publisher(reopened.store).tick();
-    const state = reopened.store.v2Task(f.taskId)!;
+    const state = reopened.store.knownV2Task(f.taskId)!;
     assert.equal(state.prNumber, prIdentity.number);
     assert.equal(
       state.stage,
@@ -2948,6 +2951,49 @@ test("a stage record that becomes malformed during polling cannot record a merge
     1,
   );
 });
+
+for (const phase of ["after export", "before a publish hold"] as const) {
+  test(`an unknown stage ${phase} rejects publishing and records the stage audit`, async () => {
+    using f = fixture();
+    f.ready();
+    const before = savedTaskStage(f.store, f.taskId)!;
+    const changes = { ...before, stage: "future-stage" };
+    const git: TaskPublishGit = {
+      ...f.git,
+      async export(...args) {
+        await f.git.export(...args);
+        corruptTaskStageName(f.store, f.taskId);
+      },
+    };
+    const publisher =
+      phase === "after export" ? f.publisher(f.store, git) : f.publisher();
+    if (phase === "before a publish hold") {
+      f.provider.findPullRequest = async () => {
+        corruptTaskStageName(f.store, f.taskId);
+        throw new PublishError("pr-retargeted");
+      };
+    }
+    await publisher.tick();
+
+    assert.deepEqual(savedTaskStage(f.store, f.taskId), changes);
+    assert.deepEqual(f.mutations, phase === "after export" ? ["export"] : []);
+    assert.equal(f.branchHead(), null);
+    assert.equal(f.pr(), null);
+    assert.deepEqual(
+      f
+        .events()
+        .filter(({ kind }) => kind === "task.hold-command-rejected")
+        .map(({ data }) => data),
+      [
+        {
+          revision: before.revision,
+          recordRevision: String(before.revision),
+          request: { actor: "host", route: "stage-record" },
+        },
+      ],
+    );
+  });
+}
 
 test("an audit failure for a malformed stage record stops publication before authorization", async () => {
   using f = fixture();
@@ -4795,9 +4841,12 @@ for (const scenario of [
             ? "protected-paths"
             : scenario;
     assert.equal(tier?.tier, "human");
+    assert.ok(Array.isArray(tier.reasons));
     assert.ok(tier.reasons.includes(code), JSON.stringify(tier));
-    if (path || scenario.startsWith("rename-"))
+    if (path || scenario.startsWith("rename-")) {
+      assert.ok(Array.isArray(tier.paths));
       assert.ok(tier.paths.includes(path ?? githubPath));
+    }
     assert.equal(
       f.events().filter(({ kind }) => kind === "task.review-tier").length,
       1,
@@ -4871,11 +4920,9 @@ test("merge approval rejects the automatic tier after a malformed invalidation",
   await publisher.tick();
   await publisher.tick();
   assert.equal(f.stage().stage, "human-review");
-  assert.ok(
-    f.store
-      .v2TaskOperatorView(f.taskId)
-      ?.reviewTier?.reasons.includes("rule-approval-void"),
-  );
+  const reasons = f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.reasons;
+  assert.ok(Array.isArray(reasons));
+  assert.ok(reasons.includes("rule-approval-void"));
   assert.deepEqual(f.mergeCalls, []);
 });
 
@@ -5480,6 +5527,28 @@ test("an unreviewed PR description returns to AI review with a fresh attempt", a
   );
 });
 
+test("human review approval ignores unreadable Check evidence from an earlier revision", async () => {
+  using f = fixture();
+  const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "check",
+    reason: "check-approval-required",
+    holdReason: "check-approval-required",
+    baseMainCommit: main,
+    candidateCommit: candidate,
+  })!;
+  f.store.workflowWrite((db) =>
+    saveV2CheckEvidence(db, f.taskId, held.revision, "approval", {
+      inputPatch: 7,
+      inputsChanged: false,
+      definitionDiff: "unreadable",
+    }),
+  );
+  f.ready();
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.equal(f.action("approve")?.stage, "merge-queue");
+});
+
 test("merge precheck reads a pre-upgrade description digest from the review journal", async () => {
   using f = fixture();
   f.ready();
@@ -5520,10 +5589,152 @@ test("merge precheck reads a pre-upgrade description digest from the review jour
   );
 });
 
-for (const sampled of [false, true]) {
-  test(`v2 ai-tier writes a rule approval and samples at rate ${Number(sampled)}`, async () => {
+for (const observedPass of [false, true])
+  test(`a malformed saved AI review run cannot skip PR description review (observed pass: ${observedPass})`, () =>
+    assertInvalidReviewRunRequiresReview(observedPass));
+
+async function assertInvalidReviewRunRequiresReview(observedPass: boolean) {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  f.git.screen = async () => `${subject}\n\nCurrent description`;
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  const state = f.stage();
+  const expected = contentDigest([subject, "Current description"]);
+  recordReviewPass(f, contentDigest([subject, "Original"]));
+  const versions = f.store.v2MergeVersions(state);
+  const approval = f.store.workflowWrite((db, audit) => {
+    const original = v2MergeApproval(db, state, versions);
+    assert.ok(original);
+    db.exec("DROP TRIGGER events_no_update");
+    const pr = f.pr()!;
+    assert.ok(pr.contentDigest);
+    if (observedPass)
+      audit.append("task.pr-content-observed", "task", f.taskId, {
+        number: pr.number,
+        head: pr.head,
+        title: f.title(),
+        body: f.body(),
+        digest: pr.contentDigest,
+      });
+    audit.append("task.ai-review-passed", "task", f.taskId, {
+      run: "unrelated-run",
+      head: state.candidateCommit,
+      base: state.baseMainCommit,
+      journalAttempt: state.journalAttempt,
+      prDescriptionDigest: expected,
+      ...(observedPass && { prContentDigest: pr.contentDigest }),
+    });
+    return original;
+  });
+  assert.deepEqual(
+    await reviewedPrDescription(f.store, f.root, state, approval),
+    { digest: expected, reviewedObservedContent: observedPass },
+  );
+  for (const aiReviewRunId of [{ run: "review-run" }, null, 7]) {
+    const invalidRun = f.store.workflowWrite((db) => {
+      db.query(
+        "UPDATE events SET data = json_set(data, '$.aiReviewRunId', json(?)) WHERE id = ?",
+      ).run(JSON.stringify(aiReviewRunId), approval.id);
+      return v2MergeApproval(db, state, versions);
+    });
+    assert.ok(invalidRun);
+    assert.deepEqual(
+      await reviewedPrDescription(f.store, f.root, state, invalidRun),
+      { digest: null, invalidRunReference: true },
+    );
+  }
+  await publisher.tick();
+  assert.deepEqual(f.mergeCalls, []);
+  assert.equal(f.stage().stage, "ai-review");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
+    {
+      reason: "pr-description-unreviewed",
+      matched: false,
+      expectedPrDescriptionDigest: expected,
+      prDescriptionEvidence: "unavailable",
+    },
+  );
+}
+
+test("a truthy malformed carry reference keeps AI review bound to the current tuple", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  const state = f.stage();
+  const versions = f.store.v2MergeVersions(state);
+  const current = contentDigest([subject, "Current tuple"]);
+  const description = contentDigest([subject, "Older base"]);
+  recordReviewPass(f, current);
+  const approval = f.store.workflowWrite((db, audit) => {
+    const original = v2MergeApproval(db, state, versions);
+    assert.equal(original?.kind, "rule");
+    assert.ok(original);
+    for (const different of [
+      { head: candidate },
+      { base: main },
+      { journalAttempt: state.journalAttempt + 1 },
+    ])
+      audit.append("task.ai-review-passed", "task", f.taskId, {
+        run: original.data.aiReviewRunId,
+        head: state.candidateCommit,
+        base: state.baseMainCommit,
+        journalAttempt: state.journalAttempt,
+        prDescriptionDigest: description,
+        ...different,
+      });
+    audit.append("task.rule-approval", "task", f.taskId, {
+      ...original.data,
+      carriedFrom: 7,
+    });
+    return v2MergeApproval(db, state, versions);
+  });
+  assert.ok(approval);
+  assert.deepEqual(
+    await reviewedPrDescription(f.store, f.root, state, approval),
+    { digest: current, reviewedObservedContent: false },
+  );
+  const carried = f.store.workflowWrite((db, audit) => {
+    audit.append("task.rule-approval", "task", f.taskId, {
+      ...approval.data,
+      carriedFrom: approval.id,
+    });
+    return v2MergeApproval(db, state, versions);
+  });
+  assert.ok(carried);
+  assert.deepEqual(
+    await reviewedPrDescription(f.store, f.root, state, carried),
+    {
+      digest: description,
+      reviewedObservedContent: false,
+    },
+  );
+
+  for (const fields of [
+    { aiReviewRunId: 7 },
+    { answerer: { kind: "rule", rule: 7 } },
+    { goalAutoMergeRevision: String(versions.goalAutoMerge.revision) },
+  ]) {
+    f.store.workflowWrite((db, audit) => {
+      const data = { ...approval.data, ...fields };
+      audit.append("task.rule-approval", "task", f.taskId, data);
+      assert.deepEqual(v2LatestReviewDecision(db, f.taskId)?.data, data);
+      assert.equal(v2MergeApproval(db, state, versions), null);
+    });
+  }
+});
+
+for (const rate of [0, 1, "0", -0.5, 1.5, NaN] as const) {
+  const rateInvalid = typeof rate !== "number" || !(rate >= 0 && rate <= 1);
+  const sampled = rateInvalid || rate === 1;
+  test(`v2 ai-tier writes a rule approval and samples at saved rate ${JSON.stringify(rate)}`, async () => {
     using f = fixture();
-    const { head } = await prepareAiTier(f, sampled ? 1 : undefined);
+    const { head } = await prepareAiTier(f, rateInvalid ? 0 : rate);
     goalSwitch(f, "squash");
     const publisher = f.publisher();
     await publisher.tick();
@@ -5542,6 +5753,15 @@ for (const sampled of [false, true]) {
       goalAutoMergeRevision: f.store.goalAutoMerge(f.goalId).revision,
     });
     assert.ok(rule);
+    if (rateInvalid) {
+      f.store.workflowWrite((db, audit) =>
+        audit.append("task.rule-approval", "task", f.taskId, {
+          ...v2LatestReviewDecision(db, f.taskId)?.data,
+          // JSON.stringify(NaN) は null を保存する。
+          sampleRate: Number.isNaN(rate) ? null : rate,
+        }),
+      );
+    }
     assert.ok((rule.data as { patchId?: string }).patchId);
     assert.partialDeepStrictEqual(
       f.events().find(({ kind }) => kind === "task.review-tier")?.data,
@@ -5558,10 +5778,14 @@ for (const sampled of [false, true]) {
       f.events().find(({ kind }) => kind === "task.merge-precheck")?.data,
       { matched: true, prDescriptionEvidence: "legacy" },
     );
-    assert.partialDeepStrictEqual(
-      f.events().find(({ kind }) => kind === "task.auto-merge-sampled")?.data,
-      { sampled, rate: Number(sampled) },
-    );
+    const sampling = f
+      .events()
+      .find(({ kind }) => kind === "task.auto-merge-sampled")?.data;
+    assert.partialDeepStrictEqual(sampling, {
+      sampled,
+      ...(rateInvalid ? { rateInvalid: true } : { rate }),
+    });
+    if (rateInvalid) assert.ok(!Object.hasOwn(sampling as object, "rate"));
     const sample = projectInbox({ store: f.store, target: "test" }).find(
       ({ kind }) => kind === "task-v2-auto-merge-sample",
     );
@@ -6124,7 +6348,7 @@ test("a pre-7b human approval in merge-queue is invalidated exactly once and res
   const publisher = f.publisher(reopened.store);
   await publisher.tick();
   await publisher.tick();
-  assert.partialDeepStrictEqual(reopened.store.v2Task(f.taskId), {
+  assert.partialDeepStrictEqual(reopened.store.knownV2Task(f.taskId), {
     stage: "check",
     journalAttempt: attempt + 1,
     checkDigest: null,
@@ -6612,6 +6836,7 @@ for (const outcome of [
   "switch-off",
   "switch-during-publish",
   "human-approve-and-merge",
+  "human-approve-and-merge-old-digest",
   "human-approve-and-merge-not-strict",
   "human-approve-and-merge-unknown",
   "human-approve-only",
@@ -6627,6 +6852,7 @@ for (const outcome of [
   const humanApproval =
     outcome.startsWith("human-") && outcome !== "human-tier";
   const humanMerge = outcome.startsWith("human-approve-and-merge");
+  const oldMergeDigest = outcome === "human-approve-and-merge-old-digest";
   const approveOnly = outcome.startsWith("human-approve-only");
   const switchOffAfterApproval =
     outcome === "human-approve-only-switch-off" ||
@@ -6634,7 +6860,8 @@ for (const outcome of [
   const enforcement =
     !humanApproval ||
     outcome === "human-approve-only-strict" ||
-    outcome === "human-approve-and-merge"
+    outcome === "human-approve-and-merge" ||
+    oldMergeDigest
       ? "strict"
       : outcome === "human-approve-and-merge-unknown"
         ? "unknown"
@@ -6835,6 +7062,15 @@ for (const outcome of [
     const originalAuthorization = f
       .events()
       .find(({ kind }) => kind === "task.merge-authorized");
+    if (oldMergeDigest) {
+      assert.ok(originalAuthorization);
+      f.store.workflowWrite((db) => {
+        db.exec("DROP TRIGGER events_no_update");
+        db.query(
+          "UPDATE events SET data = json_set(data, '$.reviewDigest', 7) WHERE id = ?",
+        ).run(originalAuthorization.id);
+      });
+    }
     if (humanApproval) f.prState({ mergeable: "blocked" });
     await publisher.tick();
     assert.equal(f.stage().stage, "merge-queue");
@@ -7003,7 +7239,7 @@ for (const outcome of [
         reopened.store.workflowRead((connection) =>
           reopened.store.v2CarriedReviewPending(
             connection,
-            reopened.store.v2Task(f.taskId)!,
+            reopened.store.knownV2Task(f.taskId)!,
           ),
         ),
       );
@@ -7122,6 +7358,7 @@ for (const outcome of [
           {
             carriedFrom: originalAuthorization?.id,
             approvalId: rebound?.id,
+            ...(oldMergeDigest && { reviewDigest: 7 }),
             answerer: human,
             method: "squash",
             tuple: { base: onto, head: newHead },
@@ -8255,7 +8492,7 @@ for (const remoteState of ["closed", "merged"] as const) {
       assert.throws(() => f.action("accept-merged"), { code: "write-failed" });
       using reopened = openTestStore(f.filename);
       const { store } = reopened;
-      assert.deepEqual(store.v2Task(f.taskId), held);
+      assert.deepEqual(store.knownV2Task(f.taskId), held);
       assert.deepEqual(
         store.workflowRead((db) =>
           pendingPlannerAnswerCorrections(db, f.goalId),
@@ -8507,7 +8744,16 @@ for (const [kind, subjectKind] of [
     const queued = f.stage();
     const versions = f.store.v2MergeVersions(queued);
     f.store.workflowRead((db) => {
-      assert.equal(legacyMergeApproval(db, queued, versions)?.kind, "human");
+      assert.equal(
+        legacyMergeApproval(db, queued, {
+          ...versions,
+          goalAutoMerge: {
+            ...versions.goalAutoMerge,
+            method: String(versions.goalAutoMerge.method),
+          },
+        })?.kind,
+        "human",
+      );
       assert.equal(v2MergeApproval(db, queued, versions), null);
     });
 
@@ -10143,7 +10389,7 @@ for (const related of [false, true]) {
       await conductor.stop();
       using reopened = await reopenAfterSchedulerStop(f);
       const { store } = reopened;
-      const stage = () => store.v2Task(f.taskId)!;
+      const stage = () => store.knownV2Task(f.taskId)!;
       f.observeAuditFrom(store);
       const restarted = reviewConductor(
         { ...f, store, stage },
@@ -10861,7 +11107,7 @@ for (const restart of [false, true]) {
           ),
       );
     assert.equal(store.v2Task(f.taskId)?.stage, "withdrawn");
-    assert.deepEqual(store.v2Task(other.taskId), done);
+    assert.deepEqual(store.knownV2Task(other.taskId), done);
     assert.equal(operatorGoal(store, goal.id)?.discarded, true);
     assert.equal(store.getGoal(goal.id)?.status, "cancelled");
     assert.equal(

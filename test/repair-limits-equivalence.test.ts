@@ -221,7 +221,7 @@ test("repair settlement matches f9dcd1aa", () => {
     );
     function events(
       snapshot: Connection,
-      settle: typeof settleRepairOnTransition,
+      settle: typeof previousSettlement,
       previous: V2Task,
       next: V2Task,
       reason: string,

@@ -431,10 +431,10 @@ const wiring: WiringMutation[] = [
   ],
   [
     "src/local-orchestrator/operator-now.ts",
-    "activeGoals",
-    "row.stage && !human",
-    "row.stage",
-    malformedRepairTest + " with broken recovery",
+    "recoveryAttempts",
+    "if (!(error instanceof SyntaxError)) throw error;",
+    "throw error;",
+    "missing recovery counts still reject the Task read",
   ],
   [
     store,
@@ -859,6 +859,7 @@ function run(pattern: string, label: string, index?: number) {
       "test/repair-cause-equivalence.test.ts",
       "test/repair-cause-mappings.test.ts",
       "test/conductor-runtime.test.ts",
+      "test/db-read-boundary.test.ts",
       "test/local-orchestrator-operator-read.test.ts",
       "test/local-orchestrator-cli.test.ts",
       "test/task-publish.test.ts",

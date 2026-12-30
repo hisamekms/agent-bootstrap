@@ -1432,7 +1432,7 @@ test("update blockers show each journal source and resume only eligible v2 holds
           decision: "approve",
           answerer: { kind: "human" },
         }).taskId!;
-  const task = store.v2Task(id)!;
+  const task = store.knownV2Task(id)!;
   const heldAt = Date.parse("2026-12-20T00:30:00.000Z");
   t.mock.timers.enable({ apis: ["Date"], now: heldAt });
   t.after(() => t.mock.timers.reset());

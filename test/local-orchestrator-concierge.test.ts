@@ -1,3 +1,4 @@
+import { storedObject } from "../src/local-orchestrator/stored-json.ts";
 import { seedLegacyConciergeGrant } from "./local-orchestrator-fixture.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import { createRequire } from "node:module";
@@ -3405,7 +3406,7 @@ test("Concierge refuses explicit v1 without replacing a persisted v2 Task hold",
     );
     assert.deepEqual(store.listEvents({ limit: 100 }), audit);
     assert.equal(store.goalWorkflow(goalId), "v2");
-    const state = store.v2Task(task.id)!;
+    const state = store.knownV2Task(task.id)!;
     assert.equal(state.holdReason, "workflow-v1-configured");
     assert.equal(
       store.operatorV2TaskAction(
@@ -3970,7 +3971,11 @@ test(
         await running;
       }
       assert.equal(workerCalls, 1);
-      assert.equal(verificationCalls, 1, JSON.stringify(store.v2Task(taskId)));
+      assert.equal(
+        verificationCalls,
+        1,
+        JSON.stringify(store.knownV2Task(taskId)),
+      );
       const kinds = store.listEvents({ limit: 100 }).map(({ kind }) => kind);
       assert.ok(kinds.includes("conductor.base"));
       assert.deepEqual(
@@ -4130,7 +4135,7 @@ for (const mode of ["verification", "review"] as const) {
           stop.abort();
           await running;
         }
-        const pinned = store.v2Task(taskId)!;
+        const pinned = store.knownV2Task(taskId)!;
         assert.equal(pinned.stage, heldStage);
         assert.equal(pinned.holdReason, null);
         assert.ok(pinned.candidateCommit && pinned.candidateDigest);
@@ -4180,14 +4185,14 @@ for (const mode of ["verification", "review"] as const) {
                 AbortSignal.timeout(7_000),
               ]),
               wakeTaskPublisher() {
-                const current = reopened.v2Task(taskId)!;
+                const current = reopened.knownV2Task(taskId)!;
                 if (current.stage === nextStage || current.holdReason)
                   stopped.abort();
               },
             },
           );
           assert.equal(result.outcome, "ok");
-          const resumed = reopened.v2Task(taskId)!;
+          const resumed = reopened.knownV2Task(taskId)!;
           assert.equal(resumed.stage, nextStage, JSON.stringify(resumed));
           assert.equal(resumed.holdReason, null);
           assert.equal(resumed.candidateCommit, pinned.candidateCommit);
@@ -4609,7 +4614,7 @@ for (const scenario of [
           wakeTaskPublisher() {
             if (otherTaskId && store.v2Task(otherTaskId)?.stage === "implement")
               anotherPlanned.resolve();
-            const current = store.v2Task(task.id);
+            const current = store.knownV2Task(task.id);
             if (current?.holdReason === "environment-resolve-config-changed")
               resolutionHeld.resolve();
             if (
@@ -4817,7 +4822,7 @@ for (const scenario of [
                       (data as { phase: string }).phase === "provisioner",
                   ),
               );
-              const held = store.v2Task(task.id)!;
+              const held = store.knownV2Task(task.id)!;
               assert.equal(held.candidateCommit, saved.candidate);
               assert.equal(held.candidateDigest, saved.digest);
               assert.equal(held.journalAttempt, attempt);
@@ -4922,7 +4927,7 @@ for (const mode of [
       });
       assert.ok(goalId);
       const task = store.listTasks(goalId)[0]!;
-      const state = store.v2Task(task.id)!;
+      const state = store.knownV2Task(task.id)!;
       store.transitionV2Task(task.id, state.revision, {
         stage: state.stage,
         reason: "actor-failed",
@@ -5092,7 +5097,9 @@ for (const mode of [
         mode === "secret without a pass",
       );
       assert.equal(
-        store.workflowRead((db) => v2Diagnosis(db, task.id)?.decision.reason),
+        store.workflowRead(
+          (db) => storedObject(v2Diagnosis(db, task.id)?.decision)?.reason,
+        ),
         mode === "secret without a pass"
           ? "investigator-failed"
           : "recommended-human",
@@ -5133,7 +5140,7 @@ test("the Workplace scheduler resumes a Task after the stall monitor clears a ho
         { kind: "host" },
       );
       assert.equal(receipt.status, "registered");
-      const task = store.v2Task(receipt.taskId)!;
+      const task = store.knownV2Task(receipt.taskId)!;
       store.transitionV2Task(task.taskId, task.revision, {
         stage: task.stage,
         reason: "actor-failed",
@@ -5190,7 +5197,7 @@ test("the Workplace scheduler resumes a Task after the stall monitor clears a ho
           wake = callback;
         },
         wakeTaskPublisher() {
-          const task = store.v2Task(pending.taskId);
+          const task = store.knownV2Task(pending.taskId);
           if (task?.holdReason === "host-network-outage") waiting.resolve();
           if (task?.holdReason === null && task.revision > pending.revision) {
             resumed.resolve();

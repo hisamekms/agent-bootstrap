@@ -6,9 +6,11 @@ import {
 } from "../integration-journal.ts";
 import type { OrchestratorStore } from "../local-orchestrator/store.ts";
 import { v2AttemptJournalName } from "../local-orchestrator/host-outage-probe.ts";
-import type {
-  V2Task,
-  v2MergeApproval,
+import {
+  readV2ApprovalReviewRun,
+  readV2CarriedFrom,
+  type V2Task,
+  type v2MergeApproval,
 } from "../local-orchestrator/workflow-store.ts";
 
 type Approval = NonNullable<ReturnType<typeof v2MergeApproval>>;
@@ -23,13 +25,17 @@ export async function reviewedPrDescription(
   digest: string | null | undefined;
   humanApproved?: true;
   reviewedObservedContent?: boolean;
+  invalidRunReference?: true;
 }> {
-  const run = approval.data.aiReviewRunId ?? null;
-  const carriedReview = approval.kind === "rule" && !!approval.data.carriedFrom;
-  const pass = store.workflowRead((db) =>
-    db
+  const run = readV2ApprovalReviewRun(approval.data.aiReviewRunId);
+  if (run === null) return { digest: null, invalidRunReference: true };
+  const carriedReview =
+    approval.kind === "rule" &&
+    readV2CarriedFrom(approval.data.carriedFrom) !== undefined;
+  const pass = store.workflowRead((db) => {
+    return db
       .query<{
-        run: string;
+        run: unknown;
         head: string;
         base: string;
         attempt: number;
@@ -42,7 +48,8 @@ export async function reviewedPrDescription(
           json_extract(data, '$.journalAttempt') AS attempt,
           json_extract(data, '$.prDescriptionDigest') AS descriptionDigest,
           json_extract(data, '$.prContentDigest') AS prContentDigest
-        FROM events WHERE subject_id = ?1 AND kind = 'task.ai-review-passed'
+        FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
+          AND kind = 'task.ai-review-passed'
           AND (?2 IS NULL OR json_extract(data, '$.run') = ?2)
           AND (?3 OR (json_extract(data, '$.head') = ?4
             AND json_extract(data, '$.base') = ?5
@@ -51,13 +58,15 @@ export async function reviewedPrDescription(
       )
       .get(
         state.taskId,
-        run,
+        run ?? null,
         Number(carriedReview),
         state.candidateCommit,
         state.baseMainCommit,
         state.journalAttempt,
-      ),
-  );
+      );
+  });
+  const passRun = readV2ApprovalReviewRun(pass?.run);
+  if (pass && !passRun) return { digest: null };
   if (!pass && run)
     return approval.kind === "human"
       ? { digest: undefined, humanApproved: true }
@@ -100,7 +109,7 @@ export async function reviewedPrDescription(
     const events = await journal.read();
     const index = events.findLastIndex(
       (event) =>
-        event.kind === "review.submitted" && (!pass || event.run === pass.run),
+        event.kind === "review.submitted" && (!pass || event.run === passRun),
     );
     const submitted = events[index];
     if (submitted?.kind !== "review.submitted")

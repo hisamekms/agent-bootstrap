@@ -3,7 +3,11 @@ import { pendingDecisionAskBack } from "./decision-ask-back-store.ts";
 import { randomUUID } from "node:crypto";
 import type { Connection, OrchestratorStore } from "./store.ts";
 import { planningTrigger } from "./goal-planning-store.ts";
-import { v2Task, type V2Task, type WorkflowAudit } from "./workflow-store.ts";
+import {
+  v2Task,
+  type ReadV2Task,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
 import { isBoundaryStop, type StopReason } from "./stop-reasons.ts";
 import { ContractError } from "./model.ts";
 import type { HostOutageProbe } from "./host-outage-probe.ts";
@@ -24,7 +28,7 @@ export type ConductorWork =
 
 export type ConductorTarget = {
   work: ConductorWork;
-  task?: V2Task;
+  task?: ReadV2Task;
   goalId?: string;
   triggerEventId?: string;
   triggerKind?: string;
@@ -85,9 +89,9 @@ export class ConductorRecoveryError extends Error {
   }
 }
 
-function taskVersion(task: V2Task) {
+function taskVersion(task: ReadV2Task) {
   return {
-    stage: task.stage,
+    stage: "storedStage" in task ? task.storedStage : task.stage,
     revision: task.revision,
     attempt: task.journalAttempt,
     base: task.baseMainCommit,
@@ -339,6 +343,7 @@ export class ConductorExecution {
     if (
       advisory
         ? !current.task ||
+          typeof current.task.stage !== "string" ||
           !["ai-review", "human-review", "merge-queue", "done"].includes(
             current.task.stage,
           ) ||

@@ -1,3 +1,4 @@
+import { stages } from "../../src/local-orchestrator/conductor.ts";
 import { plannerQuestionBases } from "../../src/local-orchestrator/question-schema.ts";
 import {
   isHumanDecision,
@@ -2178,7 +2179,7 @@ export function createPreviewMethods(
             ? {
                 id: task.id,
                 title: task.title,
-                status: task.status,
+                status: task.status ?? "failed",
                 ...(reason.code === "rate-limited" && {
                   failedAt: failureTime,
                 }),
@@ -2314,7 +2315,7 @@ export function createPreviewMethods(
       if (action) entry.nextAction = action;
       else delete entry.nextAction;
       const last = entry.tasks.at(-1);
-      if (entry.status === "cancelled" && last)
+      if (entry.status === "cancelled" && last?.status)
         entry.lastTask = { ref: last.ref, status: last.status };
       else delete entry.lastTask;
       return entry;
@@ -2398,7 +2399,7 @@ export function createPreviewMethods(
       const parent = find(goals, entry.goalId);
       if (
         parent.status !== "active" ||
-        !["registered", "running"].includes(entry.status)
+        (entry.status !== "registered" && entry.status !== "running")
       )
         return [];
       const reviewing = entry.stage === "review";
@@ -2514,7 +2515,7 @@ export function createPreviewMethods(
             ? {
                 ...subject,
                 state: "running" as const,
-                stage: task.stage,
+                stage: task.stage ?? "running",
                 stageElapsedMs: elapsed(startedAt),
               }
             : { ...subject, state: "pending" as const };
@@ -2526,6 +2527,7 @@ export function createPreviewMethods(
           goal.id === idleWithTask.id && hostCheckGoal.status === "active"
             ? [{ id: hostCheckGoal.id, ref: hostCheckGoal.ref }]
             : (goal.dependencies ?? []).flatMap((entry) =>
+                "id" in entry &&
                 entry.status !== "missing" &&
                 entry.status !== "done" &&
                 !entry.released
@@ -3464,8 +3466,11 @@ export function createPreviewMethods(
           (current.stage !== "human-review" || current.holdReason))
       )
         throw new PreviewError("invalid-transition");
+      const stage = stages.find((known) => known === current.stage);
+      if (!stage) throw new PreviewError("invalid-transition");
       const next = {
         ...current,
+        stage,
         revision: revision + 1,
         updatedAt: new Date().toISOString(),
       };
@@ -3600,6 +3605,9 @@ export function createPreviewMethods(
         entry.prState === "closed"
           ? nextPr++
           : (entry.publish.prNumber ?? nextPr++);
+      const autoMerge =
+        autoMergeMethods.find((method) => method === entry.publish.autoMerge) ??
+        "off";
       const {
         failure: _failure,
         autoMergeEnabled: _effectiveMethod,
@@ -3613,8 +3621,8 @@ export function createPreviewMethods(
         mergeable: "clean",
         checkRuns: [{ name: "test", state: "pending" }],
         lastCheckedAt: new Date().toISOString(),
-        ...(previous.autoMerge !== "off" && {
-          autoMergeEnabled: previous.autoMerge,
+        ...(autoMerge !== "off" && {
+          autoMergeEnabled: autoMerge,
         }),
       };
       entry.prState = "open";
@@ -3624,7 +3632,7 @@ export function createPreviewMethods(
           kind: "pr-open",
           prNumber: number,
           checks: "pending",
-          autoMerge: entry.publish.autoMerge,
+          autoMerge,
         },
       };
       delete entry.publishPreview;

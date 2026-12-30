@@ -30,6 +30,13 @@ export function validStoredGoalStatus(value: unknown) {
     .length;
 }
 
+export function parseStoredGoalStatus(
+  value: unknown,
+): StoredGoalStatus | "Unknown" {
+  const state = modelGoalStatus(value);
+  return state === "Unknown" ? state : storedGoalStatus(state);
+}
+
 // SQL の候補選択にもモデルの判定を使う。列名はホストのクエリ定義から渡す。
 function goalStatusSql(column: string, matches: (value: string) => boolean) {
   const values = Object.values(storedStatuses).filter(matches);

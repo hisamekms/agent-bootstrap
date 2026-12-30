@@ -253,10 +253,10 @@ const wiring = [
     label: "decide a host Check before validating the saved stage",
     path: orchestrator,
     before:
-      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = v2Task(db, task.id);\n      " +
+      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = knownV2Task(db, task.id);\n      " +
       operatorStageGuard,
     after:
-      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = v2Task(db, task.id);",
+      "this.#assertGoalNotDiscarding(task.goalId);\n      const state = knownV2Task(db, task.id);",
   },
   {
     label: "copy the malformed stage and hold to the operator rejection audit",

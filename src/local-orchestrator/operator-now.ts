@@ -1,10 +1,11 @@
+import { storedObject } from "./stored-json.ts";
 import type { InboxItem } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import { failureGuide, taskStopHold } from "./operator-attention.ts";
 import { latestRepair, readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { readStalls } from "./stall-detection.ts";
-import { v2RecoverySnapshot } from "./workflow-store.ts";
+import { storedV2RecoverySnapshot } from "./workflow-store.ts";
 
 const dayMs = 86_400_000;
 const goalLimit = 200;
@@ -16,6 +17,16 @@ const paceLimit = 2_000;
 type Connection = Parameters<
   Parameters<OrchestratorStore["workflowRead"]>[0]
 >[0];
+
+function recoveryAttempts(db: Connection, taskId: string): unknown {
+  try {
+    return storedObject(storedV2RecoverySnapshot(db, taskId))?.attempts;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // A broken Task recovery record cannot supply a retry count for Now.
+    return undefined;
+  }
+}
 
 type TaskRow = {
   id: string;
@@ -191,7 +202,10 @@ function activeGoals(
       ({ status }) => status === "missing",
     );
     const waitingFor = prerequisites.flatMap((entry) =>
-      entry.status !== "missing" && entry.status !== "done" && !entry.released
+      "id" in entry &&
+      entry.status !== "missing" &&
+      entry.status !== "done" &&
+      !entry.released
         ? [{ id: entry.id, ref: entry.ref }]
         : [],
     );
@@ -205,17 +219,20 @@ function activeGoals(
     const tasks = rows.map((row) => {
       const repair = row.stage ? latestRepair(db, row.id) : undefined;
       const human = humanTasks.get(row.id);
-      const retries =
-        row.stage && !human
-          ? v2RecoverySnapshot(db, row.id)?.attempts.filter(
-              ({ kind, cause }) =>
-                cause.stage === row.stage &&
-                (kind === "transient-stage-retry" ||
-                  kind === "investigator-stage-retry" ||
-                  kind === "flaky-check-retry" ||
-                  kind === "infrastructure-retry"),
-            ).length
-          : undefined;
+      const attempts =
+        row.stage && !human ? recoveryAttempts(db, row.id) : undefined;
+      const entries: unknown[] = Array.isArray(attempts) ? attempts : [];
+      const retries = entries.filter((entry) => {
+        const attempt = storedObject(entry);
+        const kind = attempt?.kind;
+        return (
+          storedObject(attempt?.cause)?.stage === row.stage &&
+          (kind === "transient-stage-retry" ||
+            kind === "investigator-stage-retry" ||
+            kind === "flaky-check-retry" ||
+            kind === "infrastructure-retry")
+        );
+      }).length;
       const task = currentTask(
         retries ? { ...row, retries } : row,
         human,

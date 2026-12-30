@@ -4883,7 +4883,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
       },
     });
     await conductor.tick();
-    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+    assert.partialDeepStrictEqual(store.knownV2Task(taskId), {
       stage: "implement",
       baseMainCommit: base,
       branch,
@@ -4892,7 +4892,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     git("add", AGENTS_INSTRUCTION_PATH);
     git("commit", "-m", "advance main after plan");
     await conductor.tick();
-    const implemented = store.v2Task(taskId)!;
+    const implemented = store.knownV2Task(taskId)!;
     assert.equal(implemented.stage, "check");
     assert.equal(implemented.holdReason, null);
     const detail = await readOperatorTask(store, directory, taskId);
@@ -4922,7 +4922,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
       retry++
     )
       await conductor.tick();
-    const checkHold = store.v2Task(taskId)!;
+    const checkHold = store.knownV2Task(taskId)!;
     assert.equal(checkHold.stage, "check");
     assert.equal(checkHold.holdReason, "stage-retry-limit");
     assert.equal(checkHold.journalAttempt, 2);
@@ -4934,7 +4934,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     await conductor.tick();
     assert.equal(store.v2Task(taskId)?.stage, "ai-review");
     await conductor.tick();
-    const reviewHold = store.v2Task(taskId)!;
+    const reviewHold = store.knownV2Task(taskId)!;
     assert.equal(reviewHold.holdReason, "review-concern");
     assert.equal(
       store.resumeV2Task(taskId, reviewHold.revision, "operator-ui")
@@ -4942,7 +4942,7 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
       4,
     );
     await conductor.tick();
-    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+    assert.partialDeepStrictEqual(store.knownV2Task(taskId), {
       stage: "human-review",
       candidateCommit: implemented.candidateCommit,
       candidateDigest: implemented.candidateDigest,
@@ -4987,12 +4987,12 @@ function v2RealGitCase(configured: boolean, nearReviewerLimit = false) {
     assert.ok(grants.get("protected.md")?.includes("protected"));
     assert.ok(grants.get("reviewed.md")?.includes("human-review"));
     assert.ok(grants.get("docs/credentials.ts")?.includes("human-review"));
-    const { candidateCommit, patchId } = store.v2Task(taskId)!;
+    const { candidateCommit, patchId } = store.knownV2Task(taskId)!;
     assert.ok(candidateCommit);
     assert.match(patchId ?? "", /^[a-f0-9]{40}$/);
     const bare = join(directory, "repository.git");
     if (configured) {
-      const state = store.v2Task(taskId)!;
+      const state = store.knownV2Task(taskId)!;
       const tier = await store.evaluateV2ReviewTier(
         state,
         bare,
@@ -5098,7 +5098,7 @@ function v2CheckEnvironmentCase(
     store.configureWorkflow("v2");
     goal(store, undefined, "base", "Manifest", "package.json");
     const { taskId } = store.nextStartableV2Task()!;
-    const stage = () => store.v2Task(taskId)!;
+    const stage = () => store.knownV2Task(taskId)!;
     const declarations = parseHostChecks(
       [
         {
@@ -5558,7 +5558,7 @@ for (const scenario of [
         });
       else goal(store);
       const taskId = store.nextStartableV2Task()!.taskId;
-      const stage = () => store.v2Task(taskId)!;
+      const stage = () => store.knownV2Task(taskId)!;
       const credential = ["ghp_", "1234567890".repeat(4)].join("");
       const previews: {
         title: string;
@@ -6137,7 +6137,7 @@ for (const scenario of [
               scenario === "cached-advisory-boundary" &&
               plan.command.argv.includes("advice")
             ) {
-              const current = store.v2Task(taskId)!;
+              const current = store.knownV2Task(taskId)!;
               store.withoutConductorExecution(() =>
                 store.transitionV2Task(taskId, current.revision, {
                   stage: "check",
@@ -6207,7 +6207,7 @@ for (const scenario of [
       assert.equal(store.v2Task(taskId)?.stage, "check");
       await conductor.tick();
 
-      const stage = store.v2Task(taskId);
+      const stage = store.knownV2Task(taskId);
       assert.equal(verificationRuns, cached ? 1 : 0, JSON.stringify(stage));
       assert.equal(executions.size, 1, JSON.stringify(stage));
       const [executionId] = executions;
@@ -6240,7 +6240,7 @@ for (const scenario of [
         assert.equal(verificationRuns, 2);
         assert.equal(executions.size, 2);
         const detected = scenario === "cached-advisory-boundary";
-        assert.partialDeepStrictEqual(store.v2Task(taskId), {
+        assert.partialDeepStrictEqual(store.knownV2Task(taskId), {
           stage: detected ? "check" : "human-review",
           holdReason: detected ? "credential-leak" : null,
         });
@@ -6271,7 +6271,7 @@ for (const scenario of [
           },
         );
         // Outside the check stage the same hold shows no Check run.
-        const held = store.v2Task(taskId)!;
+        const held = store.knownV2Task(taskId)!;
         store.transitionV2Task(taskId, held.revision, {
           stage: "implement",
           holdReason: "stage-retry-limit",
@@ -13720,7 +13720,7 @@ for (const scenario of [
         );
       }
       const taskId = store.nextStartableV2Task()!.taskId;
-      const stage = () => store.v2Task(taskId)!;
+      const stage = () => store.knownV2Task(taskId)!;
       const progress = scenario.startsWith("progress");
       const noRecoveryCapture = scenario === "invalid-without-capture";
       const repeatedSessionFailure =

@@ -1534,7 +1534,11 @@ function validTaskMerge(value: unknown) {
   );
 }
 
-function validReviewTier(value: unknown) {
+export function validReviewTier(value: unknown): value is {
+  tier: "ai" | "human";
+  reasons: string[];
+  paths: string[];
+} {
   return (
     record(value) &&
     keys(value, ["tier", "reasons", "paths"]) &&

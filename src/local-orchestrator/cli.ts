@@ -1,4 +1,4 @@
-import { v2TaskReviewActions } from "./v2-task-action-rules.ts";
+import { storedStrings } from "./stored-json.ts";
 import {
   isRetiredWorkflowCommand,
   requireWorkflowV2,
@@ -124,6 +124,8 @@ import {
   writeVerificationConfig,
   type VerificationConfig,
 } from "./verification.ts";
+
+import { v2TaskReviewActions } from "./v2-task-action-rules.ts";
 
 export interface CliIo {
   json?(serialized: string): void;
@@ -718,6 +720,10 @@ async function execute(
         await checkWorkplaceText(scan, JSON.stringify(preview));
         writeJson(io, preview, false);
       } else if (checkApproval) {
+        if (!io.json && checkApproval.evidenceUnreadable)
+          io.stdout.write(
+            "The stored Check approval evidence is unreadable.\n",
+          );
         const { inputPatch, ...evidence } = checkApproval;
         const preview = { action, ...state };
         await scan?.(JSON.stringify(preview));
@@ -726,19 +732,29 @@ async function execute(
         if (io.json) writeJson(io, preview, false);
         else {
           writeJson(io, { ...preview, checkApproval: evidence }, false);
-          if (inputPatch !== null)
+          if (typeof inputPatch === "string")
             io.stdout.write(
               `Grading input diff\n${inputPatch.split("\n").map(escapeTerminalControls).join("\n")}\n`,
             );
         }
-        if (checkApproval.inputPatchOmitted)
-          io.stdout.write(
-            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, checkApproval.inputsOmitted ? [] : checkApproval.inputsChanged))}`,
-          );
-        if (checkApproval.definitionDiffOmitted)
-          io.stdout.write(
-            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, [CHECK_DEFINITION_FILE]))}`,
-          );
+        if (
+          checkApproval.inputPatchOmitted ||
+          checkApproval.definitionDiffOmitted
+        ) {
+          const { base, head, inputsChanged } = checkApproval;
+          const hint = (paths: readonly string[]) =>
+            typeof base === "string" && typeof head === "string"
+              ? diffHint(gitDiffCommand(base, head, paths))
+              : "";
+          if (checkApproval.inputPatchOmitted)
+            io.stdout.write(
+              `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${hint(!checkApproval.inputsOmitted && storedStrings(inputsChanged) ? inputsChanged : [])}`,
+            );
+          if (checkApproval.definitionDiffOmitted)
+            io.stdout.write(
+              `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${hint([CHECK_DEFINITION_FILE])}`,
+            );
+        }
       } else {
         await writeCheckedJson({
           action,

@@ -1,3 +1,4 @@
+import { addStoredNumber, storedObject } from "./stored-json.ts";
 import {
   advisoryRetryEvidence,
   runningAdvisoryAttempts,
@@ -225,6 +226,7 @@ import {
   v2RecoveryWaitMatches,
   v2CollisionRebuildPending,
   v2RebaseSourceStage,
+  type RecordedRecoveryWait,
   type RecoveryWait,
   type V2TaskChange,
   boundV2CheckApprovalRequest,
@@ -264,7 +266,7 @@ import {
 } from "../generated/domain/Workflow.ts";
 
 function automaticRecoveryWait(
-  wait: RecoveryWait,
+  wait: RecordedRecoveryWait,
   recoveredOutageEventIds: readonly string[] = [],
 ): AutomaticRecoveryWait {
   const { condition, code, deadlineMs } = wait.stop;
@@ -1616,7 +1618,7 @@ export class Conductor {
     if (!checkConfiguration || !this.#canStart()) return false;
     const job = store.workflowRead((db) => nextAdvisoryCheck(db));
     if (!job) return false;
-    const state = store.v2Task(job.taskId);
+    const state = store.knownV2Task(job.taskId);
     const task = store.getTask(job.taskId);
     if (!state?.branch || !task || store.v2GoalDiscardRequested(state.goalId))
       return false;
@@ -2606,6 +2608,7 @@ export class Conductor {
           }
           if (pending) return current;
           if (!validateStoredV2TaskStage(db, audit, current)) return null;
+          if (current.stage === undefined) return null;
           const change = requireTaskHold(current, (flow) =>
             taskFlowFromAnyState.holdConductorError(flow, {
               slotConfigurationError:
@@ -2672,14 +2675,21 @@ export class Conductor {
       !state.holdReason &&
       state.stage !== "done" &&
       state.stage !== "withdrawn"
-    )
+    ) {
+      if (state.stage === undefined) {
+        validateStoredV2TaskStage(db, audit, state);
+        return;
+      }
       stopped =
         transitionV2Task(db, audit, taskId, state.revision, {
           stage: state.stage,
           reason: holdCommandRejected,
           holdReason: fallback,
         }) ?? state;
-    auditRejectedTaskHold(db, audit, stopped);
+    }
+    const stage =
+      "storedStage" in stopped ? stopped.storedStage : stopped.stage;
+    auditRejectedTaskHold(db, audit, { ...stopped, stage });
   }
 
   async #tickTask(
@@ -3732,7 +3742,7 @@ export class Conductor {
   #recordPacing(
     db: Connection,
     audit: WorkflowAudit,
-    state: V2Task,
+    state: Pick<V2Task, "goalId" | "taskId">,
     pacing: PacingInput | null,
     decision:
       | Pick<Extract<PacingDecision, { action: "wait" }>, "action" | "target">
@@ -4266,7 +4276,8 @@ export class Conductor {
         this.#recoveryBudget,
         snapshot ?? EMPTY_RECOVERY_SNAPSHOT,
       );
-      if (usage.elapsedMs < this.#recoveryBudget.maxElapsedMs) return false;
+      if (Number(usage.elapsedMs) < this.#recoveryBudget.maxElapsedMs)
+        return false;
       audit.append("task.recovery-exhausted", "task", state.taskId, {
         ...usage,
         exhaustion: "elapsed-time",
@@ -4339,13 +4350,14 @@ export class Conductor {
           reason: "check-retry",
           journalAttempt: state.journalAttempt + 1,
         },
-        (snapshot) =>
-          snapshot.attempts.filter(
-            (entry) =>
-              entry.kind === attempt.kind &&
-              (entry.stageRun === stageRun ||
-                entry.stageRun === legacyStageRun),
-          ).length >= CHECK_INFRASTRUCTURE_RETRIES,
+        (attempts) =>
+          attempts.filter((entry) => {
+            const saved = storedObject(entry);
+            return (
+              saved?.kind === attempt.kind &&
+              (saved.stageRun === stageRun || saved.stageRun === legacyStageRun)
+            );
+          }).length >= CHECK_INFRASTRUCTURE_RETRIES,
       );
     });
   }
@@ -4356,20 +4368,20 @@ export class Conductor {
     state: V2Task,
     attempt: RecoveryAttempt,
     change: Pick<V2TaskChange, "reason" | "journalAttempt" | "recoveryWait">,
-    stageLimit: (
-      snapshot: NonNullable<ReturnType<typeof v2RecoverySnapshot>>,
-    ) => boolean,
+    stageLimit: (attempts: readonly unknown[]) => boolean,
   ) {
     const snapshot =
       v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
     const usage = assessRecoveryBudget(this.#recoveryBudget, snapshot);
+    if (!Array.isArray(snapshot.attempts))
+      throw new RangeError("Invalid Task recovery attempts");
     const journalAttempt =
       change.journalAttempt ?? change.recoveryWait?.retryFields?.journalAttempt;
     const limit = usage.exhaustion
       ? taskBudgetHold()
       : journalAttempt !== undefined && journalAttempt > MAX_V2_JOURNAL_ATTEMPT
         ? journalAttemptLimitHold()
-        : stageLimit(snapshot)
+        : stageLimit(snapshot.attempts)
           ? stageRetryLimitHold()
           : null;
     if (limit === taskBudgetHold()) {
@@ -4527,17 +4539,21 @@ export class Conductor {
       }
       const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempts = v2RecoverySnapshot(db, state.taskId)?.attempts ?? [];
-      const history = attempts.filter(
-        ({ kind }) => kind === "transient-stage-retry",
-      );
+      if (!Array.isArray(attempts))
+        throw new TypeError("Invalid Task recovery attempts");
+      const savedAttempts: unknown[] = attempts;
+      const history = savedAttempts.flatMap((entry) => {
+        const saved = storedObject(entry);
+        return saved?.kind === "transient-stage-retry" ? [saved] : [];
+      });
       const retry = nextRetry(
         {
           stageRetries: history.filter(
             (entry) =>
               entry.stageRun === stageRun || entry.stageRun === legacyStageRun,
           ).length,
-          totalWaitMs: history.reduce(
-            (total, entry) => total + (entry.waitMs ?? 0),
+          totalWaitMs: history.reduce<number | string>(
+            (total, entry) => addStoredNumber(total, entry.waitMs ?? 0),
             0,
           ),
         },
@@ -6593,7 +6609,7 @@ export class Conductor {
           return hold(db, audit, questionAnswerCredentialHold());
         const snapshot =
           v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
-        if (snapshot.elapsedMs >= this.#recoveryBudget.maxElapsedMs)
+        if (Number(snapshot.elapsedMs) >= this.#recoveryBudget.maxElapsedMs)
           return hold(db, audit, taskBudgetHold());
         if (
           reason ||

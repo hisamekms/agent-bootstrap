@@ -1,3 +1,4 @@
+import { storedObject } from "./stored-json.ts";
 import {
   ProjectDeclarationReadError,
   readDeclarationAtCommit,
@@ -11,6 +12,7 @@ import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
 import {
   checksContent,
+  parseChecksConfig,
   requireV2CheckInputs,
   resolveChecks,
   type ChecksConfig,
@@ -159,6 +161,47 @@ export interface CheckApprovalBinding {
   readonly head: string;
   readonly checkDefinitionVersion: string;
   readonly reviewRuleVersion: string;
+}
+
+function readableCheckDefinition(value: unknown): boolean {
+  if (value === null) return true;
+  const content = storedObject(value);
+  if (content?.v !== 1 || !Array.isArray(content.protectedPaths)) return false;
+  const { v: _version, ...checks } = content;
+  try {
+    parseChecksConfig(checks, "approved");
+    return true;
+  } catch (error) {
+    if (error instanceof VerificationConfigError) return false;
+    throw error;
+  }
+}
+
+export function readableCheckDefinitionDiff(value: unknown): boolean {
+  if (value === null) return true;
+  const diff = storedObject(value);
+  return (
+    diff !== null &&
+    readableCheckDefinition(diff.before) &&
+    readableCheckDefinition(diff.after) &&
+    (diff.before !== null || diff.after !== null)
+  );
+}
+
+export function parseCheckApprovalBinding(
+  value: unknown,
+): CheckApprovalBinding | null {
+  const saved = storedObject(value);
+  if (!saved) return null;
+  const { base, head, checkDefinitionVersion, reviewRuleVersion } = saved;
+  if (
+    typeof base !== "string" ||
+    typeof head !== "string" ||
+    typeof checkDefinitionVersion !== "string" ||
+    typeof reviewRuleVersion !== "string"
+  )
+    return null;
+  return { base, head, checkDefinitionVersion, reviewRuleVersion };
 }
 
 export function matchesCheckApprovalBinding(

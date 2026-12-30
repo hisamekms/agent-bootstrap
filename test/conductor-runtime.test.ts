@@ -1,9 +1,13 @@
+import { storedObject } from "../src/local-orchestrator/stored-json.ts";
 import {
   automaticResumeReference,
   automaticResumeSnapshot,
 } from "./automatic-resume-process.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
-import { queueDecisionAskBack } from "../src/local-orchestrator/decision-ask-back.ts";
+import {
+  queueDecisionAskBack,
+  tickDecisionAskBack,
+} from "../src/local-orchestrator/decision-ask-back.ts";
 import {
   stages,
   taskFlowFromAnyState,
@@ -66,6 +70,7 @@ import {
 } from "../src/local-orchestrator/repair-store.ts";
 import {
   operatorNow,
+  operatorTask,
   projectOperatorInbox,
   readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
@@ -164,6 +169,8 @@ import {
 import {
   corruptGoalStatus,
   corruptStageCollisions,
+  corruptTaskStageName,
+  savedTaskStage,
   openTestStore,
   orchestratorFixture,
   reopenAfterSchedulerStop,
@@ -3587,7 +3594,7 @@ test("D20 accepts notifications once in completion order, even when the first jo
     undefined,
   );
   const second = f.store.reserveConductorExecution(randomUUID(), {
-    task: f.store.v2Task(otherTask!.id)!,
+    task: f.store.knownV2Task(otherTask!.id)!,
     work: "stage",
   })!;
   const finish = (execution: typeof old) =>
@@ -3688,7 +3695,7 @@ test("D20 each parked Executor retains its ID and only charges its own recovery 
   durations.set(f.taskId, 11);
   durations.set(other!.id, 29);
   for (const taskId of recovering) {
-    const state = f.store.v2Task(taskId)!;
+    const state = f.store.knownV2Task(taskId)!;
     assert.equal(state.stage, "implement");
     f.store.transitionV2Task(taskId, state.revision, {
       stage: state.stage,
@@ -4143,7 +4150,7 @@ function registerFixtureTask(
 }
 
 function pinFixtureExecutor(f: ReturnType<typeof fixture>, taskId: string) {
-  const state = f.store.v2Task(taskId)!;
+  const state = f.store.knownV2Task(taskId)!;
   f.store.workflowWrite((_db, audit) =>
     audit.append("task.verification-pinned", "task", taskId, {
       verificationDigest: checkDigest,
@@ -5439,7 +5446,7 @@ for (const failAudit of [false, true])
       f.store.workflowRead((db) => consecutiveDiagnosisReplans(db, f.goalId));
     assert.equal(count(), 1);
     const sibling = secondInvestigatorTask(f);
-    const ready = f.store.v2Task(sibling)!;
+    const ready = f.store.knownV2Task(sibling)!;
     assert.equal(
       f.store.transitionV2Task(sibling, ready.revision, {
         stage: "done",
@@ -6413,7 +6420,7 @@ test("Check approval requests audit a stale displayed request without writing an
     () =>
       f.store.operatorV2TaskAction(
         f.taskId,
-        before.revision,
+        Number(before.revision),
         "approve-checks",
         "cli",
       ),
@@ -6518,8 +6525,8 @@ for (const change of ["definition", "input"] as const) {
       change === "input" ? ["grading/launch.sh"] : [],
     );
     if (change === "input") {
-      assert.match(request.inputPatch!, /-echo enabled/);
-      assert.match(request.inputPatch!, /\+echo changed/);
+      assert.match(String(request.inputPatch), /-echo enabled/);
+      assert.match(String(request.inputPatch), /\+echo changed/);
     }
     assert.deepEqual(recordedChecks(f), []);
     for (const action of ["approve-checks", "reject-checks"] as const) {
@@ -6529,7 +6536,7 @@ for (const change of ["definition", "input"] as const) {
         "agent",
         { kind: "actor", actor: "Executor" },
       ]) {
-        const revision: number = request.revision;
+        const revision: number = Number(request.revision);
         assert.deepEqual(
           await taskReviewAction(
             f.store,
@@ -6547,13 +6554,13 @@ for (const change of ["definition", "input"] as const) {
     }
     const params = {
       id: f.taskId,
-      revision: request.revision,
+      revision: Number(request.revision),
       action: "approve-checks",
     };
     assert.deepEqual(
       await taskReviewAction(
         f.store,
-        { ...params, revision: request.revision - 1 },
+        { ...params, revision: Number(request.revision) - 1 },
         "operator-ui",
       ),
       {
@@ -6631,7 +6638,7 @@ test("approval is invalidated on a new head or effective Check configuration", a
     const old = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
     f.store.operatorV2TaskAction(
       f.taskId,
-      old.revision,
+      Number(old.revision),
       "approve-checks",
       "cli",
     );
@@ -6994,7 +7001,7 @@ for (const drift of ["review-rules", "config", "shutdown"] as const) {
     const before = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
     f.store.operatorV2TaskAction(
       f.taskId,
-      before.revision,
+      Number(before.revision),
       "approve-checks",
       "cli",
     );
@@ -7023,8 +7030,8 @@ for (const drift of ["review-rules", "config", "shutdown"] as const) {
       return;
     }
     const after = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
-    assert.ok(after.revision > afterApproval);
-    assert.match(after.inputPatch!, /\+echo changed/);
+    assert.ok(Number(after.revision) > afterApproval);
+    assert.match(String(after.inputPatch), /\+echo changed/);
     assert.notEqual(
       drift === "review-rules" ? after.reviewRuleVersion : after.configVersion,
       drift === "review-rules"
@@ -7294,11 +7301,11 @@ test("human approval audit identifies omitted input patches and definition diffs
       .query(
         "UPDATE v2_check_evidence SET data = json_set(data, '$.definitionDiffOmitted', json('true')) WHERE task_id = ? AND revision = ? AND kind = 'approval'",
       )
-      .run(f.taskId, request.revision),
+      .run(f.taskId, Number(request.revision)),
   );
   f.store.operatorV2TaskAction(
     f.taskId,
-    request.revision,
+    Number(request.revision),
     "approve-checks",
     "cli",
   );
@@ -7311,6 +7318,117 @@ test("human approval audit identifies omitted input patches and definition diffs
     definitionDiffDisplayed: false,
     checkApproval: { checkDefinitionVersion: request.checkDefinitionVersion },
   });
+});
+
+for (const previouslyApproved of [false, true]) {
+  test(`resuming unreadable Check evidence requires a fresh approval (previous approval: ${previouslyApproved})`, async () => {
+    using repo = checkRepository("input");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async runCheck() {
+        return checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    const request = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    if (previouslyApproved) {
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        f.stage().revision,
+        "approve-checks",
+        "cli",
+      );
+      // 同じ候補と設定に対する新しい要求が、古い承認に優先する。
+      const renewed = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "check",
+        reason: "check-approval-required",
+        holdReason: "check-approval-required",
+      })!;
+      f.store.workflowWrite((db, audit) => {
+        const evidence = { ...request, revision: renewed.revision };
+        audit.append(
+          "task.check-approval-required",
+          "task",
+          f.taskId,
+          evidence,
+        );
+        saveV2CheckEvidence(
+          db,
+          f.taskId,
+          renewed.revision,
+          "approval",
+          evidence,
+        );
+      });
+    }
+    const damaged = f.stage();
+    f.store.workflowWrite((db) =>
+      db
+        .query(
+          "UPDATE v2_check_evidence SET data = json_set(data, '$.inputPatch', 7) WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+        )
+        .run(f.taskId, damaged.revision),
+    );
+
+    const resumed = f.store.resumeV2Task(f.taskId, damaged.revision, "cli");
+    assert.partialDeepStrictEqual(resumed, {
+      stage: "check",
+      holdReason: null,
+    });
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.ok(f.stage().revision > damaged.revision);
+    assert.deepEqual(recordedChecks(f), []);
+    const fresh = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.equal(fresh.inputPatch, request.inputPatch);
+    assert.match(String(fresh.inputPatch), /\+echo changed/);
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      f.stage().revision,
+      "approve-checks",
+      "cli",
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+    assert.equal(recordedChecks(f).length, 1);
+  });
+}
+
+test("resuming a Check approval hold at another stage is refused", async () => {
+  using repo = checkRepository("input");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "check-approval-required");
+  const approvedRevision = f.stage().revision;
+  f.store.workflowWrite((db) => {
+    db.query(
+      "UPDATE task_stages SET stage = 'ai-review', revision = revision + 1 WHERE task_id = ?",
+    ).run(f.taskId);
+    db.query(
+      "UPDATE v2_check_evidence SET revision = revision + 1 WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+    ).run(f.taskId, approvedRevision);
+  });
+  const held = f.stage();
+  assert.throws(() => f.store.resumeV2Task(f.taskId, held.revision, "cli"), {
+    code: "invalid-transition",
+  });
+  await conductor.tick();
+  assert.deepEqual(f.stage(), held);
+  assert.ok(!f.calls.includes("review"));
+  assert.deepEqual(recordedChecks(f), []);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.hold-command-rejected").at(-1),
+    { revision: held.revision, request: { route: "resume" } },
+  );
 });
 
 test("review-rule drift before AI review reruns gates even without CheckApproval", async () => {
@@ -7669,6 +7787,18 @@ for (const change of ["shutdown", "verification-config"] as const) {
     );
     assert.deepEqual(recordedChecks(f), []);
     assert.ok(!f.calls.includes("verify"));
+  });
+}
+
+function savedRecoveryAttempts(store: OrchestratorStore, taskId: string) {
+  const snapshot = store.workflowRead((db) => v2RecoverySnapshot(db, taskId));
+  if (!snapshot) return;
+  assert.ok(Array.isArray(snapshot.attempts));
+  const attempts: unknown[] = snapshot.attempts;
+  return attempts.map((entry) => {
+    const attempt = storedObject(entry);
+    assert.ok(attempt);
+    return attempt;
   });
 }
 
@@ -8333,7 +8463,7 @@ for (const action of ["reply", "replan", "audit-failure"] as const) {
       async runWorker(taskId): Promise<void> {
         if (!online) return;
         probedTask = taskId;
-        const state = f.store.v2Task(taskId)!;
+        const state = f.store.knownV2Task(taskId)!;
         const reasonDigest = await f.saveV2Note(
           taskId,
           state.journalAttempt,
@@ -8396,7 +8526,7 @@ for (const action of ["reply", "replan", "audit-failure"] as const) {
     assert.equal(probe.taskId, probedTask);
     assert.equal(result, "succeeded");
     assert.equal(observeHostRecovery(f.store).outage, undefined);
-    const state = f.store.v2Task(probe.taskId)!;
+    const state = f.store.knownV2Task(probe.taskId)!;
     assert.equal(state.holdReason, action === "reply" ? null : "scope-replan");
     assert.equal(state.roundTrips, action === "reply" ? 1 : 0);
     const events = f.store.listEvents({ subjectId: probe.taskId, limit: 30 });
@@ -8447,7 +8577,7 @@ for (const result of [
       f.store.v2ReviewRulesVersion = () => digest;
     } else {
       for (const taskId of [f.taskId, sibling]) {
-        const state = f.store.v2Task(taskId)!;
+        const state = f.store.knownV2Task(taskId)!;
         f.store.workflowWrite((_db, audit) =>
           audit.append("task.operator-action", "task", taskId, {
             action: "rebuild",
@@ -8470,7 +8600,7 @@ for (const result of [
       assert.equal(await conductor.tick(), true);
     }
     const { probe, finished } = f.store.workflowRead(latestHostOutageProbe)!;
-    const state = f.store.v2Task(probe.taskId)!;
+    const state = f.store.knownV2Task(probe.taskId)!;
     assert.ok(observeHostRecovery(f.store).outage);
     const events = f.store.listEvents({ subjectId: probe.taskId, limit: 30 });
     const finish = events.filter(
@@ -8553,7 +8683,7 @@ test("a pending Executor question leaves the outage probe to another Task", asyn
   assert.equal(waiting.length, 3);
   const blocked = waiting[0]!.state.taskId;
   const other = waiting[1]!.state.taskId;
-  const state = f.store.v2Task(blocked)!;
+  const state = f.store.knownV2Task(blocked)!;
   f.store.workflowWrite((db, audit) =>
     saveExecutorQuestion(
       db,
@@ -8692,7 +8822,7 @@ for (const questionCount of [1, 2]) {
     assert.equal(observeHostRecovery(f.store).outage?.id, outageId);
 
     for (const taskId of [f.taskId, sibling]) {
-      const state = f.store.v2Task(taskId)!;
+      const state = f.store.knownV2Task(taskId)!;
       assert.equal(state.holdReason, "transient-stage-retry");
       if (questionCount === 1 && taskId !== failed.probe.taskId) {
         assert.equal(
@@ -8759,7 +8889,7 @@ for (const failedProbe of [false, true]) {
       const before = f.store.v2TaskOperatorView(id)!;
       const resumed = operator.store.resumeV2Task(
         id,
-        before.revision,
+        Number(before.revision),
         "operator-ui",
       );
       assert.partialDeepStrictEqual(resumed, {
@@ -8898,7 +9028,7 @@ test("host outage probes grow their interval without rewriting failed executions
     [f.taskId, sibling].map((id) => [
       id,
       {
-        state: f.store.v2Task(id)!,
+        state: f.store.knownV2Task(id)!,
         usage: f.store.v2TaskOperatorView(id)?.recoveryUsage,
       },
     ]),
@@ -8915,7 +9045,7 @@ test("host outage probes grow their interval without rewriting failed executions
   for (const delay of [120_000, 60_000, 120_000]) {
     assert.equal(await conductor.tick(), true);
     const probe = f.store.workflowRead(latestHostOutageProbe)!;
-    const attempted = f.store.v2Task(probe.probe.taskId)!;
+    const attempted = f.store.knownV2Task(probe.probe.taskId)!;
     const original = waiting.get(attempted.taskId)!;
     assert.equal(probe.retryAtMs, now + delay);
     assert.equal(attempted.holdReason, "transient-stage-retry");
@@ -8996,7 +9126,7 @@ test("a host outage probe charges Reviewer revise and preserves the round-trip l
   assert.equal(await conductor.tick(), true);
   assert.equal(f.store.getExecution(reviewed!)?.status, "succeeded");
   assert.equal(observeHostRecovery(f.store).outage, undefined);
-  const task = f.store.v2Task(
+  const task = f.store.knownV2Task(
     f.store.workflowRead(latestHostOutageProbe)!.probe.taskId,
   )!;
   assert.partialDeepStrictEqual(task, {
@@ -9169,7 +9299,7 @@ test("a host outage probe holds a Reviewer concern without charging and allows r
   options.review = "concern";
   assert.equal(await conductor.tick(), true);
   const probed = f.store.workflowRead(latestHostOutageProbe)!.probe.taskId;
-  const subject = f.store.v2Task(probed)!;
+  const subject = f.store.knownV2Task(probed)!;
   assert.partialDeepStrictEqual(subject, {
     stage: "ai-review",
     holdReason: "review-concern",
@@ -9693,7 +9823,7 @@ for (const [failure, superseded] of [
       const probe = execution.hostOutageProbe;
       assert.ok(probe);
       assert.equal(probe.taskId, f.taskId);
-      const before = f.store.v2Task(probe.taskId)!;
+      const before = f.store.knownV2Task(probe.taskId)!;
       const [answer] = f.store.plannerAnswerHistory().entries;
       assert.ok(answer?.canOverturn);
       assert.deepEqual(
@@ -9770,7 +9900,7 @@ for (const [failure, superseded] of [
       });
       assert.equal(Boolean(observeHostRecovery(f.store).outage), boundary);
       if (boundary) {
-        const held = f.store.v2Task(probe.taskId)!;
+        const held = f.store.knownV2Task(probe.taskId)!;
         assert.partialDeepStrictEqual(
           f.store
             .listEvents({ subjectId: probe.taskId, limit: 30 })
@@ -9822,7 +9952,7 @@ test("a discarded outage probe fences the journal attempt before another Worker 
   const taskId = await entered.promise;
   let attempt: number;
   try {
-    const task = f.store.v2Task(taskId)!;
+    const task = f.store.knownV2Task(taskId)!;
     attempt = task.journalAttempt;
     assert.ok(
       f.store.transitionV2Task(taskId, task.revision, {
@@ -9850,7 +9980,7 @@ test("a discarded outage probe fences the journal attempt before another Worker 
     { executionId: probe.executionId, outcome: "discarded" },
   );
   const otherId = taskId === f.taskId ? sibling : f.taskId;
-  const other = f.store.v2Task(otherId)!;
+  const other = f.store.knownV2Task(otherId)!;
   assert.ok(
     f.store.operatorV2TaskAction(
       otherId,
@@ -12264,12 +12394,9 @@ test("D20 serializes simultaneous sibling questions before spending Planner atte
       ),
     );
   const attempts = (taskId: string) =>
-    f.store.workflowRead(
-      (db) =>
-        v2RecoverySnapshot(db, taskId)?.attempts.filter(
-          ({ kind }) => kind === "planner-question",
-        ).length ?? 0,
-    );
+    savedRecoveryAttempts(f.store, taskId)?.filter(
+      ({ kind }) => kind === "planner-question",
+    ).length ?? 0;
   try {
     assert.equal(await tick(), true);
     assert.equal(await tick(), true);
@@ -12335,7 +12462,7 @@ test("D20 defers a merged Task handoff while the Goal's Planner answers a questi
   const taskId = f.store
     .listTasks(f.goalId)
     .find((task) => task.id !== f.taskId)!.id;
-  const sibling = f.store.v2Task(taskId)!;
+  const sibling = f.store.knownV2Task(taskId)!;
   const ready = f.store.transitionV2Task(taskId, sibling.revision, {
     stage: "implement",
     reason: "fixture-pinned",
@@ -12455,7 +12582,7 @@ function holdExecutorQuestion(
   taskId: string,
   text: string,
 ) {
-  const state = store.v2Task(taskId)!;
+  const state = store.knownV2Task(taskId)!;
   const held = store.transitionV2Task(taskId, state.revision, {
     stage: "implement",
     baseMainCommit: base,
@@ -12494,6 +12621,54 @@ test("D16 an ask-back without a reservable Task finishes without requesting a sl
     recoveryEvents(f, "decision.ask-back-finished").at(-1),
     { failure: "failed" },
   );
+});
+
+test("D16 an ask-back whose stage becomes unknown after selection is audited at reservation", async (t) => {
+  using f = fixture();
+  const { store, taskId } = f;
+  const target = holdExecutorQuestion(store, taskId, "Which format?");
+  assert.equal(await queueDecisionAskBack(store, target, ""), null);
+  const revision = store.knownV2Task(taskId)!.revision;
+  const readTarget = store.decisionAskBackTarget.bind(store);
+  t.mock.method(
+    store,
+    "decisionAskBackTarget",
+    (...args: Parameters<typeof readTarget>) => {
+      const selected = readTarget(...args);
+      corruptTaskStageName(store, taskId);
+      return selected;
+    },
+  );
+  let reservations = 0;
+  assert.equal(
+    await tickDecisionAskBack(
+      store,
+      async () => assert.fail("malformed Task launched"),
+      () => assert.fail("malformed Task took a slot"),
+      () => true,
+      undefined,
+      () => true,
+      async (work) => {
+        assert.equal(work.task?.taskId, taskId);
+        reservations++;
+        assert.equal(
+          store.reserveConductorExecution(randomUUID(), work),
+          undefined,
+        );
+        return false;
+      },
+    ),
+    false,
+  );
+  assert.equal(reservations, 1);
+  assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
+    {
+      revision,
+      recordRevision: String(revision),
+      request: { actor: "host", route: "stage-record" },
+    },
+  ]);
+  assert.deepEqual(recoveryEvents(f, "decision.ask-back-finished"), []);
 });
 
 test("D16 an ask-back that expires while waiting finishes without acquiring a slot", async (t) => {
@@ -13146,7 +13321,10 @@ test("Planner elapsed time counts against the Task recovery budget", async () =>
   await conductor.tick();
   const after = f.store.v2TaskOperatorView(f.taskId);
   assert.equal(after?.question?.writer, "planner");
-  assert.equal(after?.recoveryUsage?.elapsedMs, before + turnDurationMs);
+  assert.equal(
+    after?.recoveryUsage?.elapsedMs,
+    Number(before) + turnDurationMs,
+  );
 });
 
 for (const action of ["resume", "answer"] as const) {
@@ -13244,7 +13422,7 @@ function holdForDiagnosis(
     import("../src/local-orchestrator/workflow-store.ts").V2TaskChange
   > = {},
 ) {
-  const state = env.store.v2Task(taskId)!;
+  const state = env.store.knownV2Task(taskId)!;
   return env.store.transitionV2Task(taskId, state.revision, {
     stage: state.stage,
     reason: holdReason,
@@ -13254,7 +13432,9 @@ function holdForDiagnosis(
 }
 
 function routing(env: InvestigatorFixture, taskId = env.taskId) {
-  return env.store.workflowRead((db) => v2Diagnosis(db, taskId)?.decision);
+  return env.store.workflowRead(
+    (db) => storedObject(v2Diagnosis(db, taskId)?.decision) ?? undefined,
+  );
 }
 
 test("a stage record malformed during Investigator execution leaves the host outcome unwritten", async () => {
@@ -13442,9 +13622,7 @@ test("Investigator retry is separately budgeted, and the same hold goes to the O
     assert.equal(env.stage().roundTrips, 0);
     assert.equal(env.stage().journalAttempt, held.journalAttempt + 1);
     assert.deepEqual(
-      env.store.workflowRead((db) =>
-        v2RecoverySnapshot(db, env.taskId)?.attempts.map(({ kind }) => kind),
-      ),
+      savedRecoveryAttempts(env.store, env.taskId)?.map(({ kind }) => kind),
       ["investigator-call", "investigator-stage-retry"],
     );
     await conductor.tick();
@@ -13631,7 +13809,8 @@ test("Investigator only attaches a diagnosis to a collision-limit hold", async (
     reason: "collision-limit",
   });
   assert.equal(
-    env.store.v2TaskOperatorView(env.taskId)?.diagnosis?.diagnosis?.recommended,
+    storedObject(env.store.v2TaskOperatorView(env.taskId)?.diagnosis?.diagnosis)
+      ?.recommended,
     "executor-fix",
   );
   assert.equal(await conductor.tick(), false);
@@ -14066,7 +14245,7 @@ test("Conductor restart recovers a VM wait with malformed repair-state history",
 
   using reopened = openTestStore(f.filename);
   const { store } = reopened;
-  const siblingState = store.v2Task(sibling)!;
+  const siblingState = store.knownV2Task(sibling)!;
   try {
     await assert.doesNotReject(() =>
       store.recoverConductorExecutions(async (pid) => pid === process.pid),
@@ -14660,14 +14839,18 @@ test("Investigator rejects an unknown stored stage and repairs another Task in t
       db.exec("PRAGMA ignore_check_constraints = OFF");
     }
   });
-  const held = f.stage();
-  assert.equal(held.stage, "unknown-stage");
+  const held = savedTaskStage(f.store, f.taskId);
+  assert.equal(held?.stage, "unknown-stage");
+  assert.partialDeepStrictEqual(f.store.v2Task(f.taskId), {
+    storedStage: "unknown-stage",
+  });
+  assert.equal(f.store.knownV2Task(f.taskId), null);
 
   assert.equal(await f.conductor().tick(), true);
   assert.deepEqual(investigated, [sibling]);
   assert.equal(f.store.v2Task(sibling)?.holdReason, null);
   assert.equal(routing(f, sibling)?.action, "retry-stage");
-  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(savedTaskStage(f.store, f.taskId), held);
   assert.deepEqual(recoveryEvents(f, "task.hold-command-rejected"), [
     {
       revision: held.revision,
@@ -14675,6 +14858,53 @@ test("Investigator rejects an unknown stored stage and repairs another Task in t
       request: { actor: "host", route: "stage-record" },
     },
   ]);
+});
+
+test("Investigator hands a Task with a missing previous decision to the operator and diagnoses its sibling", async () => {
+  const investigated: string[] = [];
+  using f = fixture({
+    goalConcurrency: 2,
+    investigator: {
+      async investigate({ taskId }) {
+        investigated.push(taskId);
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  const sibling = secondInvestigatorTask(f);
+  const prior = holdForDiagnosis(f, "host-error");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.investigator-finished", "task", f.taskId, {
+      revision: prior.revision,
+      executionId: null,
+      cause: {
+        stage: prior.stage,
+        target: "host-error",
+        evidence: "e".repeat(64),
+      },
+    }),
+  );
+  const held = holdForDiagnosis(f, "host-error");
+  holdForDiagnosis(f, "host-error", sibling);
+
+  // main と違う。決定 2026-12-23 による。
+  assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.diagnosis, {});
+  assert.deepEqual(operatorTask(f.store, f.taskId)?.workflow?.diagnosis, {});
+  assert.equal(await f.conductor().tick(), true);
+  assert.deepEqual(investigated, [sibling]);
+  assert.equal(routing(f, sibling)?.action, "retry-stage");
+  assert.equal(f.store.v2Task(sibling)?.holdReason, null);
+  assert.equal(f.store.v2Task(f.taskId)?.holdReason, "host-error");
+  assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.hold-command-rejected"),
+    [
+      {
+        revision: held.revision,
+        request: { actor: "host", route: "investigator-routing" },
+      },
+    ],
+  );
 });
 
 test("Investigator commits a later Task's limit hand-off while all VM slots are busy", async () => {
@@ -14841,12 +15071,7 @@ test("The Investigator spends the last Task attempt without authorizing another 
     await env.conductor().tick();
     assert.equal(env.stage().holdReason, "task-budget");
     assert.equal(routing(env)?.reason, "task-budget");
-    assert.equal(
-      env.store.workflowRead(
-        (db) => v2RecoverySnapshot(db, env.taskId)?.attempts.length,
-      ),
-      1,
-    );
+    assert.equal(savedRecoveryAttempts(env.store, env.taskId)?.length, 1);
   } finally {
     env[Symbol.dispose]();
   }
@@ -14895,12 +15120,7 @@ for (const enabled of [true, false]) {
       env.store.v2TaskOperatorView(env.taskId)?.investigator,
       undefined,
     );
-    assert.equal(
-      env.store.workflowRead(
-        (db) => v2RecoverySnapshot(db, env.taskId)?.attempts.length,
-      ),
-      1,
-    );
+    assert.equal(savedRecoveryAttempts(env.store, env.taskId)?.length, 1);
   });
 }
 
@@ -14998,12 +15218,9 @@ test("D20 drain cancels Investigator evidence preparation without charging or ha
       .listEvents({ subjectId: env.taskId, limit: 50 })
       .filter(({ kind }) => kind === "task.investigator-started");
   const diagnosisAttempts = () =>
-    env.store.workflowRead(
-      (db) =>
-        v2RecoverySnapshot(db, env.taskId)?.attempts.filter(
-          ({ kind }) => kind === "investigator-call",
-        ).length ?? 0,
-    );
+    savedRecoveryAttempts(env.store, env.taskId)?.filter(
+      ({ kind }) => kind === "investigator-call",
+    ).length ?? 0;
   try {
     await conductor.tickAndWait();
     holdForDiagnosis(env, "env-missing");
@@ -15259,7 +15476,7 @@ test("Investigator replans twice, then notifies the Operator, and a Goal merge r
   assert.equal(store.v2Task(taskId)?.holdReason, "replan-limit");
   assert.equal(calls, 4);
   assert.equal(plannerCalls, 2);
-  const state = store.v2Task(taskId)!;
+  const state = store.knownV2Task(taskId)!;
   store.transitionV2Task(taskId, state.revision, {
     stage: "done",
     reason: "merged",
@@ -15439,7 +15656,7 @@ test("Planner can register a replacement outside Goal paths and its matching dif
     "registered",
   );
   for (let i = 0; i < 4; i++) await conductor.tick();
-  const reviewed = env.store.v2Task(replacement.id)!;
+  const reviewed = env.store.knownV2Task(replacement.id)!;
   assert.equal(reviewed.stage, "human-review");
   const tier = await env.store.evaluateV2ReviewTier(
     reviewed,
@@ -15523,9 +15740,7 @@ test("The host retries Check infrastructure before the Investigator attaches at 
   assert.equal(env.stage().holdReason, "stage-retry-limit");
   assert.equal(calls, 0);
   assert.deepEqual(
-    env.store.workflowRead((db) =>
-      v2RecoverySnapshot(db, env.taskId)?.attempts.map(({ kind }) => kind),
-    ),
+    savedRecoveryAttempts(env.store, env.taskId)?.map(({ kind }) => kind),
     ["infrastructure-retry", "infrastructure-retry"],
   );
   await conductor.tick();
@@ -15736,9 +15951,7 @@ test("Repair never schedules a retry without its audit record", async () => {
   await assert.rejects(env.conductor().tick(), { code: "write-failed" });
   assert.deepEqual(env.stage(), held);
   assert.deepEqual(
-    env.store.workflowRead((db) =>
-      v2RecoverySnapshot(db, env.taskId)?.attempts.map(({ kind }) => kind),
-    ),
+    savedRecoveryAttempts(env.store, env.taskId)?.map(({ kind }) => kind),
     ["investigator-call"],
   );
 });
@@ -15951,7 +16164,7 @@ test("Returning a Goal slot lets an older waiting Task run before the released T
   assert.equal(env.store.nextStartableV2Task()?.taskId, second);
   await conductor.tick();
   assert.equal(env.store.v2Task(second)?.stage, "implement");
-  const sibling = env.store.v2Task(second)!;
+  const sibling = env.store.knownV2Task(second)!;
   env.store.transitionV2Task(second, sibling.revision, {
     stage: "done",
     reason: "fixture-done",
@@ -16808,7 +17021,7 @@ function pacingFixture(maxWaitMs?: number) {
           },
         );
       },
-      state: () => store.v2Task(receipt.taskId)!,
+      state: () => store.knownV2Task(receipt.taskId)!,
       decisions: () =>
         store.workflowRead((db) =>
           db
@@ -17282,7 +17495,7 @@ function hostGateFixture(
         store,
         {
           taskId: f.taskId,
-          revision: request.revision,
+          revision: Number(request.revision),
           decision,
           approvalDigest: request.pin.digest,
           acknowledgeExposure: true,
@@ -17326,7 +17539,7 @@ async function publishFixtureRebase(
   f: ReturnType<typeof fixture>,
   repo: ReturnType<typeof checkRepository>,
 ) {
-  const task = store.v2Task(f.taskId)!;
+  const task = store.knownV2Task(f.taskId)!;
   assert.equal(task.stage, "human-review");
   const branch = taskBranch(task.taskId);
   assert.equal(task.branch, branch);
@@ -17361,7 +17574,7 @@ async function publishFixtureRebase(
     },
   });
   await publisher.tick();
-  const rebased = store.v2Task(f.taskId)!;
+  const rebased = store.knownV2Task(f.taskId)!;
   assert.partialDeepStrictEqual(rebased, {
     stage: "check",
     holdReason: null,
@@ -17399,7 +17612,7 @@ function fixtureReviewRetry() {
       taskId: string,
     ) {
       const { journalAttempt, baseMainCommit, candidateCommit } =
-        store.v2Task(taskId)!;
+        store.knownV2Task(taskId)!;
       await conductor.tick();
       assert.equal(store.v2Task(taskId)?.holdReason, "transient-stage-retry");
       now += 30_000;
@@ -17633,7 +17846,7 @@ for (const related of [false, true]) {
       if (hold === "check-approval-required") {
         await reviewRetry.finish(restarted, store, f.taskId);
         const reviewTier = () => {
-          const state = store.v2Task(f.taskId)!;
+          const state = store.knownV2Task(f.taskId)!;
           return store.evaluateV2ReviewTier(
             state,
             repo.gitDir,
@@ -17661,7 +17874,7 @@ for (const related of [false, true]) {
             changedPaths: [".agent-bootstrap/project.json"],
           });
           assert.match(
-            renewed.rebaseComparison?.patch ?? "",
+            String(storedObject(renewed.rebaseComparison)?.patch ?? ""),
             /\+.*changed-on-main/,
           );
           assert.partialDeepStrictEqual(
@@ -17696,7 +17909,7 @@ for (const related of [false, true]) {
         });
         if (!related) {
           await restarted.tick();
-          const state = store.v2Task(f.taskId)!;
+          const state = store.knownV2Task(f.taskId)!;
           assert.equal(state.stage, "human-review");
           const afterRebase = await reviewTier();
           assert.deepEqual(afterRebase.reasons, beforeRebase.reasons);
@@ -17731,7 +17944,7 @@ test(
     assert.ok(approved);
     f.store.operatorV2TaskAction(
       f.taskId,
-      approved.revision,
+      Number(approved.revision),
       "approve-checks",
       "operator-ui",
     );
@@ -17866,7 +18079,7 @@ test("CheckApproval survives an infrastructure check-retry on the same candidate
   assert.ok(approved);
   f.store.operatorV2TaskAction(
     f.taskId,
-    approved.revision,
+    Number(approved.revision),
     "approve-checks",
     "operator-ui",
   );
@@ -17903,7 +18116,7 @@ test(
     assert.ok(approved);
     f.store.operatorV2TaskAction(
       f.taskId,
-      approved.revision,
+      Number(approved.revision),
       "approve-checks",
       "operator-ui",
     );
@@ -17911,7 +18124,7 @@ test(
     assert.equal(f.stage().stage, "ai-review");
 
     const file = ".agent-bootstrap/project.json";
-    repo.advanceMain(file, repo.readAt(approved.head, file));
+    repo.advanceMain(file, repo.readAt(String(approved.head), file));
     await conductor.tick();
     await publishFixtureRebase(f.store, f, repo);
     await conductor.tick();
@@ -18035,7 +18248,7 @@ test(
     assert.ok(approved);
     f.store.operatorV2TaskAction(
       f.taskId,
-      approved.revision,
+      Number(approved.revision),
       "approve-checks",
       "operator-ui",
     );
@@ -18052,7 +18265,10 @@ test(
       reason: "approval-subject-changed",
       changedPaths: ["grading/options.txt"],
     });
-    assert.match(renewed.rebaseComparison?.patch ?? "", /\+changed on main/);
+    assert.match(
+      String(storedObject(renewed.rebaseComparison)?.patch ?? ""),
+      /\+changed on main/,
+    );
   },
 );
 
@@ -20342,7 +20558,7 @@ async function compareConductorHold(
   tick = () => f.conductor().tick(),
   taskId = f.taskId,
 ) {
-  const stage = () => f.store.v2Task(taskId)!;
+  const stage = () => f.store.knownV2Task(taskId)!;
   const before = stage();
   const readTail = () =>
     f.store.workflowRead(

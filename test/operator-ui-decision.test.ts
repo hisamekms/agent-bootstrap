@@ -9949,7 +9949,16 @@ test("Workplace labels the host's planning base retry", (t) => {
   assert.match(panel.visibleText, /ホストが最新の main の取得を再試行/);
 });
 
-test("Workplace escapes Check definition diff controls and displays evidence limits after an answered question", async (t) => {
+test("Workplace escapes Check definition diff controls and displays evidence limits after an answered question", (t) =>
+  checkApprovalAfterAnsweredQuestion(t, false));
+
+test("Workplace displays unreadable Check evidence and lets the operator reject it", (t) =>
+  checkApprovalAfterAnsweredQuestion(t, true));
+
+async function checkApprovalAfterAnsweredQuestion(
+  t: TestContext,
+  evidenceUnreadable: boolean,
+) {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
@@ -9994,22 +10003,24 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
               pending: false,
               canAnswer: false,
             },
-            checkApproval: {
-              base: "a".repeat(40),
-              head: "b".repeat(40),
-              configVersion: "c".repeat(64),
-              reviewRuleVersion: "d".repeat(64),
-              checkDefinitionVersion: "e".repeat(64),
-              revision: held.revision,
-              definitionDiff: {
-                before: changed("before\u202e"),
-                after: changed("after\u2066"),
-              },
-              inputsChanged: ["checks.ts"],
-              inputsOmitted: 0,
-              inputPatch: null,
-              inputPatchOmitted: true,
-            },
+            checkApproval: evidenceUnreadable
+              ? { revision: held.revision, evidenceUnreadable: true }
+              : {
+                  base: "a".repeat(40),
+                  head: "b".repeat(40),
+                  configVersion: "c".repeat(64),
+                  reviewRuleVersion: "d".repeat(64),
+                  checkDefinitionVersion: "e".repeat(64),
+                  revision: held.revision,
+                  definitionDiff: {
+                    before: changed("before\u202e"),
+                    after: changed("after\u2066"),
+                  },
+                  inputsChanged: ["checks.ts"],
+                  inputsOmitted: 0,
+                  inputPatch: null,
+                  inputPatchOmitted: true,
+                },
           },
         }
       : getTask(params);
@@ -10047,6 +10058,12 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
     ),
     undefined,
   );
+  if (evidenceUnreadable) {
+    assert.match(situation.visibleText, /承認証拠を読めません/);
+    assert.match(situation.visibleText, /検査の変更を差し戻す/);
+    assert.doesNotMatch(situation.visibleText, /検査の変更を承認/);
+    return;
+  }
   assert.match(situation.visibleText, /検査の変更を承認/);
   assert.match(situation.visibleText, /before\\u202e/);
   assert.match(situation.visibleText, /after\\u2066/);
@@ -10057,7 +10074,7 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
       `git diff ${"a".repeat(40)} ${"b".repeat(40)} -- checks.ts`,
     ),
   );
-});
+}
 
 async function mountReviewFailure(
   t: TestContext,
@@ -10110,7 +10127,7 @@ async function mountReviewFailure(
             task: {
               id,
               title: task.title,
-              status: task.status,
+              status: task.status ?? "failed",
               ...note(),
             },
           },

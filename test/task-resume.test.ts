@@ -182,6 +182,9 @@ for (const stage of stages) {
         hold === "planner-overturn-pending" ||
         hold === "merged-unbound" ||
         hold === "executor-question" ||
+        (!reference &&
+          hold === "check-approval-required" &&
+          stage !== "check") ||
         (stage === "check" &&
           (hold === "scan-incomplete" || hold === "credential-leak"));
       const result = resultOf(() => resume(f, before));

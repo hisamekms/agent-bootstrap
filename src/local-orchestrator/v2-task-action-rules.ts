@@ -19,11 +19,7 @@ import {
 } from "../generated/domain/Workflow.ts";
 import type { V2HostCheckJob } from "./v2-host-check-store.ts";
 import type { Stage } from "./conductor.ts";
-import type {
-  V2CheckApprovalRequest,
-  V2Task,
-  v2LatestReviewDecision,
-} from "./workflow-store.ts";
+import type { V2Task, v2LatestReviewDecision } from "./workflow-store.ts";
 
 export const taskActionNames = {
   Approve: "approve",
@@ -81,11 +77,11 @@ export function modelTaskStage(stage: unknown): TaskActionStage | undefined {
   return isTaskActionStage(value) ? value : undefined;
 }
 
-function taskStage(stage: V2Task["stage"] | undefined): TaskActionStage {
+function taskStage(stage: unknown): TaskActionStage {
   return modelTaskStage(stage) ?? "Unknown";
 }
 
-type StageAndHold = Pick<V2Task, "stage" | "holdReason">;
+type StageAndHold = Pick<ActionState, "stage" | "holdReason">;
 
 function modelTaskHold(hold: unknown): TaskActionHold {
   // SQL の NULL は保留なし。欠損値や不正なコードとは区別する。
@@ -129,7 +125,7 @@ export function runningV2HostCheckError(job: TaskActionHostCheck) {
     : actionErrors.Allowed;
 }
 
-type ActionState = Pick<V2Task, "stage" | "holdReason" | "revision">;
+type ActionState = Pick<V2Task, "holdReason" | "revision"> & { stage: unknown };
 
 export function v2TaskActionBlockedByGoalDiscard(action: V2TaskAction) {
   const modelAction = modelTaskAction(action);
@@ -193,7 +189,7 @@ export function plannerOverturnError(facts: {
 
 export function v2TaskCheckRequestMatches(
   state: Pick<V2Task, "stage" | "candidateCommit" | "baseMainCommit">,
-  request: Pick<V2CheckApprovalRequest, "head" | "base"> | null,
+  request: { head?: unknown; base?: unknown } | null,
   configured: boolean,
 ) {
   const head = request?.head;

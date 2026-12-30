@@ -6,6 +6,7 @@ import {
   transitionV2Task,
   v2HoldCommandRejected,
   type V2Task,
+  type ReadV2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
 
@@ -62,8 +63,10 @@ export function auditRejectedTaskHold(
     revision,
     stage,
     holdReason,
-  }: Pick<V2Task, "taskId" | "revision"> &
-    Partial<Pick<V2Task, "stage" | "holdReason">>,
+  }: Pick<V2Task, "taskId" | "revision"> & {
+    stage?: unknown;
+    holdReason?: string | null;
+  },
   request?: TaskHoldRejectionRequest,
 ) {
   // 人と Planner の操作は経路ごとに記録する。ホストの自動処理は revision ごとに一度。
@@ -91,7 +94,7 @@ export function auditRejectedTaskHold(
 export function recordRejectedTaskHold(
   db: Connection,
   audit: WorkflowAudit,
-  state: V2Task,
+  state: ReadV2Task,
   request?: TaskHoldRejectionRequest,
 ) {
   // 壊れた往復回数を含む段階遷移は保存できない。拒否の監査は残す。
@@ -110,6 +113,13 @@ export function recordRejectedTaskHold(
         reason: holdCommandRejected,
       }) ?? state)
     : state;
-  auditRejectedTaskHold(db, audit, stopped, request);
+  auditRejectedTaskHold(
+    db,
+    audit,
+    "storedStage" in stopped
+      ? { ...stopped, stage: stopped.storedStage }
+      : stopped,
+    request,
+  );
   return null;
 }

@@ -945,7 +945,7 @@ test("transition audit precedes the stage row and existing v26 stores gain termi
       ),
     { code: "write-failed" },
   );
-  assert.deepEqual(store.v2Task(task.id), terminal);
+  assert.deepEqual(store.knownV2Task(task.id), terminal);
 });
 
 test("v2 records the configured scope-growth override while preserving hard stops", () => {
@@ -1374,7 +1374,7 @@ test("opening an older store installs the Task and Goal reservation indexes", ()
   const { first, id } = registerV2Task(f.store);
   const execution = f.store.reserveConductorExecution(randomUUID(), {
     work: "question",
-    task: f.store.v2Task(first.id)!,
+    task: f.store.knownV2Task(first.id)!,
     goalId: id,
   })!;
   const indexes = [

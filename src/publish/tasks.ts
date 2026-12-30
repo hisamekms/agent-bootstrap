@@ -6,6 +6,7 @@ import {
   type ObservedPrText,
 } from "./observed-pr.ts";
 import { reviewedPrDescription } from "./review-evidence.ts";
+import { storedObject } from "../local-orchestrator/stored-json.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
 import {
@@ -81,6 +82,7 @@ import {
   transitionV2Task,
   validateStoredV2TaskStage,
   v2StageRecordRejected,
+  knownV2Task,
   v2Task,
   v2TaskPullRequestCheck,
   v2MergeApproval,
@@ -104,6 +106,7 @@ import {
   v2PublishReady,
   v2PlannerOverturnBoundaryHeld,
   type V2Task,
+  type RecordedReviewTier,
   type V2AlreadyApplied,
   type V2TaskChange,
   type WorkflowAudit,
@@ -189,6 +192,11 @@ function prDescriptionEvidence(
   if (humanApproved) return "human-approved";
   if (digest === undefined) return "legacy";
   return digest === null ? "unavailable" : "recorded";
+}
+
+function reviewReasonList(reasons: unknown): string | unknown[] {
+  if (typeof reasons === "string" || Array.isArray(reasons)) return reasons;
+  throw new TypeError("Invalid saved review tier reasons");
 }
 
 async function screen(
@@ -541,15 +549,18 @@ export class TaskPublisher {
               s.rowid`,
         )
         .all()
-        .map(({ id, busy }) => {
-          const state = v2Task(db, id)!;
-          return {
-            state,
-            busy: !!busy,
-            priority:
-              state.stage === "merge-queue" &&
-              v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
-          };
+        .flatMap(({ id, busy }) => {
+          const state = knownV2Task(db, id);
+          if (!state) return [];
+          return [
+            {
+              state,
+              busy: !!busy,
+              priority:
+                state.stage === "merge-queue" &&
+                v2CleanRebaseReruns(db, id) >= cleanRebasePriorityThreshold,
+            },
+          ];
         })
         .filter(
           ({ state }) =>
@@ -1765,7 +1776,7 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: Awaited<ReturnType<OrchestratorStore["evaluateV2ReviewTier"]>>;
+      tier: RecordedReviewTier;
     },
   ) {
     const { versions, tier } = evaluation;
@@ -1795,7 +1806,7 @@ export class TaskPublisher {
     const run = pending ? source?.data.aiReviewRunId : reviewRun;
     if (
       previous?.tier === "human" &&
-      !previous.reasons.includes("diff-unavailable") &&
+      !reviewReasonList(previous.reasons).includes("diff-unavailable") &&
       !pending
     )
       return {
@@ -1939,16 +1950,14 @@ export class TaskPublisher {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
-  #rebaseReviewTier<T extends { tier: "ai" | "human"; reasons: string[] }>(
-    tier: T,
-  ) {
-    return tier.reasons.includes("human-approval-not-carried")
-      ? tier
-      : {
-          ...tier,
-          tier: "human" as const,
-          reasons: [...tier.reasons, "human-approval-not-carried"],
-        };
+  #rebaseReviewTier(tier: RecordedReviewTier): RecordedReviewTier {
+    const reasons = reviewReasonList(tier.reasons);
+    if (reasons.includes("human-approval-not-carried")) return tier;
+    return {
+      ...tier,
+      tier: "human",
+      reasons: [...reasons, "human-approval-not-carried"],
+    };
   }
 
   #carryHumanApproval(
@@ -1957,14 +1966,13 @@ export class TaskPublisher {
     state: Candidate,
     evaluation: {
       versions: ReturnType<OrchestratorStore["v2MergeVersions"]>;
-      tier: { reasons: string[] };
+      tier: Pick<RecordedReviewTier, "reasons">;
       run: string | undefined;
     },
     patchId: string,
   ) {
     const { versions, tier, run } = evaluation;
     const source = v2RebaseApprovalSource(db, state);
-    const approvedReasons = source?.data.humanReasons;
     if (
       source?.kind !== "human" ||
       source.data.patchId !== patchId ||
@@ -1972,13 +1980,18 @@ export class TaskPublisher {
       source.data.reviewRulesVersion !== versions.reviewRulesVersion ||
       !v2ChecksCurrent(db, state, versions) ||
       !run ||
-      tier.reasons.includes("diff-unavailable") ||
-      !approvedReasons ||
+      reviewReasonList(tier.reasons).includes("diff-unavailable")
+    )
+      return false;
+    const approvedReasons = source.data.humanReasons;
+    if (!Array.isArray(tier.reasons))
+      throw new TypeError("Invalid saved review tier reasons");
+    if (
       tier.reasons.some(
-        (reason) =>
+        (reason: unknown) =>
           reason !== "goal-auto-merge-off" &&
           reason !== "project-human-only" &&
-          !approvedReasons.includes(reason),
+          !approvedReasons.some((approved) => approved === reason),
       )
     )
       return false;
@@ -2001,7 +2014,11 @@ export class TaskPublisher {
       {
         ...tuple,
         action: "approve",
-        answerer: { ...source.data.answerer, kind: "human", carried: true },
+        answerer: {
+          ...storedObject(source.data.answerer),
+          kind: "human",
+          carried: true,
+        },
         origin: source.data.origin,
         revision: state.revision,
         patchId,
@@ -2082,7 +2099,9 @@ export class TaskPublisher {
               !previous ||
               (!carried &&
                 evaluation.humanRebase &&
-                !previous.reasons.includes("human-approval-not-carried"))
+                !reviewReasonList(previous.reasons).includes(
+                  "human-approval-not-carried",
+                ))
             )
               audit.append(
                 "task.review-tier",
@@ -2608,6 +2627,7 @@ export class TaskPublisher {
       digest: reviewed,
       humanApproved,
       reviewedObservedContent,
+      invalidRunReference,
     } = await reviewedPrDescription(store, this.#o.directory, state, approval);
     // Read the text again after preparing the local evidence and checking GitHub's
     // enforcement. The merge API can only enforce the head on its side.
@@ -2633,7 +2653,11 @@ export class TaskPublisher {
     pr = observed;
     const match = this.#prContentMatch(state, pr, expected.digest);
     const observedText =
-      match.kind === "operator-edit" || match.kind === "prior-review"
+      match.kind === "operator-edit" ||
+      match.kind === "prior-review" ||
+      (invalidRunReference &&
+        match.kind === "reviewed" &&
+        pr.contentDigest !== expected.digest)
         ? await this.#screenObservedPr(pr)
         : undefined;
     // A pass on the observed text attests only to that text. If the PR was
@@ -2642,9 +2666,10 @@ export class TaskPublisher {
       reviewedObservedContent &&
       (match.kind === "expected" || match.kind === "host-published");
     const descriptionUnreviewed =
-      match.kind !== "reviewed" &&
-      (restoredHostText ||
-        (reviewed !== undefined && reviewed !== expected.descriptionDigest));
+      invalidRunReference ||
+      (match.kind !== "reviewed" &&
+        (restoredHostText ||
+          (reviewed !== undefined && reviewed !== expected.descriptionDigest)));
     const mergeText = match.kind === "reviewed" ? match.text : expected;
     if (match.kind === "reviewed")
       await this.#screenObservedPr({
@@ -2676,7 +2701,7 @@ export class TaskPublisher {
       expectedPrDescriptionDigest: expected.descriptionDigest,
       reviewedPrDescriptionDigest: reviewed ?? null,
       prDescriptionEvidence:
-        match.kind === "reviewed"
+        match.kind === "reviewed" && !invalidRunReference
           ? "reviewed-content"
           : prDescriptionEvidence(reviewed, humanApproved),
     };
@@ -2952,17 +2977,21 @@ export class TaskPublisher {
         (result || detail === "merge-commit-unavailable") &&
         this.#approval(state, pr);
       if (approval && approval.kind === "rule") {
-        const rate = approval.data.sampleRate ?? 0;
+        const rate =
+          approval.data.sampleRate === undefined ? 0 : approval.data.sampleRate;
+        const rateInvalid =
+          typeof rate !== "number" || !(rate >= 0 && rate <= 1);
         const sampled =
-          !!pr.mergeCommit &&
-          createHash("sha256")
-            .update(state.taskId + pr.mergeCommit)
-            .digest()[0]! /
-            256 <
-            rate;
+          rateInvalid ||
+          (!!pr.mergeCommit &&
+            createHash("sha256")
+              .update(state.taskId + pr.mergeCommit)
+              .digest()[0]! /
+              256 <
+              rate);
         audit.append("task.auto-merge-sampled", "task", state.taskId, {
           sampled,
-          rate,
+          ...(rateInvalid ? { rateInvalid: true } : { rate }),
           number: pr.number,
           prUrl: pr.url,
           mergeCommit: pr.mergeCommit ?? null,

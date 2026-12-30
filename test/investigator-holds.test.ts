@@ -39,7 +39,10 @@ import {
   fixture,
   type Options,
 } from "./conductor-fixture.ts";
-import { corruptStageCollisions } from "./local-orchestrator-fixture.ts";
+import {
+  corruptStageCollisions,
+  savedTaskStage,
+} from "./local-orchestrator-fixture.ts";
 
 type Fixture = ReturnType<typeof fixture>;
 type Setup = (fixture: Fixture, state: V2Task) => void;
@@ -737,6 +740,7 @@ function seedInterruptedInvestigation(
   f: Fixture,
   state: V2Task,
   attachment = false,
+  repair?: string,
 ) {
   f.store.workflowWrite((db, audit) =>
     audit.append("task.investigator-started", "task", state.taskId, {
@@ -744,9 +748,39 @@ function seedInterruptedInvestigation(
       executionId: "interrupted-investigation",
       cause: heldDiagnosisContext(db, state, now).cause,
       attachment,
+      ...(repair !== undefined && { repair }),
     }),
   );
 }
+
+test("an interrupted Investigator run audits its saved unknown repair", async () => {
+  using f = fixture(regularOptions);
+  const state = task(f, "implement", "env-missing");
+  seedInterruptedInvestigation(f, state, false, "future-repair");
+  const before = observations(f);
+
+  assert.equal(await investigatorTick(f, {}), true);
+  assert.deepEqual(f.stage(), state);
+  assert.partialDeepStrictEqual(observations(f).slice(before.length), [
+    {
+      kind: "task.investigator-finished",
+      data: {
+        executionId: "interrupted-investigation",
+        failure: "investigator-interrupted",
+      },
+    },
+    {
+      kind: "task.repair-state",
+      data: {
+        revision: state.revision,
+        executionId: "interrupted-investigation",
+        cause: "future-repair",
+        status: "failed",
+        reason: "investigator-interrupted",
+      },
+    },
+  ]);
+});
 
 function addInvestigatorTask(f: Fixture, name: string) {
   const original = f.store.getTask(f.taskId)!;
@@ -1473,8 +1507,12 @@ test("investigator refuses to diagnose an unknown stored stage", async () => {
       db.exec("PRAGMA ignore_check_constraints = OFF");
     }
   });
-  const held = f.stage();
-  assert.equal(held.stage, "unknown-stage");
+  const held = savedTaskStage(f.store, f.taskId);
+  assert.equal(held?.stage, "unknown-stage");
+  assert.partialDeepStrictEqual(f.store.v2Task(f.taskId), {
+    storedStage: "unknown-stage",
+  });
+  assert.equal(f.store.knownV2Task(f.taskId), null);
   let calls = 0;
   assert.equal(
     await investigatorTick(f, {
@@ -1492,7 +1530,7 @@ test("investigator refuses to diagnose an unknown stored stage", async () => {
     { request: { actor: "host", route: "stage-record" } },
   );
   assert.ok(!events.some(({ kind }) => kind.startsWith("task.repair-")));
-  assert.deepEqual(f.stage(), held);
+  assert.deepEqual(savedTaskStage(f.store, f.taskId), held);
 });
 
 test("investigator routing storage rejection: a corrupted recovery record rolls back the outcome", async () => {

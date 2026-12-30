@@ -1,12 +1,11 @@
 import { legacyRecordsOnV2Message } from "./operator-attention.ts";
 import type { Connection } from "./store.ts";
-import type { Workflow } from "./workflow-store.ts";
 
 type GoalRow = {
   id: string;
   ref: string | null;
-  status: "active" | "done" | "cancelled";
-  workflow: Workflow | null;
+  status: unknown;
+  workflow: unknown;
 };
 type TaskRow = {
   id: string;

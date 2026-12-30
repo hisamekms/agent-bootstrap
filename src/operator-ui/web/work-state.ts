@@ -175,6 +175,8 @@ export function taskWorkState(
   if (waitingFor?.length || waitingForGoals?.length) return "waiting";
   if (workflowStage === "plan" && !running) return "waiting";
   switch (stage) {
+    case undefined:
+      return "yours";
     case "failed":
       return "failed";
     case "running":

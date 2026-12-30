@@ -157,11 +157,15 @@ export interface RetryHistory {
 const retryDelays = [30_000, 120_000] as const;
 const waitCapMs = 600_000;
 
-export function nextRetry(history: RetryHistory, now: number) {
+export function nextRetry(
+  history: Omit<RetryHistory, "totalWaitMs"> & { totalWaitMs: unknown },
+  now: number,
+) {
   const waitMs = retryDelays[history.stageRetries];
   if (
     waitMs === undefined ||
     !Number.isFinite(now) ||
+    typeof history.totalWaitMs !== "number" ||
     !Number.isFinite(history.totalWaitMs) ||
     history.totalWaitMs < 0 ||
     history.totalWaitMs + waitMs > waitCapMs

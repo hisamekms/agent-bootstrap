@@ -1,0 +1,856 @@
+import { join } from "node:path";
+import { pinnedCheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
+import { fixtureGit } from "./config-fixture.ts";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  heldDiagnosisContext,
+  investigatorRecoverySnapshot,
+  scopeRoute,
+  v2Diagnosis,
+  v2InvestigatorRun,
+  v2InvestigatorRunView,
+} from "../src/local-orchestrator/investigator-store.ts";
+import {
+  operatorGoal,
+  operatorNow,
+  operatorTask,
+} from "../src/local-orchestrator/operator-read.ts";
+import { DEFAULT_TASK_RECOVERY_BUDGET } from "../src/local-orchestrator/stop-reasons.ts";
+import {
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
+import {
+  deferV2GoalWithdrawal,
+  recordV2MergeResult,
+  recordV2RecoveryAttempt,
+  recordV2RecoveryDuration,
+  saveV2CheckEvidence,
+  transitionV2Task,
+  v2CheckApprovalRequest,
+  v2ChecksCurrent,
+  v2LatestReviewDecision,
+  v2MergeApproval,
+  v2MergeAuthorization,
+  v2MergeTuple,
+  v2RecoveryWait,
+  v2RebaseApprovalSource,
+  v2ReviewTierEvidence,
+  v2RecoverySnapshot,
+  v2UnresolvedMergeIntents,
+} from "../src/local-orchestrator/workflow-store.ts";
+import {
+  corruptGoalStatus,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
+import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
+
+const budgets = { maxExecutionMs: 1000, maxRetries: 2, maxTokens: 500 };
+const base = "a".repeat(40);
+const head = "b".repeat(40);
+
+function registerGoal(store: OrchestratorStore, dependsOn?: string[]) {
+  const goal = store.proposeGoal(
+    {
+      title: "Read saved records",
+      description: "",
+      acceptance: ["Keep the saved evidence"],
+      scope: {
+        paths: ["docs/"],
+        profiles: ["base"],
+        actors: ["Executor"],
+        maxTasks: 2,
+        budgets,
+      },
+      ...(dependsOn && { dependsOn }),
+    },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(goal.id, {
+    digest: goal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  return goalId;
+}
+
+function registerTask(store: OrchestratorStore, goalId: string, name: string) {
+  const receipt = store.proposeTask(
+    {
+      goalId,
+      title: name,
+      description: "",
+      acceptance: ["Keep the Task readable"],
+      paths: [`docs/${name}.md`],
+      actor: "Executor",
+      profile: "base",
+      dependsOn: [],
+      budgets,
+    },
+    { kind: "host" },
+  );
+  assert.equal(receipt.status, "registered");
+  return receipt.taskId;
+}
+
+function fixtureWithTasks() {
+  const fixture = orchestratorFixture("db-read-boundary-");
+  fixture.store.configureWorkflow("v2");
+  const goalId = registerGoal(fixture.store);
+  const taskId = registerTask(fixture.store, goalId, "one");
+  const siblingId = registerTask(fixture.store, goalId, "two");
+  return { ...fixture, goalId, taskId, siblingId };
+}
+
+const attempt = {
+  kind: "transient-stage-retry",
+  cause: { stage: "implement", target: "Executor", evidence: "d".repeat(64) },
+} as const;
+
+for (const [
+  label,
+  savedAttempt,
+  elapsedMs,
+  durationResult,
+  validBudget,
+  validInvestigator,
+] of [
+  ["future attempt", { ...attempt, kind: "future-retry" }, 2, 5, true, false],
+  ["numeric stageRun", { ...attempt, stageRun: 3 }, 2, 5, true, true],
+  ["null stageRun", { ...attempt, stageRun: null }, 2, 5, true, true],
+  ["string waitMs", { ...attempt, waitMs: "5" }, 2, 5, true, true],
+  ["null waitMs", { ...attempt, waitMs: null }, 2, 5, true, true],
+  ["null elapsedMs", attempt, null, 3, true, false],
+  ["negative elapsedMs", attempt, -2, 1, false, false],
+  ["string elapsedMs", attempt, "2", "23", false, false],
+  ["fractional elapsedMs", attempt, 2.5, 5.5, false, false],
+] as const) {
+  test(`recovery history keeps ${label}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, siblingId } = f;
+    const state = store.knownV2Task(taskId)!;
+    store.workflowWrite((db) =>
+      db
+        .query("INSERT INTO v2_recovery VALUES (?, ?)")
+        .run(taskId, JSON.stringify({ attempts: [savedAttempt], elapsedMs })),
+    );
+    const usage = { attempts: 1, elapsedMs: elapsedMs ?? 0 };
+    assert.deepEqual(store.v2TaskOperatorView(taskId)?.recoveryUsage, usage);
+    assert.deepEqual(
+      operatorTask(store, taskId)?.workflow?.recoveryUsage,
+      usage,
+    );
+    const now = operatorNow({ store, target: "fixture" });
+    assert.deepEqual(
+      now.goals.entries.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
+      [taskId, siblingId],
+    );
+    assert.deepEqual(
+      store.workflowRead((db) => investigatorRecoverySnapshot(db, taskId)),
+      validInvestigator ? { attempts: [savedAttempt], elapsedMs } : null,
+    );
+    store.workflowWrite((db, audit) => {
+      const account = () =>
+        recordV2RecoveryAttempt(
+          db,
+          audit,
+          taskId,
+          DEFAULT_TASK_RECOVERY_BUDGET,
+          attempt,
+        );
+      if (validBudget) assert.equal(account().ok, true);
+      else assert.throws(account, RangeError);
+    });
+    store.workflowWrite((db, audit) =>
+      recordV2RecoveryDuration(db, audit, state, 3),
+    );
+    assert.deepEqual(
+      store.workflowRead((db) => v2RecoverySnapshot(db, taskId)),
+      {
+        attempts: validBudget ? [savedAttempt, attempt] : [savedAttempt],
+        elapsedMs: durationResult,
+      },
+    );
+  });
+}
+
+for (const [attempts, count] of [
+  [[1], 1],
+  ["x", 1],
+  [{ length: 4 }, 4],
+] as const) {
+  test(`recovery display uses the saved length for ${JSON.stringify(attempts)}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, siblingId } = f;
+    const state = store.knownV2Task(taskId)!;
+    store.workflowWrite((db) =>
+      db
+        .query("INSERT INTO v2_recovery VALUES (?, ?)")
+        .run(taskId, JSON.stringify({ attempts })),
+    );
+    assert.deepEqual(store.v2TaskOperatorView(taskId)?.recoveryUsage, {
+      attempts: count,
+      elapsedMs: 0,
+    });
+    assert.deepEqual(operatorTask(store, taskId)?.workflow?.recoveryUsage, {
+      attempts: count,
+      elapsedMs: 0,
+    });
+    // main と違う。決定 2026-12-23 による。
+    const now = operatorNow({ store, target: "fixture" });
+    assert.deepEqual(
+      now.goals.entries.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
+      [taskId, siblingId],
+    );
+    assert.equal(
+      store.workflowRead((db) => investigatorRecoverySnapshot(db, taskId)),
+      null,
+    );
+    store.workflowWrite((db, audit) => {
+      assert.throws(
+        () =>
+          recordV2RecoveryAttempt(
+            db,
+            audit,
+            taskId,
+            DEFAULT_TASK_RECOVERY_BUDGET,
+            attempt,
+          ),
+        TypeError,
+      );
+      recordV2RecoveryDuration(db, audit, state, 3);
+    });
+    assert.deepEqual(
+      store.workflowRead((db) => v2RecoverySnapshot(db, taskId)),
+      {
+        attempts,
+        elapsedMs: 3,
+      },
+    );
+  });
+}
+
+test("Now counts a retry with a saved stage and incomplete cause metadata", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const current = store.knownV2Task(taskId)!;
+  assert.ok(
+    store.transitionV2Task(taskId, current.revision, {
+      stage: "implement",
+      baseMainCommit: base,
+      reason: "fixture",
+    }),
+  );
+  store.workflowWrite((db, audit) => {
+    audit.append("task.stage-started", "task", taskId, { stage: "implement" });
+    db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(
+      taskId,
+      JSON.stringify({
+        attempts: [
+          { kind: "transient-stage-retry", cause: { stage: "implement" } },
+        ],
+      }),
+    );
+  });
+  const now = operatorNow({ store, target: "fixture" });
+  assert.partialDeepStrictEqual(
+    now.goals.entries
+      .flatMap(({ tasks }) => tasks)
+      .find(({ id }) => id === taskId),
+    { state: "running", note: "再試行 1回目" },
+  );
+});
+
+for (const data of ["null", "{}", "{"]) {
+  test(`missing recovery counts still reject the Task read for ${data}`, () => {
+    using f = fixtureWithTasks();
+    f.store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(f.taskId, data);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
+    assert.throws(() => f.store.v2TaskOperatorView(f.taskId), {
+      code: "read-failed",
+    });
+    // main と違う。決定 2026-12-23 による。
+    assert.doesNotThrow(() => {
+      const now = operatorNow({ store: f.store, target: "fixture" });
+      assert.deepEqual(
+        now.goals.entries.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
+        [f.taskId, f.siblingId],
+      );
+    });
+  });
+}
+
+test("an unknown unheld stage shows as the operator's turn", () => {
+  using f = fixtureWithTasks();
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE task_stages SET stage = 'future-stage', revision = revision + 1 WHERE task_id = ?",
+      ).run(f.taskId);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  const task = operatorTask(f.store, f.taskId);
+  assert.ok(task);
+  assert.equal(task.workflow?.stage, "future-stage");
+  assert.equal(task.workflow?.holdReason, null);
+  assert.equal(f.store.knownV2Task(f.taskId), null);
+  // main と違う。決定 2026-12-23 による。
+  assert.equal(
+    taskWorkState(task, {
+      needsDecision: false,
+      blocked: false,
+      running: false,
+    }),
+    "yours",
+  );
+});
+
+for (const [fields, waitingFor, nextAutomatic] of [
+  [{}, "investigator", "investigator-result"],
+  [{ attachment: null }, "investigator", "investigator-result"],
+  [{ attachment: 0 }, "investigator", "investigator-result"],
+  [{ attachment: false }, "investigator", "investigator-result"],
+  [{ attachment: "false" }, "host-error", null],
+  [{ attachment: 7 }, "host-error", null],
+  [{ attachment: true }, "host-error", null],
+] as const) {
+  test(`Investigator run displays saved fields ${JSON.stringify(fields)}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const state = store.transitionV2Task(
+      taskId,
+      store.knownV2Task(taskId)!.revision,
+      {
+        stage: "implement",
+        baseMainCommit: base,
+        holdReason: "host-error",
+        reason: "host-error",
+      },
+    );
+    assert.ok(state);
+    const at = store.workflowWrite((db, audit) => {
+      audit.append("task.investigator-started", "task", taskId, {
+        revision: state.revision,
+        ...fields,
+      });
+      assert.deepEqual(v2InvestigatorRunView(db, state), {
+        at: audit.at,
+        ...fields,
+      });
+      return audit.at;
+    });
+    const view = store.v2TaskOperatorView(taskId);
+    assert.deepEqual(view?.investigator, { since: at, ...fields });
+    assert.partialDeepStrictEqual(view?.wait, { waitingFor, nextAutomatic });
+  });
+}
+
+for (const metadata of [
+  {},
+  { operationId: 7, head: 11, base: false, number: "4" },
+]) {
+  test(`damaged merge intent still defers Goal withdrawal (${Object.keys(metadata).length} fields)`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, siblingId, goalId } = f;
+    store.workflowWrite((_, audit) =>
+      audit.append("task.publish-authorized", "task", taskId, {
+        step: "merge",
+        ...metadata,
+      }),
+    );
+    const state = store.knownV2Task(taskId)!;
+    store.workflowRead((db) => {
+      assert.equal(v2UnresolvedMergeIntents(db, taskId).length, 1);
+      assert.equal(deferV2GoalWithdrawal(db, state), true);
+    });
+    assert.equal(store.v2GoalDiscardTaskCount(goalId), 1);
+    assert.equal(
+      store.discardV2Goal(goalId, store.getGoal(goalId)!.ref, "operator-ui")
+        .status,
+      "discarding",
+    );
+    assert.deepEqual(store.v2Task(taskId), state);
+    assert.equal(store.v2Task(siblingId)?.holdReason, "withdraw-pending");
+  });
+}
+
+test("a merge result retains a partial destination and an unfamiliar method", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const intent = {
+    step: "merge",
+    operationId: "one",
+    head,
+    base,
+    number: 4,
+    destination: { repository: "owner/repo" },
+    method: "future-method",
+  };
+  store.workflowWrite((db, audit) => {
+    audit.append("task.publish-authorized", "task", taskId, intent);
+    recordV2MergeResult(
+      audit,
+      taskId,
+      v2UnresolvedMergeIntents(db, taskId)[0]!,
+      { state: "open", accepted: false },
+    );
+    assert.deepEqual(v2UnresolvedMergeIntents(db, taskId), []);
+  });
+  assert.deepEqual(store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data, {
+    ...intent,
+    state: "open",
+    accepted: false,
+  });
+});
+
+for (const [reviewDigest, carriedFrom, trigger] of [
+  [7, null, "human"],
+  ["saved-digest", "saved-authorization", "carried-human"],
+  ["saved-digest", 0, null],
+] as const) {
+  test(`human merge authorization validates the saved carry reference ${JSON.stringify(carriedFrom)}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const checkVersion = "c".repeat(64);
+    store.configureV2MergeVersions(
+      () => ({ checkVersion }),
+      () => undefined,
+    );
+    const current = store.knownV2Task(taskId)!;
+    const state = store.transitionV2Task(taskId, current.revision, {
+      stage: "merge-queue",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      prNumber: 4,
+      checkDigest: checkVersion,
+    });
+    assert.ok(state);
+    const versions = store.v2MergeVersions(state);
+    const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+    const origin = "operator-ui";
+    const method = "merge";
+    const { id, approvalId } = store.workflowWrite((_, audit) => {
+      const answerer = { kind: "human" };
+      const approvalId = audit.append("task.operator-action", "task", taskId, {
+        ...tuple,
+        action: "approve",
+        answerer,
+        origin,
+      });
+      const id = audit.append("task.merge-authorized", "task", taskId, {
+        approvalId,
+        answerer,
+        origin,
+        method,
+        tuple,
+        reviewDigest,
+        carriedFrom,
+      });
+      return { id, approvalId };
+    });
+    const { approval, authorization } = store.workflowRead((db) => ({
+      approval: v2MergeApproval(db, state, versions),
+      authorization: v2MergeAuthorization(db, state, versions),
+    }));
+    assert.equal(approval?.id, approvalId);
+    assert.deepEqual(
+      authorization,
+      trigger && { id, origin, method, reviewDigest, carriedFrom, trigger },
+    );
+  });
+}
+
+test("Review tier evidence preserves the fields of a malformed saved event", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const current = store.knownV2Task(taskId)!;
+  const state = store.transitionV2Task(taskId, current.revision, {
+    stage: "human-review",
+    reason: "fixture",
+    baseMainCommit: base,
+    candidateCommit: head,
+    candidateDigest: "d".repeat(64),
+  });
+  assert.ok(state);
+  const versions = store.v2MergeVersions(state);
+  const evidence = {
+    tier: "future-tier",
+    reasons: "old-reasons",
+    paths: [4],
+    outsidePredicted: "4",
+    outsidePredictedPaths: null,
+    changedFiles: false,
+    changedLines: null,
+  };
+  store.workflowWrite((db, audit) => {
+    audit.append("task.review-tier", "task", taskId, {
+      head,
+      base,
+      journalAttempt: state.journalAttempt,
+      reviewRulesVersion: versions.reviewRulesVersion,
+      goalAutoMergeRevision: versions.goalAutoMerge.revision,
+      checkConfigVersion: versions.pinnedChecks?.configVersion ?? null,
+      checkVersion: state.checkDigest,
+      checksCurrent: v2ChecksCurrent(db, state, versions),
+      ...evidence,
+    });
+    assert.deepEqual(v2ReviewTierEvidence(db, state, versions), evidence);
+  });
+  assert.deepEqual(store.v2TaskOperatorView(taskId)?.reviewTier, {
+    tier: "future-tier",
+    reasons: "old-reasons",
+    paths: [4],
+  });
+});
+
+test("the latest review decision keeps malformed ancillary fields for display and history", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const checkVersion = "c".repeat(64);
+  store.configureV2MergeVersions(
+    () => ({ checkVersion }),
+    () => undefined,
+  );
+  const state = store.transitionV2Task(
+    taskId,
+    store.knownV2Task(taskId)!.revision,
+    {
+      stage: "merge-queue",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      checkDigest: checkVersion,
+      prNumber: 4,
+    },
+  );
+  assert.ok(state);
+  const versions = store.v2MergeVersions(state);
+  const approval = {
+    ...v2MergeTuple(state, versions.reviewRulesVersion),
+    action: "approve",
+    origin: "operator-ui",
+    answerer: { kind: "human", rule: 7, carried: "saved" },
+    carriedFrom: 7,
+    aiReviewRunId: 11,
+    patchId: false,
+    humanReasons: ["protected-path", 17],
+    sampleRate: "1",
+    goalAutoMergeRevision: "3",
+    tuple: "old-tuple",
+  };
+  store.workflowWrite((db, audit) => {
+    const approvalId = audit.append(
+      "task.operator-action",
+      "task",
+      taskId,
+      approval,
+    );
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, approval);
+    assert.equal(v2MergeApproval(db, state, versions)?.id, approvalId);
+    audit.append("task.base-updated", "task", taskId, {
+      base,
+      head,
+      journalAttempt: state.journalAttempt,
+      carryApprovalId: approvalId,
+    });
+    // Malformed reasons cannot authorize carrying the human decision forward.
+    assert.equal(v2RebaseApprovalSource(db, state), null);
+  });
+  assert.equal(store.v2TaskOperatorView(taskId)?.merge?.approvalCarriedFrom, 7);
+  assert.equal(
+    operatorTask(store, taskId)?.workflow?.merge?.approvalCarriedFrom,
+    7,
+  );
+
+  store.workflowWrite((db, audit) => {
+    const invalidOrigin = { ...approval, origin: 3 };
+    audit.append("task.operator-action", "task", taskId, invalidOrigin);
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, invalidOrigin);
+    assert.equal(v2MergeApproval(db, state, versions), null);
+
+    const invalidated = {
+      changed: ["goalAutoMergeRevision"],
+      tuple: ["legacy"],
+    };
+    audit.append("task.approval-invalidated", "task", taskId, {
+      ...invalidated,
+      action: "approve",
+    });
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, invalidated);
+    assert.equal(v2MergeApproval(db, state, versions), null);
+  });
+});
+
+test("a recorded recovery wait keeps a code outside the recoverable list", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const current = store.knownV2Task(taskId)!;
+  const state = store.transitionV2Task(taskId, current.revision, {
+    stage: "implement",
+    reason: "fixture",
+    baseMainCommit: base,
+    holdReason: "env-missing",
+  });
+  assert.ok(state);
+  const wait = {
+    startedAtMs: 100,
+    stop: {
+      kind: "recoverable",
+      code: "env-missing",
+      deadlineMs: 300,
+      condition: { kind: "time", retryAtMs: 200, hostResponseId: "response" },
+    },
+  };
+  store.workflowWrite((db, audit) => {
+    audit.append("task.stage-changed", "task", taskId, {
+      revision: state.revision,
+      hold: state.holdReason,
+      recoveryWait: wait,
+    });
+    assert.deepEqual(v2RecoveryWait(db, state), wait);
+  });
+  assert.equal(
+    store.v2TaskOperatorView(taskId)?.wait?.nextAutomatic,
+    "1970-01-01T00:00:00.200Z",
+  );
+});
+
+test("diagnosis and scope history keeps unknown decisions and malformed fields", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const state = store.knownV2Task(taskId)!;
+  const record = {
+    revision: state.revision,
+    executionId: "past-run",
+    cause: attempt.cause,
+    decision: { action: "future-action", reason: "future-reason" },
+    prior: ["future-item"],
+  };
+  store.workflowWrite((db, audit) => {
+    audit.append("task.investigator-finished", "task", taskId, record);
+    assert.deepEqual(v2Diagnosis(db, taskId), record);
+    const held = heldDiagnosisContext(db, state, Date.parse(audit.at));
+    assert.deepEqual(held.prior, [record]);
+    assert.equal(held.malformedRoutingRecord, false);
+
+    for (const fields of [
+      {},
+      { decision: 3 },
+      { decision: { action: 7 } },
+      { decision: { action: "human", reason: 7 } },
+    ]) {
+      const damaged = {
+        revision: state.revision,
+        executionId: null,
+        ...fields,
+      };
+      audit.append("task.investigator-finished", "task", taskId, damaged);
+      assert.deepEqual(v2Diagnosis(db, taskId), damaged);
+    }
+    const scope = {
+      revision: state.revision,
+      executionId: "past-run",
+      action: "future-action",
+    };
+    audit.append("task.scope-routed", "task", taskId, scope);
+    assert.deepEqual(scopeRoute(db, state), scope);
+  });
+  store.workflowWrite((db, audit) => {
+    const other = store.knownV2Task(f.siblingId)!;
+    const run = {
+      revision: other.revision,
+      executionId: "past-run",
+      cause: attempt.cause,
+      attachment: false,
+      repair: "future-repair",
+    };
+    audit.append("task.investigator-started", "task", other.taskId, run);
+    assert.deepEqual(v2InvestigatorRun(db, other), { ...run, at: audit.at });
+  });
+});
+
+for (const [label, extras, configuredVersion, accepted] of [
+  ["binding without configuration", {}, false, false],
+  ["invalid config version", { configVersion: 7 }, false, false],
+  ["malformed optional revision", { revision: "old" }, true, true],
+  ["missing input patch", { inputPatch: undefined }, true, false],
+  ["numeric input patch", { inputPatch: 7, inputsOmitted: 1 }, true, false],
+  ["missing changed inputs", { inputsChanged: undefined }, true, false],
+  ["non-array changed inputs", { inputsChanged: "not-an-array" }, true, false],
+  ["non-string changed input", { inputsChanged: ["a", 7] }, true, false],
+  ["missing definition diff", { definitionDiff: undefined }, true, false],
+  ["non-object definition diff", { definitionDiff: 7 }, true, false],
+  [
+    "incomplete definition diff",
+    { definitionDiff: { before: null } },
+    true,
+    false,
+  ],
+  [
+    "old definition diff",
+    { definitionDiff: { before: { v: 99, gates: "historical" }, after: null } },
+    true,
+    false,
+  ],
+  ["unexplained missing patch", { inputsChanged: ["a"] }, true, false],
+  [
+    "omitted input patch",
+    { inputsChanged: ["a"], inputPatchOmitted: true },
+    true,
+    true,
+  ],
+  [
+    "omitted input paths",
+    { inputsOmitted: 1, inputPatchOmitted: true },
+    true,
+    true,
+  ],
+  [
+    "legacy patch for a subset of paths",
+    { inputPatch: "partial diff", inputsChanged: ["a"], inputsOmitted: 1 },
+    true,
+    true,
+  ],
+  [
+    "unknown rebase reason",
+    { rebaseComparison: { reason: "future-reason" } },
+    true,
+    true,
+  ],
+] as const) {
+  test(`Check approval validates stored evidence: ${label}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId, goalId, root, siblingId } = f;
+    fixtureGit(root, "init", "--template=", "--object-format=sha1");
+    const tree = fixtureGit(root, "mktree");
+    const commit = fixtureGit(root, "commit-tree", tree, "-m", "check fixture");
+    const configuration = { gitDir: join(root, ".git"), readLocal: () => ({}) };
+    store.configureV2Checks(configuration);
+    const request = {
+      base: commit,
+      head: commit,
+      checkDefinitionVersion: "d".repeat(64),
+      reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
+      inputPatch: null,
+      inputsChanged: [],
+      inputsOmitted: 0,
+      inputPatchOmitted: false,
+      definitionDiff: null,
+      ...(configuredVersion && {
+        configVersion: pinnedCheckConfiguration(configuration, commit)
+          .configVersion,
+      }),
+      ...extras,
+    };
+    const state = store.workflowWrite((db, audit) => {
+      const current = store.knownV2Task(taskId)!;
+      const state = transitionV2Task(db, audit, taskId, current.revision, {
+        stage: "check",
+        reason: "check-approval-required",
+        holdReason: "check-approval-required",
+        baseMainCommit: commit,
+        candidateCommit: commit,
+      });
+      assert.ok(state);
+      saveV2CheckEvidence(
+        db,
+        taskId,
+        state.revision,
+        "approval",
+        Object.fromEntries(
+          Object.entries(request).filter(([, value]) => value !== undefined),
+        ),
+      );
+      return state;
+    });
+    const approve = () =>
+      store.operatorV2TaskAction(
+        taskId,
+        state.revision,
+        "approve-checks",
+        "cli",
+      );
+    if (accepted) {
+      const display = store.workflowRead((db) =>
+        v2CheckApprovalRequest(db, state),
+      );
+      assert.equal(display?.evidenceUnreadable, undefined);
+      assert.equal(display?.inputPatch, null);
+      assert.equal(approve()?.holdReason, null);
+      const approval = store
+        .listEvents({ subjectId: taskId, limit: 10 })
+        .find(({ kind }) => kind === "task.operator-action");
+      assert.partialDeepStrictEqual(approval?.data, {
+        inputPatchDisplayed: false,
+      });
+    } else {
+      assert.throws(approve, (error: unknown) => {
+        assert.ok(error instanceof OrchestratorStoreError);
+        assert.equal(error.constructor.name, "OperatorApprovalRejected");
+        assert.equal(error.code, "invalid-transition");
+        return true;
+      });
+      assert.deepEqual(store.knownV2Task(taskId), state);
+      const events = store.listEvents({ subjectId: taskId, limit: 10 });
+      assert.ok(!events.some(({ kind }) => kind === "task.operator-action"));
+      assert.partialDeepStrictEqual(
+        events.find(({ kind }) => kind === "task.hold-command-rejected")?.data,
+        { revision: state.revision, request: { route: "approve-checks" } },
+      );
+      if (configuredVersion)
+        assert.deepEqual(
+          store.workflowRead((db) => v2CheckApprovalRequest(db, state)),
+          { revision: state.revision, evidenceUnreadable: true },
+        );
+      const sibling = store.knownV2Task(siblingId)!;
+      assert.equal(
+        store.operatorV2TaskAction(
+          siblingId,
+          sibling.revision,
+          "withdraw",
+          "cli",
+        )?.holdReason,
+        "withdraw-pending",
+      );
+    }
+  });
+}
+
+test("Goal output preserves unknown status and auto-merge method", () => {
+  using f = orchestratorFixture("db-read-boundary-goal-");
+  const { store } = f;
+  const id = registerGoal(store);
+  const dependent = registerGoal(store, [id]);
+  const task = registerTask(store, id, "exportable");
+  store.workflowWrite((db, audit) => {
+    db.query("UPDATE goals SET base_commit = ? WHERE id = ?").run(base, id);
+    db.query("UPDATE tasks SET status = 'succeeded' WHERE id = ?").run(task);
+    audit.append("goal.auto-merge-set", "goal", id, {
+      autoMerge: "future-method",
+    });
+  });
+  corruptGoalStatus(store, id);
+  assert.equal(store.getGoal(id)?.status, "paused");
+  assert.equal(store.goalAutoMerge(id).method, "future-method");
+  assert.equal(operatorGoal(store, id)?.status, "paused");
+  assert.equal(operatorGoal(store, id)?.publish.autoMerge, "future-method");
+  assert.equal(
+    operatorGoal(store, dependent)?.dependencies?.[0]?.status,
+    "paused",
+  );
+  assert.equal(store.goalIsPublishReady(id), true);
+});

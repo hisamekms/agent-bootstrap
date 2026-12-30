@@ -197,8 +197,8 @@ const wiring: Mutation[] = [
   {
     label: "null の回復記録を添付の予算切れとして扱う",
     path: store,
-    before: 'if (!stored || typeof stored !== "object") return false;',
-    after: 'if (!stored || typeof stored !== "object") return true;',
+    before: "if (!stored) return false;",
+    after: "if (!stored) return true;",
   },
   {
     label: "配列でない試行記録を添付の予算切れとして扱う",
@@ -209,13 +209,14 @@ const wiring: Mutation[] = [
   {
     label: "停止理由を添付済みかどうかの判定に使わない",
     path: runtime,
-    before: "held.prior[0].decision?.reason === state.holdReason",
+    before:
+      "storedObject(held.prior[0].decision)?.reason ===\n                state.holdReason",
     after: "false",
   },
   {
     label: "中断した添付の実行も上限で飛ばす",
     path: runtime,
-    before: "!replanning &&\n          !run &&",
+    before: "!replanning &&\n          run === undefined &&",
     after: "!replanning &&",
   },
   {
@@ -226,20 +227,21 @@ const wiring: Mutation[] = [
   },
   {
     label: "保存した実行の原因を検査しない",
-    path: runtime,
-    before: "!validInvestigatorCause(run.cause) ||",
-    after: "",
+    path: store,
+    before:
+      '!validInvestigatorCause(cause) ||\n    typeof attachment !== "boolean"',
+    after: 'typeof attachment !== "boolean"',
   },
   {
     label: "保存した実行 ID の型を検査しない",
-    path: runtime,
-    before: 'typeof run.executionId !== "string" ||',
+    path: store,
+    before: 'typeof executionId !== "string" ||',
     after: "",
   },
   {
     label: "保存した空の実行 ID を許す",
-    path: runtime,
-    before: 'run.executionId === "" ||',
+    path: store,
+    before: 'executionId === "" ||',
     after: "",
   },
   {
@@ -343,7 +345,7 @@ const wiring: Mutation[] = [
   {
     label: "保存された停止理由を検査しない",
     path: store,
-    before: "!validRecordedStop(savedStop, state.holdReason, now)",
+    before: "savedStop !== undefined && parsedStop === null",
     after: "false",
   },
   {

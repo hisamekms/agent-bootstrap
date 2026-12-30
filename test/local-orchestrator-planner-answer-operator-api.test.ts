@@ -89,7 +89,7 @@ function setup(store: Store, answerText = "Use ascending order.") {
   const taskId = receipt.taskId;
   const taskRef = store.getTask(taskId)!.ref;
   store.workflowWrite((db, audit) => {
-    const state = store.v2Task(taskId)!;
+    const state = store.knownV2Task(taskId)!;
     const pinned = transitionV2Task(db, audit, taskId, state.revision, {
       stage: "implement",
       reason: "started",
@@ -147,7 +147,7 @@ test("operator Planner correction replaces the canonical record, counts one revi
   });
   const original = store.getGoalNote(goalId)!;
   const before = store.workflowWrite((db, audit) => {
-    const state = store.v2Task(taskId)!;
+    const state = store.knownV2Task(taskId)!;
     return transitionV2Task(db, audit, taskId, state.revision, {
       stage: "check",
       reason: "candidate-pinned",
@@ -168,7 +168,7 @@ test("operator Planner correction replaces the canonical record, counts one revi
     { error: { code: "write-failed" } },
   );
   assert.deepEqual(store.getGoalNote(goalId), original);
-  assert.deepEqual(store.v2Task(taskId), before);
+  assert.deepEqual(store.knownV2Task(taskId), before);
   using reopened = openTestStore(fixture.filename);
   store = reopened.store;
   store.workflowWrite((db) => db.exec("DROP TRIGGER reject_overturn"));
@@ -190,7 +190,7 @@ test("operator Planner correction replaces the canonical record, counts one revi
   assert.equal(canonical.sections.decisions.length, 1);
   assert.equal(canonical.sections.decisions[0]?.text, params.text);
   assert.equal(canonical.sections.decisions[0]?.provisional, undefined);
-  assert.partialDeepStrictEqual(store.v2Task(taskId), {
+  assert.partialDeepStrictEqual(store.knownV2Task(taskId), {
     stage: "implement",
     workSessionId: before.workSessionId,
     roundTrips: before.roundTrips + 1,
@@ -241,7 +241,7 @@ test("a malformed stage record rejects Planner correction without changing the G
   const [entry] = (await history(store)).entries;
   assert.ok(entry?.canOverturn);
   corruptStageCollisions(store, taskId);
-  const state = store.v2Task(taskId);
+  const state = store.knownV2Task(taskId);
   const note = store.getGoalNote(goalId);
   const before = store.listEvents({ limit: 100 });
   const retryNotes = () =>
@@ -261,7 +261,7 @@ test("a malformed stage record rejects Planner correction without changing the G
   });
   assert.deepEqual(store.getGoalNote(goalId), note);
   assert.deepEqual(retryNotes(), retries);
-  assert.deepEqual(store.v2Task(taskId), state);
+  assert.deepEqual(store.knownV2Task(taskId), state);
   assert.deepEqual(reply, { error: { code: "invalid-params" } });
   const [rejection, ...events] = store.listEvents({ limit: 100 });
   assert.deepEqual(events, before);
@@ -305,7 +305,7 @@ test("Planner correction rejects a revision from a stale history card", async ()
     { error: { code: "invalid-transition" } },
   );
   assert.deepEqual(store.getGoalNote(goalId), note);
-  assert.deepEqual(store.v2Task(taskId), current);
+  assert.deepEqual(store.knownV2Task(taskId), current);
   assert.deepEqual(
     await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
       ...params,
@@ -332,7 +332,7 @@ for (const [scenario, code] of [
     const [entry] = (await history(store)).entries;
     assert.ok(entry?.canOverturn);
     store.workflowWrite((db, audit) => {
-      const state = store.v2Task(taskId)!;
+      const state = store.knownV2Task(taskId)!;
       switch (scenario) {
         case "held":
           transitionV2Task(db, audit, taskId, state.revision, {
@@ -406,7 +406,7 @@ for (const [scenario, code] of [
     if (scenario === "withdrawn-malformed-stage-record")
       corruptStageCollisions(store, taskId);
     const note = store.getGoalNote(goalId);
-    const state = store.v2Task(taskId);
+    const state = store.knownV2Task(taskId);
     assert.deepEqual(
       await dispatchPolicy(store, "decision.overturnPlannerAnswer", {
         taskRef,
@@ -416,7 +416,7 @@ for (const [scenario, code] of [
       { error: { code } },
     );
     assert.deepEqual(store.getGoalNote(goalId), note);
-    assert.deepEqual(store.v2Task(taskId), state);
+    assert.deepEqual(store.knownV2Task(taskId), state);
     assert.equal((await history(store)).entries[0]?.canOverturn, false);
   });
 }
@@ -438,7 +438,7 @@ test("Planner correction rejects another Task's answer even within the same Goal
   );
   assert.equal(other.status, "registered");
   const otherTask = store.getTask(other.taskId)!;
-  const otherState = store.v2Task(other.taskId)!;
+  const otherState = store.knownV2Task(other.taskId)!;
   store.transitionV2Task(other.taskId, otherState.revision, {
     stage: "implement",
     reason: "fixture-started",
@@ -502,7 +502,7 @@ test("Planner correction screens credentials at the store boundary", async () =>
   const [entry] = (await history(store)).entries;
   assert.ok(entry?.canOverturn);
   const note = store.getGoalNote(goalId);
-  const state = store.v2Task(taskId);
+  const state = store.knownV2Task(taskId);
   assert.deepEqual(
     store.overturnPlannerAnswer(
       taskRef,
@@ -512,7 +512,7 @@ test("Planner correction screens credentials at the store boundary", async () =>
     { ok: false, error: "credential-leak" },
   );
   assert.deepEqual(store.getGoalNote(goalId), note);
-  assert.deepEqual(store.v2Task(taskId), state);
+  assert.deepEqual(store.knownV2Task(taskId), state);
 });
 
 function scannerFor(marker: string): CredentialScanner {
@@ -529,7 +529,7 @@ test("Planner correction screens the operator's text with the project scanner", 
   const [entry] = (await history(store)).entries;
   assert.ok(entry?.canOverturn);
   const note = store.getGoalNote(goalId);
-  const state = store.v2Task(taskId);
+  const state = store.knownV2Task(taskId);
   const text = "fixture-private-value";
   assert.deepEqual(
     await dispatchPolicy(
@@ -545,7 +545,7 @@ test("Planner correction screens the operator's text with the project scanner", 
     { error: { code: "credential-leak" } },
   );
   assert.deepEqual(store.getGoalNote(goalId), note);
-  assert.deepEqual(store.v2Task(taskId), state);
+  assert.deepEqual(store.knownV2Task(taskId), state);
 });
 
 test("Planner history withholds a screened row and preserves statistics and the cursor", async () => {
@@ -593,7 +593,7 @@ test("Planner correction holds the Task at the round-trip limit", async () => {
     }),
     { result: { delivery: "held" } },
   );
-  assert.partialDeepStrictEqual(store.v2Task(taskId), {
+  assert.partialDeepStrictEqual(store.knownV2Task(taskId), {
     stage: "implement",
     roundTrips: scope.budgets.maxRetries,
     holdReason: "round-trip-limit",
@@ -609,7 +609,7 @@ test("Planner history disables correction at the journal attempt limit", async (
   const [entry] = (await history(store)).entries;
   assert.equal(entry?.canOverturn, true);
   store.workflowWrite((db, audit) => {
-    const state = store.v2Task(taskId)!;
+    const state = store.knownV2Task(taskId)!;
     const exhausted = transitionV2Task(db, audit, taskId, state.revision, {
       stage: state.stage,
       reason: "fixture-attempt-limit",
@@ -668,7 +668,7 @@ test("a pending Planner correction survives Conductor restart and waits for the 
   using fixture = orchestratorFixture("planner-answer-restart-");
   const { store } = fixture;
   const { taskId, taskRef } = setup(store);
-  const state = store.v2Task(taskId)!;
+  const state = store.knownV2Task(taskId)!;
   const before = store.transitionV2Task(taskId, state.revision, {
     stage: "check",
     reason: "fixture-candidate-created",
@@ -702,7 +702,7 @@ test("a pending Planner correction survives Conductor restart and waits for the 
       }),
       { result: { delivery: "pending" } },
     );
-    const pending = store.v2Task(taskId)!;
+    const pending = store.knownV2Task(taskId)!;
     assert.throws(
       () => store.resumeV2Task(taskId, pending.revision, "operator-ui"),
       {
@@ -771,7 +771,7 @@ async function mergedCorrection(store: Store, corrupt = false) {
   const { goalId, taskId, taskRef } = setup(store);
   const head = "b".repeat(40);
   const { merged, mergeId } = store.workflowWrite((db, audit) => {
-    const state = store.v2Task(taskId)!;
+    const state = store.knownV2Task(taskId)!;
     const operationId = randomUUID();
     audit.append("task.publish-authorized", "task", taskId, {
       step: "observe-merge",
@@ -833,7 +833,7 @@ async function mergedCorrection(store: Store, corrupt = false) {
     { result: { delivery: "planning" } },
   );
   assert.deepEqual(
-    store.v2Task(taskId),
+    store.knownV2Task(taskId),
     corrupt ? { ...merged, collisions: -1 } : merged,
   );
   assert.equal(store.getGoal(goalId)?.status, "active");
@@ -945,7 +945,7 @@ test("a cancelled repair Task restores the pending Planner correction", async ()
   assert.equal(original.length, 1);
   const repair = await registerRepair();
   assert.deepEqual(pending(), []);
-  const state = store.v2Task(repair.id)!;
+  const state = store.knownV2Task(repair.id)!;
   assert.ok(
     store.transitionV2Task(repair.id, state.revision, {
       stage: "withdrawn",
@@ -961,7 +961,7 @@ test("a merged Planner correction reopens planning for a repair Task", async () 
   const { store } = fixture;
   const { goalId, complete, registerRepair } = await mergedCorrection(store);
   const repair = await registerRepair();
-  const state = store.v2Task(repair.id)!;
+  const state = store.knownV2Task(repair.id)!;
   assert.ok(
     store.transitionV2Task(repair.id, state.revision, {
       stage: "done",

@@ -1,16 +1,12 @@
-import {
-  isTaskMergeMethod,
-  type AutoMerge,
-  type PublishConfig,
-} from "../publish/port.ts";
+import { isTaskMergeMethod, type PublishConfig } from "../publish/port.ts";
 import { reviewConcernRecoveryPending } from "./stop-reasons.ts";
 import type { executorQuestion } from "./executor-question.ts";
 import type {
   currentV2Diagnosis,
-  v2InvestigatorRun,
+  v2InvestigatorRunView,
 } from "./investigator-store.ts";
 import type {
-  V2Task,
+  ReadV2Task,
   v2CheckApprovalRequest,
   v2HeldMerge,
   v2MergeApproval,
@@ -24,17 +20,17 @@ import type {
 } from "./workflow-store.ts";
 
 type OperatorViewFacts<Hold extends string> = {
-  state: V2Task & { holdReason: Hold | null };
+  state: ReadV2Task & { holdReason: Hold | null };
   includeMergeReview: boolean;
   configuredMergeMethod: PublishConfig["mergeMethod"];
-  goalMergeMethod: AutoMerge | undefined;
+  goalMergeMethod: unknown;
   mergedObservation: ReturnType<typeof v2HeldMerge>;
   checkApproval: ReturnType<typeof v2CheckApprovalRequest>;
   recoveryWait: ReturnType<typeof v2RecoveryWait>;
   repairInProgress?: boolean;
   recoveryUsage: ReturnType<typeof v2RecordedRecoveryUsage>;
   question: ReturnType<typeof executorQuestion>;
-  investigator: ReturnType<typeof v2InvestigatorRun>;
+  investigator: ReturnType<typeof v2InvestigatorRunView>;
   diagnosis: ReturnType<typeof currentV2Diagnosis>;
   originalHoldReason: string | undefined;
   carryPending: boolean;
@@ -42,7 +38,7 @@ type OperatorViewFacts<Hold extends string> = {
   approval: {
     kind: NonNullable<ReturnType<typeof v2MergeApproval>>["kind"];
     ready: number;
-    data: { carriedFrom?: string };
+    data: { carriedFrom?: unknown };
   } | null;
   authorization: Pick<
     NonNullable<ReturnType<typeof v2MergeAuthorization>>,
@@ -123,7 +119,7 @@ export function buildV2TaskOperatorView<Hold extends string>({
       ? {
           authorized: !!authorization && !remoteEnforcementUnverified,
           ...(approval?.kind === "human" &&
-            approval.data.carriedFrom && {
+            Boolean(approval.data.carriedFrom) && {
               approvalCarriedFrom: approval.data.carriedFrom,
             }),
           ...(authorization && {
@@ -281,13 +277,18 @@ export function buildV2TaskOperatorView<Hold extends string>({
         }),
     } as const;
   })();
+  let displayState: Omit<ReadV2Task, "stage"> & { stage: unknown } = state;
+  if ("storedStage" in state) {
+    const { storedStage, ...fields } = state;
+    displayState = { ...fields, stage: storedStage };
+  }
   return {
     needsMergeReview:
       includeMergeReview &&
       merge !== null &&
       (humanWait !== undefined || (!!authorization && !state.holdReason)),
     view: {
-      ...state,
+      ...displayState,
       ...(mergedObservation && { mergedObservation }),
       ...(originalHoldReason && { originalHoldReason }),
       ...(checkApproval && { checkApproval }),
@@ -296,13 +297,19 @@ export function buildV2TaskOperatorView<Hold extends string>({
       ...(investigator && {
         investigator: {
           since: investigator.at,
-          attachment: investigator.attachment,
+          ...(investigator.attachment !== undefined && {
+            attachment: investigator.attachment,
+          }),
         },
       }),
       ...(diagnosis && {
         diagnosis: {
-          ...(diagnosis.diagnosis && { diagnosis: diagnosis.diagnosis }),
-          decision: diagnosis.decision,
+          ...(diagnosis.diagnosis !== undefined && {
+            diagnosis: diagnosis.diagnosis,
+          }),
+          ...(diagnosis.decision !== undefined && {
+            decision: diagnosis.decision,
+          }),
         },
       }),
       ...(question && {

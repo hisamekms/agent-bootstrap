@@ -118,6 +118,76 @@ const modelPredicates = [
 
 const wiring = [
   {
+    label: "store approves unreadable Check evidence",
+    path: "src/local-orchestrator/store.ts",
+    before: "        !checkInputs\n",
+    after: "        false\n",
+    test: [
+      "Check approval validates stored evidence",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "store resumes a Check approval hold from another stage",
+    path: "src/local-orchestrator/store.ts",
+    before:
+      'state.holdReason === "check-approval-required" &&\n        state.stage !== "check"',
+    after: "false",
+    test: [
+      "resuming a Check approval hold at another stage",
+      "test/conductor-runtime.test.ts",
+    ],
+  },
+  {
+    label: "store revives Check approval after a new request",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "AND NOT EXISTS (\n        SELECT 1 FROM events later WHERE later.subject_kind = 'task'",
+    after:
+      "AND NOT EXISTS (\n        SELECT 1 FROM events later WHERE 0 AND later.subject_kind = 'task'",
+    test: [
+      "resuming unreadable Check evidence",
+      "test/conductor-runtime.test.ts",
+    ],
+  },
+  {
+    label: "Publisher skips sampling when the saved rate is invalid",
+    path: "src/publish/tasks.ts",
+    before: "const sampled =\n          rateInvalid ||",
+    after: "const sampled =\n          !rateInvalid &&",
+    test: [
+      "v2 ai-tier writes a rule approval and samples at saved rate",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
+    label: "Publisher uses a truthy malformed carry reference",
+    path: "src/publish/review-evidence.ts",
+    before: "readV2CarriedFrom(approval.data.carriedFrom) !== undefined",
+    after: "Boolean(approval.data.carriedFrom)",
+    test: ["a truthy malformed carry reference", "test/task-publish.test.ts"],
+  },
+  {
+    label:
+      "Publisher uses a candidate pass when the review run reference is malformed",
+    path: "src/publish/review-evidence.ts",
+    before:
+      "if (run === null) return { digest: null, invalidRunReference: true };",
+    after: "",
+    test: ["a malformed saved AI review run", "test/task-publish.test.ts"],
+  },
+  {
+    label:
+      "Publisher accepts an observed PR pass despite a malformed approval run",
+    path: "src/publish/tasks.ts",
+    before: "const descriptionUnreviewed =\n      invalidRunReference ||",
+    after: "const descriptionUnreviewed =",
+    test: [
+      "a malformed saved AI review run.*observed pass: true",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label: "Check ignores the binding invariants",
     path: "src/local-orchestrator/check-approval.ts",
     before:
@@ -133,19 +203,14 @@ const wiring = [
   {
     label: "store uses unvalidated gate evidence",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: `gates:
-      validSkipped &&
-      Array.isArray(gates) &&
-      gates.every((gate) => typeof gate === "string")
-        ? gates
-        : [],`,
+    before: "gates: validSkipped && storedStrings(gates) ? gates : [],",
     after: "gates: gates ?? [],",
   },
   {
     label: "store accepts an approval rejected by the model",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: "return rejected === undefined ? approval : null;",
-    after: "return approval;",
+    before: "return rejected === undefined &&\n    (base === null",
+    after: "return (base === null",
   },
   {
     label: "store accepts an invalidation as a human approval",
@@ -157,7 +222,7 @@ const wiring = [
     label: "clean rebase remembers human review from the filtered decision",
     path: "src/local-orchestrator/workflow-store.ts",
     before:
-      "const saved = JSON.parse(row.data);\n  return (\n    saved?.action",
+      "const saved = storedJsonObject(row.data);\n  return (\n    saved?.action",
     after: `const saved = v2LatestReviewDecision(db, state.taskId)?.data;
   return (
     saved?.action`,
@@ -253,10 +318,17 @@ const testArgs = [
     "clean rebase preserves human review",
     "only a Task merge-ready event",
     "legacy verification loses its Check version",
+    "Check approval validates stored evidence",
+    "resuming a Check approval hold at another stage",
+    "resuming unreadable Check evidence",
+    "v2 ai-tier writes a rule approval and samples at saved rate",
+    "a truthy malformed carry reference",
+    "a malformed saved AI review run",
   ].join("|"),
   "test/approval-equivalence.test.ts",
   "test/conductor-runtime.test.ts",
   "test/task-publish.test.ts",
+  "test/db-read-boundary.test.ts",
 ];
 
 function run(index?: number) {
@@ -272,6 +344,8 @@ function run(index?: number) {
     process.execPath,
     [
       "test",
+      "--timeout",
+      "30000",
       ...(index === undefined
         ? []
         : ["--preload", "./test/approval-mutations.ts"]),
