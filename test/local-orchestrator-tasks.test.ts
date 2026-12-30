@@ -295,7 +295,10 @@ const origin = { kind: "operator" } as const;
 const planner = { kind: "actor", actor: "Planner" } as const;
 type TaskState = ReturnType<typeof orchestratorFixture>;
 
-const gitTestOptions = { timeout: 30_000 };
+// Serial tests delimit groups of concurrent Git tests; this ordering behavior was
+// verified with Bun 1.4.5. Running with --concurrent and --max-concurrency may
+// change that grouping, so keep the per-test timeout independent of the group size.
+const gitTestOptions = { timeout: 90_000 };
 
 function privateMsbHome(parent: string): string {
   const home = join(parent, "msb-home");
