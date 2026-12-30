@@ -2005,8 +2005,11 @@ for (const { label, fields, malformedDisplay, omitted } of [
       assert.equal(result.code, code, `${action}: ${result.stderr}`);
       assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
       if (code) assert.match(result.stderr, /invalid-transition/);
-      if (malformedDisplay)
+      if (malformedDisplay) {
         assert.match(result.stdout, /Check approval evidence is unreadable/);
+        assert.match(result.stdout, /unreadableEvidence/);
+        assert.ok(result.stdout.includes(commit));
+      }
       if (omitted) {
         assert.match(
           result.stdout,
@@ -2052,6 +2055,7 @@ for (const { label, fields, malformedDisplay, omitted } of [
         assert.partialDeepStrictEqual(audit[0]?.data, {
           revision: held.revision,
           request: { actor: "operator", origin: "cli", route: action },
+          reason: malformedDisplay ? "evidence-unreadable" : "stale-display",
         });
       }
     }

@@ -1616,8 +1616,10 @@ merging** rule. With base enforcement absent or unverified, the host reports
 `remote-enforcement-unverified` and waits for merge authorization. An
 explicit operator authorization can proceed, and the host records the
 enforcement status. The host records sampling for every observed rule-approved
-merge. `sampleRate` accepts 0 to 1 and defaults to 0. Sampled merges appear
-as informational inbox items with a PR link.
+merge. `sampleRate` accepts 0 to 1 and defaults to 0. If a saved
+`sampleRate` is invalid, the host always samples the merge and records
+`sampled: true` and `rateInvalid: true` in `task.auto-merge-sampled`.
+Sampled merges appear as informational inbox items with a PR link.
 Strict detection does not account for ruleset bypass actors or classic
 branch protection with `enforce_admins: false`. Admin or bypass tokens
 weaken the guarantee.
@@ -1633,8 +1635,11 @@ approval without rerunning AI or human review when the patch ID, Check
 version, review-rule version, and Goal switch revision match, the switch
 is still on, the Task still qualifies for the AI tier, and no newer human
 decision exists. Carry-over records both bases and heads and links the
-new approval to the prior one. Rule carry-over requires configured Checks.
-Legacy verification reports `diff-unavailable` when evaluating the AI tier.
+new approval to the prior one. The host verifies that link against the
+original approval and the rebase record. If it cannot verify the link, the
+AI review evidence must match the current base, head, and journal attempt.
+Rule carry-over requires configured Checks. Legacy verification reports
+`diff-unavailable` when evaluating the AI tier.
 
 When a person approves a patch, the host records its patch ID and the
 reasons for human review. After a clean rebase, it reruns Check and AI
@@ -3114,10 +3119,12 @@ A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show
 the definitions before and after the change, the grading-input paths, and the
 full patch when it fits the display limit. Patches over 32 KiB are omitted from
-the approval display and approved by digest. The approval audit then records
-`inputPatchDisplayed: false`. If the combined evidence exceeds 256 KiB, the
-host drops the patch first, then the changed paths, then the definition diff
-if it still exceeds the limit. The request keeps the binding and digests of
+the approval display and approved by digest. If the combined evidence exceeds
+256 KiB, the host drops the patch first, then the changed paths, then the
+definition diff if it still exceeds the limit. The approval audit records
+`inputPatchDisplayed: false` only when the patch or some changed paths were
+omitted (`inputPatchOmitted` or `inputsOmitted`). An empty patch and a
+definition-only change do not set this field. The request keeps the binding and digests of
 omitted paths and definitions. If the definition diff is omitted, the
 approval audit records `definitionDiffDisplayed: false`. The CLI and Workplace
 show Git commands for reviewing omissions against the pinned base and head.
@@ -3131,10 +3138,22 @@ agent-bootstrap task-review <taskId> reject-checks
 
 Approval binds the base, candidate head, effective Check and grading-input
 digest, and review-rule version. Rejection returns the candidate to
-implementation and spends one round trip. If the displayed approval request
-becomes stale, use `task-resume` to reevaluate the pinned candidate. Resuming
-stale publish approval returns to Check when grading evidence or the review
-rules changed. A change to the review rules before AI review also reruns the
+implementation and spends one round trip. When stored approval evidence
+cannot be read, the store rejects `approve-checks`. The CLI and Workplace
+identify the unreadable evidence and retain readable details such as the
+base, candidate head, and remaining diffs. Workplace hides the approval
+button and still offers rejection. The Task audit
+(`task.hold-command-rejected`) records `reason: "evidence-unreadable"`.
+If the displayed binding or Check configuration has gone stale, the audit
+records `reason: "stale-display"`. The Workplace inbox uses those reasons
+in the hold title.
+
+Use `task-resume <taskId>` to reevaluate the pinned candidate and regenerate
+the approval evidence, `task-review <taskId> reject-checks` to return to
+implementation, or `task-review <taskId> withdraw` to withdraw the Task.
+The host refuses to resume a `check-approval-required` hold outside the
+Check stage. Resuming stale publish approval returns to Check when grading
+evidence or the review rules changed. A change to the review rules before AI review also reruns the
 gates. If the candidate still requires CheckApproval, the operator approves
 the new binding before the gates run.
 

@@ -177,6 +177,7 @@ import {
   hasRejectedTaskHold,
   holdCommandRejected,
   recordRejectedTaskHold,
+  type ApprovalRejectionReason,
   type TaskHoldRejectionRequest,
 } from "./task-hold-rejection.ts";
 import {
@@ -741,7 +742,17 @@ class OperatorTaskFlowRejected extends OrchestratorStoreError {
   }
 }
 
-class OperatorApprovalRejected extends OperatorTaskFlowRejected {}
+class OperatorApprovalRejected extends OperatorTaskFlowRejected {
+  readonly reason: ApprovalRejectionReason | undefined;
+
+  constructor(
+    state: Pick<V2Task, "taskId" | "revision">,
+    reason?: ApprovalRejectionReason,
+  ) {
+    super(state);
+    this.reason = reason;
+  }
+}
 
 const rollbackStageRecordWrite = Symbol();
 
@@ -4891,7 +4902,7 @@ ${text}`,
         state.holdReason === "check-approval-required" &&
         !checkInputs
       )
-        throw new OperatorApprovalRejected(state);
+        throw new OperatorApprovalRejected(state, "evidence-unreadable");
       if (
         action === "resume" &&
         state.holdReason === "check-approval-required" &&
@@ -4952,7 +4963,7 @@ ${text}`,
           state.holdReason === "check-approval-required" &&
           (!checkRequestMatches || !checkConfigurationCurrent)
         )
-          throw new OperatorApprovalRejected(state);
+          throw new OperatorApprovalRejected(state, "stale-display");
         throw new OrchestratorStoreError(decisionError);
       }
       if (action === "rebuild" && v2UnresolvedMergeIntents(db, task.id).length)
@@ -4997,13 +5008,12 @@ ${text}`,
               reviewRuleVersion: checkApproval.reviewRuleVersion,
             },
             ...(checkInputs &&
-              !checkInputs.inputPatch && {
+              checkInputs.inputPatchOmitted && {
                 inputPatchDisplayed: false,
               }),
-            ...(action === "approve-checks" &&
-              Boolean(checkApproval.definitionDiffOmitted) && {
-                definitionDiffDisplayed: false,
-              }),
+            ...(checkInputs?.definitionDiffOmitted && {
+              definitionDiffDisplayed: false,
+            }),
           }),
           ...observed,
           ...(note !== undefined && { instructionDigest: contentDigest(note) }),
@@ -5178,7 +5188,7 @@ ${text}`,
             request,
           );
         } else if (task && error instanceof OperatorApprovalRejected) {
-          auditRejectedTaskHold(db, audit, task, request);
+          auditRejectedTaskHold(db, audit, task, request, error.reason);
         } else if (task) recordRejectedTaskHold(db, audit, task, request);
       });
       throw error;
@@ -17710,6 +17720,15 @@ ${result.tail}`,
                CASE WHEN kind = 'task-v2-held' THEN
                  ${v2HoldCommandRejected("ranked.taskId", "CAST(ranked.version AS INTEGER)")}
                END AS holdCommandRejected,
+               CASE WHEN kind = 'task-v2-held' AND code = 'check-approval-required' THEN (
+                 SELECT json_extract(e.data, '$.reason') FROM events e
+                 WHERE e.subject_kind = 'task' AND e.subject_id = ranked.taskId
+                   AND e.kind = 'task.hold-command-rejected'
+                   AND json_extract(e.data, '$.revision') = CAST(ranked.version AS INTEGER)
+                   AND json_extract(e.data, '$.request.route') = 'approve-checks'
+                   AND json_extract(e.data, '$.reason') IN ('evidence-unreadable', 'stale-display')
+                 ORDER BY e.rowid DESC LIMIT 1
+               ) END AS approvalRejectionReason,
                CASE WHEN kind = 'task-v2-advisory-notice' THEN (
                  SELECT json_extract(data, '$.name') FROM events WHERE id = ranked.version
                ) END AS checkName,

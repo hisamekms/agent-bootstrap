@@ -9959,7 +9959,7 @@ async function checkApprovalAfterAnsweredQuestion(
   t: TestContext,
   evidenceUnreadable: boolean,
 ) {
-  const { elements, click } = hostDocument(t);
+  const { elements, click, inbox, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -9968,6 +9968,17 @@ async function checkApprovalAfterAnsweredQuestion(
   const getTask = methods["task.get"];
   const task = getTask({ id });
   const held = task.workflow!;
+  const item = {
+    id: `task-v2-held:${id}:${held.revision}`,
+    kind: "task-v2-held",
+    subject: { goalId: task.goalId, taskId: id, taskRef: task.ref },
+    title: "検査定義の変更",
+    next: "検査の変更を確認してください。",
+    at: new Date().toISOString(),
+    state: "open",
+    weight: "action",
+  } satisfies PanelInboxItem;
+  methods["inbox.list"] = () => [item];
   const changed = (argument: string) => ({
     v: 1,
     protectedPaths: [],
@@ -10004,7 +10015,15 @@ async function checkApprovalAfterAnsweredQuestion(
               canAnswer: false,
             },
             checkApproval: evidenceUnreadable
-              ? { revision: held.revision, evidenceUnreadable: true }
+              ? {
+                  revision: held.revision,
+                  base: "a".repeat(40),
+                  head: "b".repeat(40),
+                  definitionDiff: null,
+                  inputsChanged: ["checks.ts"],
+                  evidenceUnreadable: true,
+                  unreadableEvidence: ["inputPatch"],
+                }
               : {
                   base: "a".repeat(40),
                   head: "b".repeat(40),
@@ -10034,6 +10053,12 @@ async function checkApprovalAfterAnsweredQuestion(
     },
   } as unknown as WorkplaceChannel);
   host.connect();
+  await settle();
+  assert.ok(findAction(`reject:${item.id}`, inbox));
+  assert.equal(
+    Boolean(findAction(`approve:${item.id}`, inbox)),
+    !evidenceUnreadable,
+  );
   elements.get("workplace-menu-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
@@ -10059,7 +10084,10 @@ async function checkApprovalAfterAnsweredQuestion(
     undefined,
   );
   if (evidenceUnreadable) {
-    assert.match(situation.visibleText, /承認証拠を読めません/);
+    assert.match(situation.visibleText, /承認証拠を読めません.*採点入力の差分/);
+    assert.match(situation.visibleText, /a{40}/);
+    assert.match(situation.visibleText, /b{40}/);
+    assert.match(situation.visibleText, /checks\.ts/);
     assert.match(situation.visibleText, /検査の変更を差し戻す/);
     assert.doesNotMatch(situation.visibleText, /検査の変更を承認/);
     return;

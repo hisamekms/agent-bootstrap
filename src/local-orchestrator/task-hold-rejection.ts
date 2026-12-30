@@ -12,6 +12,8 @@ import {
 
 export const holdCommandRejected = "hold-command-rejected";
 
+export type ApprovalRejectionReason = "evidence-unreadable" | "stale-display";
+
 export type TaskHoldRejectionRequest =
   | {
       actor: "host";
@@ -68,6 +70,7 @@ export function auditRejectedTaskHold(
     holdReason?: string | null;
   },
   request?: TaskHoldRejectionRequest,
+  reason?: ApprovalRejectionReason,
 ) {
   // 人と Planner の操作は経路ごとに記録する。ホストの自動処理は revision ごとに一度。
   if (
@@ -77,9 +80,10 @@ export function auditRejectedTaskHold(
             `SELECT 1 FROM events WHERE subject_kind = 'task' AND subject_id = ?
              AND kind = 'task.hold-command-rejected'
              AND json_extract(data, '$.revision') = ?
-             AND json_extract(data, '$.request') = ?`,
+             AND json_extract(data, '$.request') = ?
+             AND json_extract(data, '$.reason') IS ?`,
           )
-          .get(taskId, revision, canonicalJson(request))
+          .get(taskId, revision, canonicalJson(request), reason ?? null)
       : hasRejectedTaskHold(db, taskId, revision)
   )
     return;
@@ -88,6 +92,7 @@ export function auditRejectedTaskHold(
     ...(stage !== undefined && { stage }),
     ...(holdReason !== undefined && { holdReason }),
     ...(request && { request }),
+    ...(reason && { reason }),
   });
 }
 

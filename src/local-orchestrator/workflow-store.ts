@@ -71,6 +71,7 @@ import {
   validStageCount,
   validStageText,
   type CollisionRebuildEvidence,
+  type MergeApprovalId,
   type MergeApprovalTuple,
 } from "../generated/domain/Workflow.ts";
 import {
@@ -2100,20 +2101,45 @@ export function v2AdvisoryChecks(
     });
 }
 
+type UnreadableCheckEvidence =
+  "inputPatch" | "inputsChanged" | "definitionDiff";
+
 export function v2CheckApprovalRequest(
   db: Connection,
   state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
 ):
   | (Partial<Record<keyof V2CheckApprovalRequest, unknown>> & {
       evidenceUnreadable?: true;
+      unreadableEvidence?: UnreadableCheckEvidence[];
     })
   | null {
   if (state.holdReason !== "check-approval-required") return null;
   const request = storedV2CheckApprovalRequest(db, state);
-  const inputs = readV2CheckApprovalInputs(request);
-  return inputs
-    ? { ...request, ...inputs }
-    : { revision: state.revision, evidenceUnreadable: true };
+  const { patch, paths, definition } = readV2CheckApprovalEvidence(request);
+  const unreadableEvidence: UnreadableCheckEvidence[] = [];
+  if (!patch) unreadableEvidence.push("inputPatch");
+  if (!paths) unreadableEvidence.push("inputsChanged");
+  if (!definition) unreadableEvidence.push("definitionDiff");
+  if (!unreadableEvidence.length) return { ...request, ...patch, ...paths };
+
+  const {
+    inputPatch: _patch,
+    inputPatchOmitted: _patchOmitted,
+    inputsChanged: _paths,
+    inputsOmitted: _pathsOmitted,
+    definitionDiff: _definition,
+    definitionDiffOmitted: _definitionOmitted,
+    ...rest
+  } = request ?? {};
+  return {
+    ...rest,
+    ...patch,
+    ...paths,
+    ...definition,
+    revision: state.revision,
+    evidenceUnreadable: true,
+    unreadableEvidence,
+  };
 }
 
 export function storedV2CheckApprovalRequest(
@@ -2129,41 +2155,65 @@ export function storedV2CheckApprovalRequest(
   }
 }
 
-export function readV2CheckApprovalInputs(
+function readCheckInputPatch(value: unknown): string | null | undefined {
+  if (value !== null && typeof value !== "string") return undefined;
+  return value;
+}
+
+function readV2CheckApprovalEvidence(
   request: ReturnType<typeof storedV2CheckApprovalRequest>,
 ) {
-  if (!request) return null;
   const {
-    inputPatch,
     inputsChanged,
     definitionDiff,
     definitionDiffOmitted = false,
     inputPatchOmitted = false,
     inputsOmitted = 0,
-  } = request;
-  if (
-    (inputPatch !== null && typeof inputPatch !== "string") ||
-    !storedStrings(inputsChanged) ||
-    typeof inputPatchOmitted !== "boolean" ||
-    typeof inputsOmitted !== "number" ||
-    !Number.isSafeInteger(inputsOmitted) ||
-    inputsOmitted < 0 ||
-    (inputPatchOmitted && inputPatch !== null) ||
-    (inputPatch === null &&
-      (inputsChanged.length > 0 || inputsOmitted > 0) &&
-      !inputPatchOmitted) ||
-    !readableCheckDefinitionDiff(definitionDiff) ||
-    typeof definitionDiffOmitted !== "boolean" ||
-    (definitionDiffOmitted && definitionDiff !== null)
-  )
-    return null;
-  // 古い記録では、一部のパスだけのパッチを保存していた。
-  return {
-    inputsChanged,
-    inputsOmitted,
-    inputPatch: inputsOmitted ? null : inputPatch,
-    inputPatchOmitted: inputPatchOmitted || inputsOmitted > 0,
-  };
+  } = request ?? {};
+  const inputPatch = readCheckInputPatch(request?.inputPatch);
+  const countValid =
+    typeof inputsOmitted === "number" &&
+    Number.isSafeInteger(inputsOmitted) &&
+    inputsOmitted >= 0;
+  const paths =
+    storedStrings(inputsChanged) && countValid
+      ? { inputsChanged, inputsOmitted }
+      : null;
+  const patch: Pick<
+    V2CheckApprovalRequest,
+    "inputPatch" | "inputPatchOmitted"
+  > | null =
+    inputPatch !== undefined &&
+    typeof inputPatchOmitted === "boolean" &&
+    countValid &&
+    !(inputPatchOmitted && inputPatch !== null) &&
+    !(
+      inputPatch === null &&
+      ((paths?.inputsChanged.length ?? 0) > 0 || inputsOmitted > 0) &&
+      !inputPatchOmitted
+    )
+      ? {
+          // 古い記録では、一部のパスだけのパッチを保存していた。
+          inputPatch: inputsOmitted ? null : inputPatch,
+          inputPatchOmitted: inputPatchOmitted || inputsOmitted > 0,
+        }
+      : null;
+  const definition =
+    readableCheckDefinitionDiff(definitionDiff) &&
+    typeof definitionDiffOmitted === "boolean" &&
+    !(definitionDiffOmitted && definitionDiff !== null)
+      ? { definitionDiff, definitionDiffOmitted }
+      : null;
+  return { patch, paths, definition };
+}
+
+export function readV2CheckApprovalInputs(
+  request: ReturnType<typeof storedV2CheckApprovalRequest>,
+) {
+  const { patch, paths, definition } = readV2CheckApprovalEvidence(request);
+  return patch && paths && definition
+    ? { ...patch, ...paths, ...definition }
+    : null;
 }
 
 function modelCheckApprovalAnchor(
@@ -2408,11 +2458,10 @@ export function readV2ApprovalReviewRun(value: unknown) {
   return run?.trim() ? run : null;
 }
 
-export function readV2CarriedFrom(value: unknown) {
-  const reference = approvalText(value);
-  return reference && makeMergeApprovalId(reference).ok && reference.trim()
-    ? reference
-    : undefined;
+function readV2CarriedFrom(value: unknown): MergeApprovalId | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const id = makeMergeApprovalId(value);
+  return id.ok ? id.value : undefined;
 }
 
 function latestReviewDecisionRow(db: Connection, taskId: string) {
@@ -2471,6 +2520,88 @@ function modelMergeTuple(
     ...(prNumber !== undefined && { prNumber }),
     ...(journalAttempt !== undefined && { journalAttempt }),
   };
+}
+
+function v2ApprovalCarrySource(
+  db: Connection,
+  taskId: string,
+  { id, data }: { id: string; data: RecordedReviewDecision },
+  kind: "human" | "rule",
+) {
+  const sourceId = readV2CarriedFrom(data.carriedFrom);
+  if (!sourceId) return null;
+  const target = modelMergeTuple(data);
+  if (!validMergeApprovalTuple(target) || target.journalAttempt === undefined)
+    return null;
+  const row = db
+    .query<{ data: string }>(
+      `SELECT source.data FROM events source JOIN events carried
+       ON carried.subject_id = source.subject_id AND carried.subject_kind = 'task'
+       AND carried.rowid > source.rowid
+     WHERE source.id = ? AND carried.id = ? AND source.subject_id = ?
+       AND source.subject_kind = 'task' AND source.kind = ?
+       AND EXISTS (
+         SELECT 1 FROM events rebase WHERE rebase.subject_kind = 'task'
+           AND rebase.subject_id = source.subject_id AND rebase.kind = 'task.base-updated'
+           AND rebase.rowid BETWEEN source.rowid + 1 AND carried.rowid - 1
+           AND json_extract(rebase.data, '$.carryApprovalId') = source.id
+           AND json_extract(rebase.data, '$.previousBase') = json_extract(source.data, '$.base')
+           AND json_extract(rebase.data, '$.base') = ?
+           AND json_extract(rebase.data, '$.head') = ?
+           AND json_extract(rebase.data, '$.journalAttempt') = ?
+       )`,
+    )
+    .get(
+      sourceId,
+      id,
+      taskId,
+      kind === "rule" ? "task.rule-approval" : "task.operator-action",
+      target.base,
+      target.head,
+      target.journalAttempt,
+    );
+  const source = row && storedJsonObject(row.data);
+  if (!source) return null;
+  const tuple = modelMergeTuple(source);
+  if (
+    !validMergeApprovalTuple(tuple) ||
+    typeof source.patchId !== "string" ||
+    !source.patchId ||
+    source.patchId !== data.patchId ||
+    tuple.prNumber !== target.prNumber ||
+    tuple.checkVersion !== target.checkVersion ||
+    tuple.reviewRulesVersion !== target.reviewRulesVersion ||
+    tuple.journalAttempt === undefined ||
+    tuple.journalAttempt + 1 !== target.journalAttempt
+  )
+    return null;
+  const answerer = storedObject(source.answerer);
+  const validDecision =
+    kind === "rule"
+      ? answerer?.kind === "rule" &&
+        answerer.rule === "ai-tier" &&
+        readV2ApprovalReviewRun(source.aiReviewRunId) === data.aiReviewRunId &&
+        source.goalAutoMergeRevision === data.goalAutoMergeRevision
+      : humanReviewApprovalRecorded(
+          approvalText(source.action) ?? "",
+          approvalText(answerer?.kind) ?? "",
+          approvalText(source.origin) ?? "",
+        );
+  return validDecision ? { id: sourceId, data: source, tuple } : null;
+}
+
+// レビューは、引き継ぎ元をたどって最初に承認された候補に照合する。
+export function v2CarriedRuleReviewTuple(
+  db: Connection,
+  taskId: string,
+  approval: { id: string; data: RecordedReviewDecision },
+) {
+  let source = v2ApprovalCarrySource(db, taskId, approval, "rule");
+  while (source) {
+    if (source.data.carriedFrom === undefined) return source.tuple;
+    source = v2ApprovalCarrySource(db, taskId, source, "rule");
+  }
+  return null;
 }
 
 export function v2MergeApproval(
@@ -2699,6 +2830,23 @@ export function v2HumanMergeAuthorization(
   taskId: string,
   approval: { id: string; data: RecordedReviewDecision },
 ) {
+  return readV2HumanMergeAuthorization(db, taskId, approval);
+}
+
+type HumanMergeAuthorization = {
+  id: string;
+  method: "squash" | "merge";
+  origin: "cli" | "operator-ui";
+  reviewDigest: unknown;
+  carriedFrom: MergeApprovalId | null;
+};
+
+function readV2HumanMergeAuthorization(
+  db: Connection,
+  taskId: string,
+  approval: { id: string; data: RecordedReviewDecision },
+  reference?: { id: MergeApprovalId; before: number },
+): HumanMergeAuthorization | null {
   const { data: tuple } = approval;
   const {
     base,
@@ -2720,16 +2868,17 @@ export function v2HumanMergeAuthorization(
   const row = db
     .query<{
       id: string;
+      position: number;
       method: unknown;
       reviewDigest: unknown;
       origin: unknown;
       carriedFrom: unknown;
     }>(
-      `SELECT id, json_extract(data, '$.method') AS method,
+      `SELECT id, rowid AS position, json_extract(data, '$.method') AS method,
         json_extract(data, '$.origin') AS origin,
         json_extract(data, '$.reviewDigest') AS reviewDigest,
         json_extract(data, '$.carriedFrom') AS carriedFrom
-      FROM events WHERE subject_id = ? AND kind = 'task.merge-authorized'
+      FROM events WHERE subject_id = ? AND subject_kind = 'task' AND kind = 'task.merge-authorized'
         AND json_extract(data, '$.answerer.kind') = 'human'
         AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
         AND json_extract(data, '$.approvalId') = ?
@@ -2740,6 +2889,7 @@ export function v2HumanMergeAuthorization(
         AND json_extract(data, '$.tuple.journalAttempt') = ?
         AND json_extract(data, '$.tuple.checkVersion') = ?
         AND json_extract(data, '$.tuple.reviewRulesVersion') = ?
+        AND (? IS NULL OR id = ?) AND (? IS NULL OR rowid < ?)
       ORDER BY rowid DESC LIMIT 1`,
     )
     .get(
@@ -2751,16 +2901,38 @@ export function v2HumanMergeAuthorization(
       journalAttempt,
       checkVersion,
       reviewRulesVersion,
+      reference?.id ?? null,
+      reference?.id ?? null,
+      reference?.before ?? null,
+      reference?.before ?? null,
     );
   if (!row) return null;
-  const { method, origin } = row;
-  const carriedFrom =
+  const { id, method, origin, reviewDigest } = row;
+  const carriedFrom: HumanMergeAuthorization["carriedFrom"] | undefined =
     row.carriedFrom === null ? null : readV2CarriedFrom(row.carriedFrom);
-  return isTaskMergeMethod(method) &&
-    (origin === "cli" || origin === "operator-ui") &&
-    carriedFrom !== undefined
-    ? { ...row, method, origin, carriedFrom }
-    : null;
+  if (
+    !isTaskMergeMethod(method) ||
+    (origin !== "cli" && origin !== "operator-ui") ||
+    carriedFrom === undefined
+  )
+    return null;
+  if (carriedFrom !== null) {
+    const source = v2ApprovalCarrySource(db, taskId, approval, "human");
+    const authorization =
+      source &&
+      readV2HumanMergeAuthorization(db, taskId, source, {
+        id: carriedFrom,
+        before: row.position,
+      });
+    if (
+      !authorization ||
+      authorization.method !== method ||
+      authorization.origin !== origin ||
+      authorization.reviewDigest !== reviewDigest
+    )
+      return null;
+  }
+  return { id, method, origin, reviewDigest, carriedFrom };
 }
 
 export function v2MergeAuthorization(

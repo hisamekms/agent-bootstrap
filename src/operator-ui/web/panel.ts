@@ -2915,7 +2915,7 @@ export function createInboxPanel(
       );
     }
     function yesNo(
-      yes: string | ReturnType<typeof scopePathChoices>,
+      yes: string | ReturnType<typeof scopePathChoices> | undefined,
       no: string,
       approve: (text: string) => Promise<void>,
       reject: (destination: string) => Promise<void>,
@@ -2925,13 +2925,13 @@ export function createInboxPanel(
       const feedback = textElement("p", "", "status-error decision-event");
       feedback.setAttribute("role", "status");
       let sending = false;
-      const scope = typeof yes === "string" ? undefined : yes;
+      const scope = typeof yes === "object" ? yes : undefined;
       function update() {
         yesButton.textContent =
           typeof yes === "string"
             ? yes
-            : yes.count
-              ? `${yes.count} 件足す`
+            : scope?.count
+              ? `${scope.count} 件足す`
               : "1 件以上選ぶ";
         yesButton.disabled = sending || Boolean(blocked) || scope?.count === 0;
         decline.button.disabled = sending;
@@ -2988,7 +2988,7 @@ export function createInboxPanel(
         group(
           "div",
           "actions",
-          yesButton,
+          ...(yes === undefined ? [] : [yesButton]),
           decline.button,
           ...(alternative ? [alternative] : []),
           ...(scope && askBack ? [askBack.trigger] : []),
@@ -3604,39 +3604,35 @@ export function createInboxPanel(
             workflow.revision,
           );
           full.replaceChildren(...checkDefinitionEvidence(check));
-          if (!check.evidenceUnreadable) {
-            if (check.rebaseComparison)
-              summary.append(
-                textElement(
-                  "p",
-                  checkApprovalLapseReason(check.rebaseComparison) ?? "",
-                ),
-              );
-            if (check.inputsChanged.length) {
-              summary.append(
-                facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
-              );
-              l1.append(
-                group(
-                  "div",
-                  "stack",
-                  decisionScope(
-                    check.inputsChanged.map(escapeTerminalControls),
-                  ),
-                ),
-              );
-            }
-            if (check.definitionDiffOmitted || check.inputPatchOmitted)
-              l1.append(
-                textElement(
-                  "p",
-                  "差分の一部を省略しています。根拠から確認してください。",
-                  "warning",
-                ),
-              );
+          if (check.rebaseComparison)
+            summary.append(
+              textElement(
+                "p",
+                checkApprovalLapseReason(check.rebaseComparison) ?? "",
+              ),
+            );
+          if (check.inputsChanged.length) {
+            summary.append(
+              facts([["変更", `${check.inputsChanged.length} 件の採点入力`]]),
+            );
+            l1.append(
+              group(
+                "div",
+                "stack",
+                decisionScope(check.inputsChanged.map(escapeTerminalControls)),
+              ),
+            );
           }
+          if (check.definitionDiffOmitted || check.inputPatchOmitted)
+            l1.append(
+              textElement(
+                "p",
+                "差分の一部を省略しています。根拠から確認してください。",
+                "warning",
+              ),
+            );
           yesNo(
-            "変更を承認",
+            check.evidenceUnreadable ? undefined : "変更を承認",
             "承認しない…",
             async () => {
               await channel.request("task.review", {
@@ -9679,28 +9675,38 @@ function checkApprovalDisplay(
   const displayedRevision =
     typeof request.revision === "number" ? request.revision : revision;
   const definitionDiff = storedObject(request.definitionDiff);
-  if (
-    request.evidenceUnreadable ||
-    !storedStrings(request.inputsChanged) ||
-    (request.inputPatch !== null && typeof request.inputPatch !== "string") ||
-    (request.definitionDiff !== null &&
-      (!definitionDiff ||
-        !Object.hasOwn(definitionDiff, "before") ||
-        !Object.hasOwn(definitionDiff, "after")))
-  )
-    return { evidenceUnreadable: true as const, revision: displayedRevision };
+  const definitionReadable =
+    request.definitionDiff === null ||
+    (definitionDiff !== null &&
+      Object.hasOwn(definitionDiff, "before") &&
+      Object.hasOwn(definitionDiff, "after"));
+  const inputsChanged = storedStrings(request.inputsChanged)
+    ? request.inputsChanged
+    : undefined;
+  const inputPatch =
+    typeof request.inputPatch === "string" ? request.inputPatch : null;
+  const unreadable = [
+    ...(request.inputPatch === null || inputPatch !== null
+      ? []
+      : ["採点入力の差分"]),
+    ...(inputsChanged ? [] : ["変更された採点入力"]),
+    ...(definitionReadable ? [] : ["検査定義の差分"]),
+  ];
   const comparison = storedObject(request.rebaseComparison);
   return {
-    evidenceUnreadable: false as const,
+    evidenceUnreadable: Boolean(
+      request.evidenceUnreadable || unreadable.length,
+    ),
+    unreadable,
     base: typeof request.base === "string" ? request.base : "",
     head: typeof request.head === "string" ? request.head : "",
     revision: displayedRevision,
-    definitionDiff,
-    definitionDiffOmitted: request.definitionDiffOmitted,
-    inputsChanged: request.inputsChanged,
+    definitionDiff: definitionReadable ? definitionDiff : null,
+    definitionDiffOmitted: request.definitionDiffOmitted === true,
+    inputsChanged: inputsChanged ?? [],
     inputsOmitted: request.inputsOmitted,
-    inputPatch: request.inputPatch,
-    inputPatchOmitted: request.inputPatchOmitted,
+    inputPatch,
+    inputPatchOmitted: request.inputPatchOmitted === true,
     rebaseComparison: comparison && {
       reason: comparison.reason,
       changedPaths: storedStrings(comparison.changedPaths)
@@ -9719,18 +9725,35 @@ function checkApprovalDisplay(
 function checkDefinitionEvidence(
   request: ReturnType<typeof checkApprovalDisplay>,
 ) {
-  if (request.evidenceUnreadable)
-    return [textElement("p", checkApprovalUnreadable, "warning")];
   const displayDiff = (text: string) =>
     text.split("\n").map(escapeTerminalControls).join("\n");
   return [
     ...(request.rebaseComparison
       ? checkApprovalRebaseEvidence(request.rebaseComparison, request.head)
       : []),
-    facts([
-      ["基点", request.base],
-      ["候補", request.head],
-    ]),
+    ...(request.base || request.head
+      ? [
+          facts([
+            ...(request.base
+              ? [["基点", escapeTerminalControls(request.base)] as const]
+              : []),
+            ...(request.head
+              ? [["候補", escapeTerminalControls(request.head)] as const]
+              : []),
+          ]),
+        ]
+      : []),
+    ...(request.evidenceUnreadable
+      ? [
+          textElement(
+            "p",
+            request.unreadable.length
+              ? `${checkApprovalUnreadable}（${request.unreadable.join("、")}）`
+              : checkApprovalUnreadable,
+            "warning",
+          ),
+        ]
+      : []),
     ...(request.definitionDiff
       ? [
           textElement("h4", "変更前の検査定義"),
