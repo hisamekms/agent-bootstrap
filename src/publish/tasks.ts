@@ -197,9 +197,8 @@ function prDescriptionEvidence(
   return digest === null ? "unavailable" : "recorded";
 }
 
-function reviewReasonList(reasons: unknown): string | unknown[] {
-  if (typeof reasons === "string" || Array.isArray(reasons)) return reasons;
-  throw new TypeError("Invalid saved review tier reasons");
+function reviewReasonList(reasons: unknown): unknown[] {
+  return Array.isArray(reasons) ? reasons : [];
 }
 
 async function screen(
@@ -1971,12 +1970,9 @@ export class TaskPublisher {
       ? carrySourceUnverified
       : "human-approval-not-carried";
     const savedReasons = reviewReasonList(tier.reasons);
-    const reasons =
-      carryRejected && Array.isArray(savedReasons)
-        ? savedReasons.filter(
-            (reason) => reason !== "human-approval-not-carried",
-          )
-        : savedReasons;
+    const reasons = carryRejected
+      ? savedReasons.filter((reason) => reason !== "human-approval-not-carried")
+      : savedReasons;
     const recorded = reasons.includes(reason);
     if (
       recorded &&

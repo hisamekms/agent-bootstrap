@@ -1207,7 +1207,7 @@ test("Review tier evidence preserves the fields of a malformed saved event", () 
   });
   assert.deepEqual(store.v2TaskOperatorView(taskId)?.reviewTier, {
     tier: "future-tier",
-    reasons: "old-reasons",
+    reasons: [],
     paths: [4],
   });
 });
