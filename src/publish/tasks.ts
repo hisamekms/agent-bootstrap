@@ -89,6 +89,7 @@ import {
   v2HumanMergeAuthorization,
   v2LatestReviewDecision,
   v2UnverifiedHumanApprovalCarry,
+  carrySourceUnverified,
   v2CarrySourceRequiresHumanReview,
   v2RebaseApprovalSource,
   v2RebaseMustKeepHumanReview,
@@ -1873,7 +1874,7 @@ export class TaskPublisher {
     } = evaluation;
     const tier =
       humanRebase || carryRejected
-        ? this.#rebaseReviewTier(evaluation.tier)
+        ? this.#forceHumanReviewTier(evaluation.tier, carryRejected)
         : evaluation.tier;
     if (tier === previous) return;
     // Merge-queue identity includes whitespace, raw paths, and modes.
@@ -1962,14 +1963,31 @@ export class TaskPublisher {
     return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
-  #rebaseReviewTier(tier: RecordedReviewTier): RecordedReviewTier {
-    const reasons = reviewReasonList(tier.reasons);
-    const recorded = reasons.includes("human-approval-not-carried");
-    if (recorded && tier.tier === "human") return tier;
+  #forceHumanReviewTier(
+    tier: RecordedReviewTier,
+    carryRejected: boolean,
+  ): RecordedReviewTier {
+    const reason = carryRejected
+      ? carrySourceUnverified
+      : "human-approval-not-carried";
+    const savedReasons = reviewReasonList(tier.reasons);
+    const reasons =
+      carryRejected && Array.isArray(savedReasons)
+        ? savedReasons.filter(
+            (reason) => reason !== "human-approval-not-carried",
+          )
+        : savedReasons;
+    const recorded = reasons.includes(reason);
+    if (
+      recorded &&
+      tier.tier === "human" &&
+      reasons.length === savedReasons.length
+    )
+      return tier;
     return {
       ...tier,
       tier: "human",
-      reasons: recorded ? reasons : [...reasons, "human-approval-not-carried"],
+      reasons: recorded ? reasons : [...reasons, reason],
     };
   }
 
@@ -2090,6 +2108,7 @@ export class TaskPublisher {
           if (
             patchId &&
             evaluation.humanRebase &&
+            !evaluation.carryRejected &&
             store.getGoal(state.goalId)?.status === "active" &&
             !goalNoteBoundaryHold(db, state.goalId)
           ) {
@@ -2102,7 +2121,10 @@ export class TaskPublisher {
             );
           }
           if (!carried && (evaluation.humanRebase || evaluation.carryRejected))
-            evaluation.tier = this.#rebaseReviewTier(evaluation.tier);
+            evaluation.tier = this.#forceHumanReviewTier(
+              evaluation.tier,
+              evaluation.carryRejected,
+            );
           if (
             evaluation.tier.tier !== "ai" ||
             v2ChecksCurrent(db, candidate, current)
@@ -2112,9 +2134,10 @@ export class TaskPublisher {
               !previous ||
               (!carried &&
                 (evaluation.humanRebase || evaluation.carryRejected) &&
-                !reviewReasonList(previous.reasons).includes(
-                  "human-approval-not-carried",
-                ))
+                this.#forceHumanReviewTier(
+                  previous,
+                  evaluation.carryRejected,
+                ) !== previous)
             )
               audit.append(
                 "task.review-tier",

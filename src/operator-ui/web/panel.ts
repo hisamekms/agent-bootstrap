@@ -8407,8 +8407,17 @@ function taskWaitFacts(
   };
   const date = (at: string) => new Date(at).toLocaleString();
   const event = wait.nextAutomatic;
+  const renewedApproval =
+    wait.waitingFor === "human-review" &&
+    "reason" in wait &&
+    wait.reason === "carry-source-unverified";
   return facts([
-    ["待機対象", labels[wait.waitingFor] ?? wait.waitingFor],
+    [
+      "待機対象",
+      renewedApproval
+        ? "引き継ぎ元を確認できないため、再承認待ち"
+        : (labels[wait.waitingFor] ?? wait.waitingFor),
+    ],
     ...("prNumber" in wait && wait.prNumber
       ? ([["PR", goalPrLink(wait) ?? `PR #${wait.prNumber}`]] as const)
       : []),
@@ -9405,6 +9414,7 @@ export function taskWorkflowControls(
         "rule-approval-void": "Goal の自動マージ設定が変更された",
         "rebase-collision": "rebase で変更が衝突した",
         "human-approval-not-carried": "rebase 後に人の承認を引き継げなかった",
+        "carry-source-unverified": "人の承認の引き継ぎ元を確認できない",
         "ai-review-unavailable": "AI レビューの記録を確認できない",
         "check-evidence-unavailable":
           "現在の設定に対応する検査結果を確認できない",

@@ -31,6 +31,7 @@ import {
   saveV2CheckEvidence,
   transitionV2Task,
   v2CheckApprovalRequest,
+  v2CarrySourceRequiresHumanReview,
   v2CarriedRuleReviewTuple,
   v2ChecksCurrent,
   v2HumanMergeAuthorization,
@@ -852,6 +853,15 @@ for (const [label, damage] of [
   });
 }
 
+const malformedCarryMarkers = {
+  "string marker": "true",
+  "number marker": 1,
+  "object marker": {},
+  "false marker": false,
+  "false marker with a source": false,
+  "null marker": null,
+} as const;
+
 for (const scenario of [
   "missing rebase",
   "rebase names another approval",
@@ -863,15 +873,20 @@ for (const scenario of [
   "different method",
   "different reviewDigest",
   "different origin",
+  "different approval origin",
   "another Task",
   "rule approval",
   "self reference",
   "self authorization reference",
   "carried marker without a source",
   "two rebases with a missing first rebase",
+  "two approval-only rebases with a missing first rebase",
   "one rebase",
   "two rebases",
   "approval without a merge authorization",
+  ...(Object.keys(
+    malformedCarryMarkers,
+  ) as (keyof typeof malformedCarryMarkers)[]),
 ] as const) {
   test(`human approval carry verifies its source: ${scenario}`, () => {
     using f = fixtureWithTasks();
@@ -887,11 +902,11 @@ for (const scenario of [
       () => ({ checkVersion }),
       () => undefined,
     );
-    const rebases =
-      scenario === "two rebases" ||
-      scenario === "two rebases with a missing first rebase"
-        ? 2
-        : 1;
+    const missingFirstRebase =
+      scenario === "two rebases with a missing first rebase" ||
+      scenario === "two approval-only rebases with a missing first rebase";
+    const rebases = scenario === "two rebases" || missingFirstRebase ? 2 : 1;
+    const malformedMarker = Object.hasOwn(malformedCarryMarkers, scenario);
     const state = store.transitionV2Task(
       taskId,
       store.knownV2Task(taskId)!.revision,
@@ -927,6 +942,7 @@ for (const scenario of [
             : human,
         origin: "operator-ui",
         patchId: "patch",
+        humanReasons: [],
       };
       let approvalId = audit.append(
         scenario === "rule approval"
@@ -952,7 +968,10 @@ for (const scenario of [
         reviewDigest: "review-digest",
       };
       let authorizationId: string | undefined =
-        scenario === "approval without a merge authorization"
+        scenario === "approval without a merge authorization" ||
+        scenario === "two approval-only rebases with a missing first rebase" ||
+        scenario === "different approval origin" ||
+        malformedMarker
           ? undefined
           : audit.append("task.merge-authorized", "task", sourceTask, {
               ...receipt,
@@ -970,10 +989,7 @@ for (const scenario of [
                 head: "2".repeat(40),
                 journalAttempt: hop,
               };
-        if (
-          scenario !== "missing rebase" &&
-          !(scenario === "two rebases with a missing first rebase" && hop === 1)
-        )
+        if (scenario !== "missing rebase" && !(missingFirstRebase && hop === 1))
           audit.append("task.base-updated", "task", taskId, {
             ...target,
             previousBase,
@@ -987,12 +1003,23 @@ for (const scenario of [
           answerer:
             scenario === "missing reference"
               ? human
-              : { ...human, carried: true },
-          ...(scenario !== "carried marker without a source" && {
-            carriedFrom:
-              scenario === "missing reference" ? "missing-approval" : sourceId,
-          }),
+              : {
+                  ...human,
+                  carried: malformedMarker
+                    ? malformedCarryMarkers[
+                        scenario as keyof typeof malformedCarryMarkers
+                      ]
+                    : true,
+                },
+          ...((!malformedMarker || scenario === "false marker with a source") &&
+            scenario !== "carried marker without a source" && {
+              carriedFrom:
+                scenario === "missing reference"
+                  ? "missing-approval"
+                  : sourceId,
+            }),
           ...(scenario === "different patchId" && { patchId: "changed" }),
+          ...(scenario === "different approval origin" && { origin: "cli" }),
         });
         if (authorizationId)
           authorizationId = audit.append(
@@ -1042,6 +1069,26 @@ for (const scenario of [
       scenario === "one rebase" ||
       scenario === "two rebases" ||
       scenario === "approval without a merge authorization";
+    if (scenario === "missing rebase" || scenario === "one rebase") {
+      const next = {
+        ...state,
+        baseMainCommit: "3".repeat(40),
+        candidateCommit: "4".repeat(40),
+        journalAttempt: state.journalAttempt + 1,
+      };
+      store.workflowWrite((db, audit) => {
+        audit.append("task.base-updated", "task", taskId, {
+          ...v2MergeTuple(next, versions.reviewRulesVersion),
+          previousBase: state.baseMainCommit,
+          carryApprovalId: approval.id,
+          humanApproval: true,
+        });
+        assert.equal(
+          v2RebaseApprovalSource(db, next)?.id,
+          valid ? approval.id : undefined,
+        );
+      });
+    }
     store.workflowRead((db) => {
       assert.equal(
         v2MergeApproval(db, state, versions)?.id,
@@ -1076,6 +1123,23 @@ for (const scenario of [
         store.v2TaskOperatorView(taskId)?.wait?.waitingFor,
         "human-review",
       );
+      if (malformedMarker)
+        store.workflowWrite((db, audit) => {
+          audit.append("task.operator-action", "task", taskId, {
+            ...approval.data,
+            revision: state.revision,
+          });
+          audit.append("task.stage-changed", "task", taskId, {
+            reason: "operator-approve",
+            to: "merge-queue",
+            revision: state.revision + 1,
+            base: tuple.base,
+            candidate: tuple.head,
+            prNumber: tuple.prNumber,
+            attempt: tuple.journalAttempt,
+          });
+          assert.equal(v2CarrySourceRequiresHumanReview(db, state), true);
+        });
     }
   });
 }

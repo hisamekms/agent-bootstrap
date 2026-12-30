@@ -223,6 +223,49 @@ const wiring = [
     ],
   },
   {
+    label: "human approval carry verifies only the latest link",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "    current = source;",
+    after: "    break;",
+    test: [
+      "human approval carry verifies its source: two approval-only rebases with a missing first rebase",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "human approval carry accepts a different approval origin",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!source || source.data.origin !== current.data.origin) return false;",
+    after: "if (!source) return false;",
+    test: [
+      "human approval carry verifies its source: different approval origin",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "rebase accepts an unverified carried human approval as its source",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before:
+      "if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;\n  const answerer =",
+    after: "const answerer =",
+    test: [
+      "human approval carry verifies its source: missing rebase",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "PR republication ignores the renewed human review requirement",
+    path: "src/publish/tasks.ts",
+    before:
+      "if (!carried && (evaluation.humanRebase || evaluation.carryRejected))",
+    after: "if (!carried && evaluation.humanRebase)",
+    test: [
+      "Publisher waits for renewed human review after an unverified carry in human-review until revise",
+      "test/task-publish.test.ts",
+    ],
+  },
+  {
     label: "Goal auto-merge accepts an unverified carried human approval",
     path: "src/local-orchestrator/workflow-store.ts",
     before:
@@ -582,6 +625,8 @@ const testArgs = [
     "clean sibling rebase uses the correct review path for (carry|human-approve-and-merge)$",
     "human merge authorization validates the saved carry reference",
     "human approval carry verifies its source",
+    "Publisher waits for renewed human review after an unverified carry",
+    "clean rebase preserves renewed human review",
     "a malformed saved AI review run",
   ].join("|"),
   "test/approval-equivalence.test.ts",

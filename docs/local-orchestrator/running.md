@@ -1673,9 +1673,20 @@ human review again.
 照合します。出所を確認できない場合、ホストは承認 ID と
 `carry-source-unverified` を `task.approval-invalidated` に記録し、
 Goal の自動マージが有効でも、受付箱に再承認待ちとして表示します。
+main の更新で clean rebase が繰り返されたり、修正依頼で候補が変わったり
+しても、改めて人が承認するまで、公開する組ごとにレビューの階層を
+「人」にします。Task 詳細の待機理由と階層の理由は
+`carry-source-unverified` です。`human-approval-not-carried` は、
+rebase 後にそれまでの人の承認を引き継げなかった場合の理由です。
 現在の PR を確認して改めて `approve` してください。承認後に明示的に
 マージを許可するには `task.merge` を使います。続けない場合は
 `withdraw` で取り下げられます。
+
+`answerer.carried` または `carriedFrom` が記録された人の承認は、
+引き継ぎとして検査します。`answerer.carried` の値は `true` のみ有効で、
+`"true"`、`1`、`{}`、`false`、`null` などの値は無効化して監査に記録します。
+デプロイ直後は、旧版が記録した進行中の引き継ぎ承認が受付箱に再承認待ちとして
+出ることがあります。
 
 When a clean rebase from the merge queue requires another Check run, the host
 charges one `clean-rebase-rerun` attempt to the Task recovery budget. Time

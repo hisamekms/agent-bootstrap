@@ -2594,7 +2594,7 @@ type ReviewDecision = NonNullable<ReturnType<typeof v2LatestReviewDecision>>;
 
 function humanApprovalHasCarry(data: RecordedReviewDecision) {
   return (
-    storedObject(data.answerer)?.carried === true ||
+    storedObject(data.answerer)?.carried !== undefined ||
     data.carriedFrom !== undefined
   );
 }
@@ -2607,6 +2607,8 @@ function v2HumanApprovalCarryVerified(
   if (approval.kind !== "human") return true;
   let current: Pick<ReviewDecision, "id" | "data"> = approval;
   while (humanApprovalHasCarry(current.data)) {
+    const marker = storedObject(current.data.answerer)?.carried;
+    if (marker !== undefined && marker !== true) return false;
     const source = v2ApprovalCarrySource(db, taskId, current, "human");
     if (!source || source.data.origin !== current.data.origin) return false;
     // 承認だけを引き継ぐ場合もある。マージ許可の参照があれば、その記録も照合する。
@@ -2644,33 +2646,36 @@ export function v2CarrySourceRequiresHumanReview(
   db: Connection,
   state: V2Task,
 ) {
-  return (
-    db
-      .query<{ kind: string }>(
-        `SELECT kind FROM events WHERE subject_id = ?1 AND subject_kind = 'task'
-         AND (
-           (kind = 'task.approval-invalidated' AND json_extract(data, '$.reason') = ?2
-             AND json_extract(data, '$.tuple.base') = ?3
-             AND json_extract(data, '$.tuple.head') = ?4
-             AND json_extract(data, '$.tuple.journalAttempt') = ?5)
-           OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
-             AND json_extract(data, '$.answerer.kind') = 'human'
-             AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
-             AND json_type(data, '$.answerer.carried') IS NOT 'true'
-             AND json_type(data, '$.carriedFrom') IS NULL
-             AND json_extract(data, '$.base') = ?3
-             AND json_extract(data, '$.head') = ?4
-             AND json_extract(data, '$.journalAttempt') = ?5)
-         ) ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(
-        state.taskId,
-        carrySourceUnverified,
-        state.baseMainCommit,
-        state.candidateCommit,
-        state.journalAttempt,
-      )?.kind === "task.approval-invalidated"
-  );
+  // 無効化の記録はその組に結び付く。再承認の要求は候補が変わっても残す。
+  return !!db
+    .query(
+      `SELECT 1 FROM events invalidated
+       WHERE invalidated.subject_id = ?1 AND invalidated.subject_kind = 'task'
+         AND invalidated.kind = 'task.approval-invalidated'
+         AND json_extract(invalidated.data, '$.reason') = ?2
+         AND NOT EXISTS (
+           SELECT 1 FROM events approval JOIN events approved
+             ON approved.subject_id = approval.subject_id
+             AND approved.subject_kind = 'task' AND approved.kind = 'task.stage-changed'
+             AND approved.rowid > approval.rowid
+             AND json_extract(approved.data, '$.reason') = 'operator-approve'
+             AND json_extract(approved.data, '$.to') = 'merge-queue'
+             AND json_extract(approved.data, '$.revision') = json_extract(approval.data, '$.revision') + 1
+             AND json_extract(approved.data, '$.base') = json_extract(approval.data, '$.base')
+             AND json_extract(approved.data, '$.candidate') = json_extract(approval.data, '$.head')
+             AND json_extract(approved.data, '$.prNumber') = json_extract(approval.data, '$.prNumber')
+             AND json_extract(approved.data, '$.attempt') = json_extract(approval.data, '$.journalAttempt')
+           WHERE approval.subject_id = invalidated.subject_id AND approval.subject_kind = 'task'
+             AND approval.kind = 'task.operator-action' AND approval.rowid > invalidated.rowid
+             AND json_extract(approval.data, '$.action') = 'approve'
+             AND json_extract(approval.data, '$.answerer.kind') = 'human'
+             AND json_extract(approval.data, '$.origin') IN ('cli', 'operator-ui')
+             AND json_type(approval.data, '$.answerer.carried') IS NULL
+             AND json_type(approval.data, '$.carriedFrom') IS NULL
+         )
+       LIMIT 1`,
+    )
+    .get(state.taskId, carrySourceUnverified);
 }
 
 // レビューは、引き継ぎ元をたどって最初に承認された候補に照合する。
@@ -2695,6 +2700,7 @@ export function v2MergeApproval(
 ) {
   const approval = v2LatestReviewDecision(db, state.taskId);
   if (!approval) return null;
+  if (v2CarrySourceRequiresHumanReview(db, state)) return null;
   if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const id = makeMergeApprovalId(approval.id);
   if (!id.ok) return null;
@@ -2848,7 +2854,11 @@ export function v2RebaseRequiresHumanReview(db: Connection, state: V2Task) {
 }
 
 export function v2RebaseMustKeepHumanReview(db: Connection, state: V2Task) {
-  if (v2RebaseRequiresHumanReview(db, state)) return true;
+  if (
+    v2RebaseRequiresHumanReview(db, state) ||
+    v2CarrySourceRequiresHumanReview(db, state)
+  )
+    return true;
   if (state.stage !== "merge-queue") return false;
   const row = latestReviewDecisionRow(db, state.taskId);
   if (!row || row.kind === "task.rule-approval") return false;
@@ -3028,6 +3038,7 @@ export function v2MergeAuthorization(
   humanOnly = false,
 ) {
   if (!approval) return null;
+  if (v2CarrySourceRequiresHumanReview(db, state)) return null;
   if (!v2HumanApprovalCarryVerified(db, state.taskId, approval)) return null;
   const human = v2HumanMergeAuthorization(db, state.taskId, approval);
   if (human)

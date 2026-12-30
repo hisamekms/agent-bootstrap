@@ -5236,7 +5236,11 @@ ${text}`,
         return null;
       const versions = this.v2MergeVersions(current);
       const unverified = v2UnverifiedHumanApprovalCarry(db, current.taskId);
-      if (unverified) {
+      if (
+        unverified ||
+        (current.stage === "merge-queue" &&
+          v2CarrySourceRequiresHumanReview(db, current))
+      ) {
         const change = decideStoredTaskFlowChange(
           current,
           current.stage === "human-review"
@@ -5244,12 +5248,13 @@ ${text}`,
             : taskFlowFromAnyState.approvalVoid,
         );
         if (!change) return recordRejectedTaskHold(db, audit, current);
-        audit.append("task.approval-invalidated", "task", current.taskId, {
-          approvalId: unverified.id,
-          changed: ["decision"],
-          reason: carrySourceUnverified,
-          tuple: v2MergeTuple(current, versions.reviewRulesVersion),
-        });
+        if (unverified)
+          audit.append("task.approval-invalidated", "task", current.taskId, {
+            approvalId: unverified.id,
+            changed: ["decision"],
+            reason: carrySourceUnverified,
+            tuple: v2MergeTuple(current, versions.reviewRulesVersion),
+          });
         return transitionV2Task(db, audit, current.taskId, current.revision, {
           ...change,
           reason: carrySourceUnverified,

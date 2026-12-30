@@ -6691,6 +6691,19 @@ for (const reason of [
   });
 }
 
+function recordUnverifiedCarry(f: ReturnType<typeof fixture>) {
+  const state = f.stage();
+  return f.store.workflowWrite((_db, audit) =>
+    audit.append("task.operator-action", "task", f.taskId, {
+      ...v2MergeTuple(state, f.store.v2MergeVersions(state).reviewRulesVersion),
+      action: "approve",
+      origin: "operator-ui",
+      answerer: { ...human, carried: true },
+      carriedFrom: "missing-approval",
+    }),
+  );
+}
+
 for (const [stage, action] of [
   ["merge-queue", "approve"],
   ["human-review", "approve"],
@@ -6710,18 +6723,7 @@ for (const [stage, action] of [
         f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
         "ai",
       );
-    const approvalId = f.store.workflowWrite((_db, audit) =>
-      audit.append("task.operator-action", "task", f.taskId, {
-        ...v2MergeTuple(
-          f.stage(),
-          f.store.v2MergeVersions(f.stage()).reviewRulesVersion,
-        ),
-        action: "approve",
-        origin: "operator-ui",
-        answerer: { ...human, carried: true },
-        carriedFrom: "missing-approval",
-      }),
-    );
+    const approvalId = recordUnverifiedCarry(f);
     await publisher.tick();
     await publisher.tick();
     assert.deepEqual(f.mergeCalls, []);
@@ -6758,25 +6760,144 @@ for (const [stage, action] of [
       recordConfiguredCheck(f);
       recordReviewPass(f);
       await publisher.tick();
-      assert.equal(
-        f.store.v2TaskOperatorView(f.taskId)?.reviewTier?.tier,
-        "ai",
-      );
-      assert.ok(
-        !projectInbox({ store: f.store, target: "test" }).some(
-          ({ kind }) => kind === "task-v2-review",
-        ),
+      // Check the tier recorded by PR publication before the next tier evaluation.
+      assert.equal(f.pr()?.head, head);
+      assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+        reviewTier: { tier: "human", reasons: ["carry-source-unverified"] },
+        wait: { waitingFor: "human-review", reason: "carry-source-unverified" },
+      });
+      assert.partialDeepStrictEqual(
+        f.events().find(({ kind }) => kind === "task.publish-ready")?.data,
+        { awaitingHuman: true },
       );
       await publisher.tick();
-      assert.ok(f.events().some(({ kind }) => kind === "task.rule-approval"));
-    } else {
-      f.action("approve");
-      f.authorizeMerge();
+      assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+      assert.deepEqual(f.mergeCalls, []);
     }
+    f.action("approve");
+    f.authorizeMerge();
     await publisher.tick();
     assert.equal(f.mergeCalls.length, 1);
   });
 }
+
+for (const rebases of [1, 2]) {
+  test(
+    `clean rebase preserves renewed human review after an unverified carry (${rebases} rebases)`,
+    { timeout: 30_000 },
+    async () => {
+      using f = fixture();
+      const { repo, base, head, configuration } = await prepareAiTier(f);
+      const local = localGit(f.root, taskBranch(f.taskId));
+      await local.initializePrivateBranch(base, f.taskId);
+      await local.pinTaskCandidate(f.taskId, base, head);
+      f.git.rebase = taskPublishGit(f.root, repo.checkout).rebase;
+      goalSwitch(f, "squash");
+      const publisher = f.publisher();
+      await publisher.tick();
+      recordUnverifiedCarry(f);
+      await publisher.tick();
+      assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+        wait: { waitingFor: "human-review", reason: "carry-source-unverified" },
+      });
+
+      const conductor = reviewConductor(
+        f,
+        [],
+        base,
+        head,
+        configuration.gitDir,
+      );
+      repo.git("switch", "--quiet", "-c", "advanced", base);
+      for (let index = 0; index < rebases; index++) {
+        repo.write("unrelated", `main update ${index}\n`);
+        const onto = repo.commit("docs: update main");
+        await importGoalBase(repo.checkout, configuration.gitDir, onto);
+        f.main(onto);
+        await publisher.tick();
+        const rebased = f.stage();
+        assert.partialDeepStrictEqual(rebased, {
+          stage: "check",
+          baseMainCommit: onto,
+        });
+        assert.partialDeepStrictEqual(
+          f.events().find(({ kind }) => kind === "task.base-updated")?.data,
+          {
+            base: onto,
+            humanApproval: true,
+            journalAttempt: rebased.journalAttempt,
+          },
+        );
+        await conductor.tick();
+        await conductor.tick();
+        await publisher.tick();
+        await publisher.tick();
+        assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+          stage: "human-review",
+          reviewTier: { tier: "human", reasons: ["carry-source-unverified"] },
+          wait: {
+            waitingFor: "human-review",
+            reason: "carry-source-unverified",
+          },
+        });
+        assert.equal(f.pr()?.head, rebased.candidateCommit);
+        assert.deepEqual(f.mergeCalls, []);
+        assert.ok(
+          !f.events().some(({ kind }) => kind === "task.rule-approval"),
+        );
+      }
+      f.action("approve");
+      await publisher.tick();
+      assert.equal(
+        f.stage().stage,
+        "done",
+        JSON.stringify(f.store.v2TaskOperatorView(f.taskId)?.wait),
+      );
+      assert.equal(f.mergeCalls.length, 1);
+      assert.ok(!f.events().some(({ kind }) => kind === "task.rule-approval"));
+    },
+  );
+}
+
+test("Publisher reopens human review for a legacy rule approval queued after an unverified carry", async () => {
+  using f = fixture();
+  await prepareAiTier(f);
+  goalSwitch(f, "squash");
+  const publisher = f.publisher();
+  await publisher.tick();
+  await publisher.tick();
+  const queued = f.stage();
+  assert.equal(queued.stage, "merge-queue");
+  const rule = f.store.workflowRead((db) =>
+    v2LatestReviewDecision(db, f.taskId),
+  );
+  assert.equal(rule?.kind, "rule");
+  f.store.workflowWrite((_db, audit) => {
+    const approvalId = audit.append("task.operator-action", "task", f.taskId, {
+      ...rule.data,
+      action: "approve",
+      origin: "operator-ui",
+      answerer: { ...human, carried: true },
+    });
+    audit.append("task.approval-invalidated", "task", f.taskId, {
+      approvalId,
+      reason: "carry-source-unverified",
+      tuple: v2MergeTuple(
+        queued,
+        f.store.v2MergeVersions(queued).reviewRulesVersion,
+      ),
+    });
+    audit.append("task.rule-approval", "task", f.taskId, rule.data);
+  });
+  await publisher.tick();
+  await publisher.tick();
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId), {
+    stage: "human-review",
+    reviewTier: { tier: "human", reasons: ["carry-source-unverified"] },
+    wait: { waitingFor: "human-review", reason: "carry-source-unverified" },
+  });
+  assert.deepEqual(f.mergeCalls, []);
+});
 
 for (const trigger of ["rule", "goal-auto-merge"] as const) {
   test(`unverified base protection waits for explicit authorization of a ${trigger} merge`, async () => {
