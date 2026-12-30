@@ -157,6 +157,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempDisposableSync,
   mkdtempSync,
@@ -165,6 +166,7 @@ import {
   realpathSync,
   renameSync,
   symlinkSync,
+  utimesSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -232,6 +234,7 @@ import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
   createV2HostCheckInputs,
+  ensurePrivateRepository,
   importGoalBase,
   localGit,
   runTask,
@@ -259,6 +262,25 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     [Symbol.dispose](): void;
   };
 };
+
+test("private repository initialization removes only owned stale temporary directories", async () => {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-repository-leftovers-"),
+  );
+  const old = join(temp.path, ".repository-old_owned");
+  const recent = join(temp.path, ".repository-recent_owned");
+  mkdirSync(old, { mode: 0o700 });
+  mkdirSync(recent, { mode: 0o700 });
+  const staleTime = new Date(Date.now() - 11 * 60 * 1000);
+  utimesSync(old, staleTime, staleTime);
+
+  const repository = await ensurePrivateRepository(temp.path);
+
+  assert.equal(existsSync(old), false);
+  assert.equal(lstatSync(recent).isDirectory(), true);
+  assert.ok((await localGit(temp.path, "test").targetId()).length > 0);
+  assert.equal(repository, join(temp.path, "repository.git"));
+});
 
 const budgets = { maxExecutionMs: 300_000, maxRetries: 5, maxTokens: 50 };
 
@@ -3587,7 +3609,13 @@ for (const history of [
         },
       });
       if (history === "none") {
+        const repository = await ensurePrivateRepository(f.directory);
         await executor.open(store.getTask(taskId)!);
+        assert.ok(
+          (await localGit(f.directory, taskBranch(taskId)).targetId()).length >
+            0,
+        );
+        assert.equal(repository, join(f.directory, "repository.git"));
         assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
         return;
       }

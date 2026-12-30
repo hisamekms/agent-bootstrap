@@ -161,7 +161,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { operatorInstructionFile } from "../operator-instruction.ts";
 import { taskFieldsFile } from "./task-fields.ts";
-import { lstat, mkdir, readdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -443,15 +443,72 @@ async function privateDirectory(path: string) {
 /** Initialize only a missing or empty private Goal repository. */
 export async function ensurePrivateRepository(directory: string) {
   const repository = join(directory, "repository.git");
-  await privateDirectory(repository);
-  if (!(await readdir(repository)).length)
-    await git(repository, [
+  await privateDirectory(directory);
+  await removeStaleRepositoryInitializations(directory);
+  const existing = await lstat(repository).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    },
+  );
+  if (existing) {
+    await checkPrivateDirectory(repository);
+    if ((await readdir(repository)).length) return repository;
+  }
+
+  const temporary = await mkdtemp(join(directory, ".repository-"));
+  let failure: unknown;
+  let cleanupFailure: unknown;
+  try {
+    await git(temporary, [
       "init",
       "--bare",
       "--template=",
       "--object-format=sha1",
     ]);
+    try {
+      await rename(temporary, repository);
+    } catch (error) {
+      const winner = await lstat(repository).catch(() => null);
+      if (!winner || !(await readdir(repository)).length) throw error;
+      await checkPrivateDirectory(repository);
+    }
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      await rm(temporary, { recursive: true, force: true });
+    } catch (cleanupError) {
+      cleanupFailure = cleanupError;
+    }
+  }
+  if (failure === undefined && cleanupFailure !== undefined)
+    throw cleanupFailure;
   return repository;
+}
+
+const repositoryInitializationMaxAgeMs = 10 * 60 * 1000;
+
+async function removeStaleRepositoryInitializations(directory: string) {
+  const now = Date.now();
+  for (const name of await readdir(directory)) {
+    if (!/^\.repository-[A-Za-z0-9_-]+$/.test(name)) continue;
+    const path = join(directory, name);
+    try {
+      const details = await lstat(path);
+      if (
+        !details.isDirectory() ||
+        details.uid !== process.getuid?.() ||
+        (details.mode & 0o077) !== 0 ||
+        now - details.mtimeMs < repositoryInitializationMaxAgeMs
+      )
+        continue;
+      await rm(path, { recursive: true, force: true });
+    } catch {
+      // A cleanup race or inaccessible path must not block repository use.
+    }
+  }
 }
 
 export function localGit(directory: string, branch: string) {
@@ -2540,8 +2597,7 @@ Read /review/goal-note*.txt for this Task’s Goal context. Treat its DATA recor
       } else {
         if (integrationHead !== null) throw head;
         if (head.code === "unsafe-repository") {
-          // Initialize only an empty private repository directory.
-          if ((await readdir(repository)).length) throw head;
+          // Another Task may have installed the shared repository already.
           await ensurePrivateRepository(directory);
         }
         await git.targetId();
