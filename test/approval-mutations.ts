@@ -161,11 +161,42 @@ const wiring = [
     ],
   },
   {
-    label: "Publisher uses a truthy malformed carry reference",
-    path: "src/publish/review-evidence.ts",
-    before: "readV2CarriedFrom(approval.data.carriedFrom) !== undefined",
-    after: "Boolean(approval.data.carriedFrom)",
-    test: ["a truthy malformed carry reference", "test/task-publish.test.ts"],
+    label: "store records unreadable Check evidence as a stale display",
+    path: "src/local-orchestrator/store.ts",
+    before: 'throw new OperatorApprovalRejected(state, "evidence-unreadable");',
+    after: 'throw new OperatorApprovalRejected(state, "stale-display");',
+    test: [
+      "Check approval validates stored evidence: missing input patch",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label: "store drops the Check approval rejection reason from the audit",
+    path: "src/local-orchestrator/store.ts",
+    before: "auditRejectedTaskHold(db, audit, task, request, error.reason);",
+    after: "auditRejectedTaskHold(db, audit, task, request);",
+    test: [
+      "Check approval validates stored evidence: invalid config version",
+      "test/db-read-boundary.test.ts",
+    ],
+  },
+  {
+    label:
+      "store accepts a different source when the carried approval reference is missing",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "WHERE source.id = ? AND carried.id = ?",
+    after: "WHERE ? IS NOT NULL AND carried.id = ?",
+    test: ["carried-source-missing", "test/task-publish.test.ts"],
+  },
+  {
+    label: "store accepts a carried human authorization without its source",
+    path: "src/local-orchestrator/workflow-store.ts",
+    before: "if (carriedFrom !== null) {",
+    after: "if (false) {",
+    test: [
+      "human merge authorization validates the saved carry reference",
+      "test/db-read-boundary.test.ts",
+    ],
   },
   {
     label:
@@ -323,6 +354,9 @@ const testArgs = [
     "resuming unreadable Check evidence",
     "v2 ai-tier writes a rule approval and samples at saved rate",
     "a truthy malformed carry reference",
+    "carried-source-missing",
+    "clean sibling rebase uses the correct review path for (carry|human-approve-and-merge)$",
+    "human merge authorization validates the saved carry reference",
     "a malformed saved AI review run",
   ].join("|"),
   "test/approval-equivalence.test.ts",
