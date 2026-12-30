@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { investigatorHoldKind } from "../src/generated/domain/Workflow.ts";
 import {
+  investigatorHoldKind,
+  investigatorTargetRecordDecision,
+} from "../src/generated/domain/Workflow.ts";
+import {
+  assertInvestigatorTargetRecords,
   selectInvestigatorTargets,
   type InvestigatorOptions,
 } from "../src/local-orchestrator/investigator-runtime.ts";
@@ -521,6 +525,25 @@ test("investigator routing target selection, rejections and SQL match cbf701d0",
     JSON.stringify(differences.slice(0, 2), null, 2),
   );
 });
+
+const driftedTargetRecordDecision: typeof investigatorTargetRecordDecision =
+  () => "Accept";
+for (const [name, run, replacedTaskDiagnosis, snapshot] of [
+  ["中断記録", null, undefined, { elapsedMs: 0, attempts: [] }],
+  ["置き換え元", undefined, null, { elapsedMs: 0, attempts: [] }],
+  ["回復記録", undefined, undefined, null],
+] as const)
+  test(`investigator routing target guard rejects corrupt ${name} when the model accepts`, () => {
+    assert.equal(
+      driftedTargetRecordDecision("Corrupt", false, false, false, false),
+      "Accept",
+    );
+    assert.throws(
+      () =>
+        assertInvestigatorTargetRecords(run, replacedTaskDiagnosis, snapshot),
+      /保存記録が不正です/,
+    );
+  });
 
 type QueryCall = {
   sql: string;

@@ -714,6 +714,8 @@ export function selectInvestigatorTargets(
         const lastRepair = latestRepair(db, taskId);
         const replacedTaskDiagnosis =
           lastRepair === null ? undefined : diagnosisOrigin(db, state);
+        // ホストが守るのは中断記録・置き換え元・回復記録の 3 条件だけ。
+        // 壊れた保存履歴と修復記録はモデルの判定に頼る。
         const records = investigatorTargetRecordDecision(
           interrupted,
           lastRepair === null,
@@ -739,9 +741,10 @@ export function selectInvestigatorTargets(
           });
           return [];
         }
-        assert(
-          run !== null && replacedTaskDiagnosis !== null && snapshot !== null,
-          "Investigator が対象に選んだ Task の保存記録が不正です",
+        const targetRecords = assertInvestigatorTargetRecords(
+          run,
+          replacedTaskDiagnosis,
+          snapshot,
         );
         const failedRepair =
           lastRepair?.status === "failed" &&
@@ -750,7 +753,7 @@ export function selectInvestigatorTargets(
             : undefined;
         const failedRepairAction = failedRepair?.action;
         const repair =
-          !run && eligible && isRepairableStage(state.stage)
+          !targetRecords.run && eligible && isRepairableStage(state.stage)
             ? (hostCause ??
               (failedRepairAction ? failedRepair?.cause : undefined) ??
               repairClass(
@@ -766,13 +769,13 @@ export function selectInvestigatorTargets(
               checks: held.checks,
               eligible,
               attachment,
-              run,
+              run: targetRecords.run,
               reviewConcern,
               reviewConcernExpired,
               repair,
               failedRepairAction,
               previous,
-              replacedTaskDiagnosis,
+              replacedTaskDiagnosis: targetRecords.replacedTaskDiagnosis,
               mayReplaceTask:
                 state.prNumber === null &&
                 isRepairableStage(state.stage) &&
@@ -780,7 +783,7 @@ export function selectInvestigatorTargets(
                 plannerCreatedTask(db, state.taskId),
               stageRetries: reviewConcern
                 ? 0
-                : snapshot.attempts.filter(
+                : targetRecords.snapshot.attempts.filter(
                     ({ kind, cause }) =>
                       kind === "investigator-stage-retry" &&
                       validInvestigatorCause(cause) &&
@@ -795,6 +798,26 @@ export function selectInvestigatorTargets(
       }),
   );
   return { candidates, rejected, unreadableStages };
+}
+
+export function assertInvestigatorTargetRecords(
+  run: ReturnType<typeof v2InvestigatorRun>,
+  replacedTaskDiagnosis: ReturnType<typeof diagnosisOrigin>,
+  snapshot: ReturnType<typeof investigatorRecoverySnapshot>,
+): {
+  run: Exclude<ReturnType<typeof v2InvestigatorRun>, null>;
+  replacedTaskDiagnosis: Exclude<ReturnType<typeof diagnosisOrigin>, null>;
+  snapshot: NonNullable<ReturnType<typeof investigatorRecoverySnapshot>>;
+} {
+  assert(
+    run !== null && replacedTaskDiagnosis !== null && snapshot !== null,
+    "Investigator が対象に選んだ Task の保存記録が不正です",
+  );
+  return {
+    run,
+    replacedTaskDiagnosis,
+    snapshot,
+  };
 }
 
 export async function tickInvestigator(

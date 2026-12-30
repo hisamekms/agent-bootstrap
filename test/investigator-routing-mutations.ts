@@ -155,6 +155,31 @@ const wiring: Mutation[] = [
     pattern: targetTests,
   },
   {
+    label: "モデルずれ時に中断記録のホストガードを削除する",
+    path: runtime,
+    before: "run !== null && ",
+    after: "",
+    pattern:
+      "^investigator routing target guard rejects corrupt 中断記録 when the model accepts$",
+  },
+  {
+    label: "モデルずれ時に置き換え元のホストガードを削除する",
+    path: runtime,
+    before: "replacedTaskDiagnosis !== null && ",
+    after: "",
+    pattern:
+      "^investigator routing target guard rejects corrupt 置き換え元 when the model accepts$",
+  },
+  {
+    label: "モデルずれ時に回復記録のホストガードを削除する",
+    path: runtime,
+    before:
+      "run !== null && replacedTaskDiagnosis !== null && snapshot !== null,",
+    after: "run !== null && replacedTaskDiagnosis !== null,",
+    pattern:
+      "^investigator routing target guard rejects corrupt 回復記録 when the model accepts$",
+  },
+  {
     label: "診断後の回復記録の拒否を無視する",
     path: runtime,
     before: "if (!snapshot) throw new InvestigatorHoldRejected(true);",
@@ -778,7 +803,7 @@ function run(index?: number) {
       cwd: import.meta.dirname + "/..",
       env: {
         ...process.env,
-        AB_INVESTIGATOR_ROUTING_MUTATION: index?.toString(),
+        AB_ONLY_INVESTIGATOR_MUTATION_INDEX: index?.toString(),
       },
       encoding: "utf8",
       timeout: mutationHarnessTimeoutMs,
@@ -822,9 +847,13 @@ if (import.meta.main) {
   );
   assert.equal(detected, mutations.length);
 } else {
-  const mutation =
-    mutations[Number(process.env.AB_INVESTIGATOR_ROUTING_MUTATION)];
-  assert.ok(mutation);
+  const rawIndex = process.env.AB_ONLY_INVESTIGATOR_MUTATION_INDEX;
+  const index = rawIndex === undefined ? Number.NaN : Number(rawIndex);
+  assert.ok(
+    Number.isInteger(index) && index >= 0 && index < mutations.length,
+    `AB_ONLY_INVESTIGATOR_MUTATION_INDEX must be an integer from 0 to ${mutations.length - 1}; received ${String(rawIndex)}`,
+  );
+  const mutation = mutations[index]!;
   preloadStoreHoldSource(
     "investigator-routing-mutation",
     new RegExp("/" + mutation.path.replace(".", "\\.") + "$"),
