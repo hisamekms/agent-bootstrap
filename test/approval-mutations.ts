@@ -139,13 +139,13 @@ const wiring = [
   {
     label: "store accepts an approval rejected by the model",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: "return rejected === undefined &&\n    base !== undefined &&",
-    after: "return base !== undefined &&",
+    before: "return rejected === undefined &&\n    (base === null",
+    after: "return (base === null",
   },
   {
     label: "store accepts an invalidation as a human approval",
     path: "src/local-orchestrator/workflow-store.ts",
-    before: 'row.kind !== "task.approval-invalidated" &&',
+    before: 'if (row.kind === "task.approval-invalidated") delete data.action;',
     after: "",
   },
   {

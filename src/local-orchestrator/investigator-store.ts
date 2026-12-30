@@ -219,7 +219,8 @@ export function v2InvestigatorRunView(db: Connection, state: ReadV2Task) {
   const row = investigatorRunRow(db, state);
   if (!row) return;
   const saved = storedJsonObject(row.data);
-  return { at: row.at, attachment: saved?.attachment === true };
+  const attachment = saved?.attachment;
+  return { at: row.at, ...(attachment !== undefined && { attachment }) };
 }
 
 export function v2InvestigatorRun(

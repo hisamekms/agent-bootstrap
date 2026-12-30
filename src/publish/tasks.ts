@@ -6,6 +6,7 @@ import {
   type ObservedPrText,
 } from "./observed-pr.ts";
 import { reviewedPrDescription } from "./review-evidence.ts";
+import { storedObject } from "../local-orchestrator/stored-json.ts";
 import { v2GoalDiscardAuthorized } from "../local-orchestrator/goal-discard-store.ts";
 import { goalNoteBoundaryHold } from "../local-orchestrator/goal-planning-store.ts";
 import {
@@ -1972,7 +1973,6 @@ export class TaskPublisher {
   ) {
     const { versions, tier, run } = evaluation;
     const source = v2RebaseApprovalSource(db, state);
-    const approvedReasons = source?.data.humanReasons;
     if (
       source?.kind !== "human" ||
       source.data.patchId !== patchId ||
@@ -1980,10 +1980,10 @@ export class TaskPublisher {
       source.data.reviewRulesVersion !== versions.reviewRulesVersion ||
       !v2ChecksCurrent(db, state, versions) ||
       !run ||
-      reviewReasonList(tier.reasons).includes("diff-unavailable") ||
-      !approvedReasons
+      reviewReasonList(tier.reasons).includes("diff-unavailable")
     )
       return false;
+    const approvedReasons = source.data.humanReasons;
     if (!Array.isArray(tier.reasons))
       throw new TypeError("Invalid saved review tier reasons");
     if (
@@ -2014,7 +2014,11 @@ export class TaskPublisher {
       {
         ...tuple,
         action: "approve",
-        answerer: { ...source.data.answerer, kind: "human", carried: true },
+        answerer: {
+          ...storedObject(source.data.answerer),
+          kind: "human",
+          carried: true,
+        },
         origin: source.data.origin,
         revision: state.revision,
         patchId,
@@ -2974,7 +2978,7 @@ export class TaskPublisher {
             .update(state.taskId + pr.mergeCommit)
             .digest()[0]! /
             256 <
-            rate;
+            Number(rate);
         audit.append("task.auto-merge-sampled", "task", state.taskId, {
           sampled,
           rate,

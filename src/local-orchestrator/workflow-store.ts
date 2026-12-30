@@ -2103,12 +2103,20 @@ export function v2CheckApprovalRequest(
   db: Connection,
   state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
 ): Partial<Record<keyof V2CheckApprovalRequest, unknown>> | null {
-  if (state.holdReason !== "check-approval-required") return null;
-  const request = v2CheckEvidence(db, state, "approval");
+  const request = storedV2CheckApprovalRequest(db, state);
   // Older evidence could contain a patch for only the displayed subset of paths.
   return request?.inputsOmitted
     ? { ...request, inputPatch: null, inputPatchOmitted: true }
     : request;
+}
+
+export function storedV2CheckApprovalRequest(
+  db: Connection,
+  state: Pick<V2Task, "taskId" | "revision" | "holdReason">,
+) {
+  return state.holdReason === "check-approval-required"
+    ? v2CheckEvidence(db, state, "approval")
+    : null;
 }
 
 function modelCheckApprovalAnchor(
@@ -2328,6 +2336,24 @@ type MergeVersions = {
   goalAutoMerge?: { method: unknown; revision: number };
 };
 
+type RecordedReviewDecision = Partial<
+  Record<
+    | keyof ReturnType<typeof v2MergeTuple>
+    | "goalAutoMergeRevision"
+    | "patchId"
+    | "aiReviewRunId"
+    | "humanReasons"
+    | "sampleRate"
+    | "carriedFrom"
+    | "action"
+    | "changed"
+    | "tuple"
+    | "origin"
+    | "answerer",
+    unknown
+  >
+>;
+
 function latestReviewDecisionRow(db: Connection, taskId: string) {
   return db
     .query<{
@@ -2355,60 +2381,11 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
   if (!row) return null;
   const saved = storedJsonObject(row.data);
   // 別主体の判断は承認には使わず、失効の判定に必要な情報だけを残す。
-  const {
-    base,
-    head,
-    checkVersion,
-    reviewRulesVersion,
-    prNumber,
-    journalAttempt,
-    goalAutoMergeRevision,
-    patchId,
-    aiReviewRunId,
-    humanReasons,
-    sampleRate,
-    carriedFrom,
-    action,
-    changed,
-    tuple,
-    origin,
-    answerer: savedAnswerer,
-    ...rest
-  } = row.subjectKind === "task"
-    ? (saved ?? {})
-    : { changed: saved?.changed, tuple: saved?.tuple };
-  const answerer = storedObject(savedAnswerer);
-  const { kind, rule, carried, ...answererDetails } = answerer ?? {};
-  const data = {
-    ...rest,
-    ...(base === null || typeof base === "string" ? { base } : {}),
-    ...(head === null || typeof head === "string" ? { head } : {}),
-    ...(checkVersion === null || typeof checkVersion === "string"
-      ? { checkVersion }
-      : {}),
-    ...(typeof reviewRulesVersion === "string" && { reviewRulesVersion }),
-    ...(prNumber === null || typeof prNumber === "number" ? { prNumber } : {}),
-    ...(typeof journalAttempt === "number" && { journalAttempt }),
-    ...(typeof goalAutoMergeRevision === "number" && { goalAutoMergeRevision }),
-    ...(typeof patchId === "string" && { patchId }),
-    ...(typeof aiReviewRunId === "string" && { aiReviewRunId }),
-    ...(typeof sampleRate === "number" && { sampleRate }),
-    ...(storedStrings(humanReasons) && { humanReasons }),
-    ...(typeof carriedFrom === "string" && { carriedFrom }),
-    ...(row.kind !== "task.approval-invalidated" &&
-      typeof action === "string" && { action }),
-    ...(changed !== undefined && { changed }),
-    ...(tuple !== undefined && { tuple: storedObject(tuple) }),
-    ...(typeof origin === "string" && { origin }),
-    ...(answerer && {
-      answerer: {
-        ...answererDetails,
-        ...(typeof kind === "string" && { kind }),
-        ...(typeof rule === "string" && { rule }),
-        ...(carried === true && { carried: true as const }),
-      },
-    }),
-  };
+  const data: RecordedReviewDecision =
+    row.subjectKind === "task"
+      ? (saved ?? {})
+      : { changed: saved?.changed, tuple: saved?.tuple };
+  if (row.kind === "task.approval-invalidated") delete data.action;
   return {
     id: row.id,
     ready: row.ready,
@@ -2421,7 +2398,7 @@ export function v2LatestReviewDecision(db: Connection, taskId: string) {
 }
 
 function modelMergeTuple(
-  tuple: Partial<ReturnType<typeof v2MergeTuple>>,
+  tuple: Partial<Record<keyof ReturnType<typeof v2MergeTuple>, unknown>>,
 ): MergeApprovalTuple {
   const prNumber = safeTime(tuple.prNumber);
   const journalAttempt = safeTime(tuple.journalAttempt);
@@ -2446,7 +2423,8 @@ export function v2MergeApproval(
   const id = makeMergeApprovalId(approval.id);
   if (!id.ok) return null;
   const { data } = approval;
-  const answerer = approvalText(data.answerer?.kind) ?? "";
+  const savedAnswerer = storedObject(data.answerer);
+  const answerer = approvalText(savedAnswerer?.kind) ?? "";
   const approvedRevision = safeTime(data.goalAutoMergeRevision);
   const goalRevision = safeTime(versions.goalAutoMerge?.revision);
   const rejected = checkBindMergeApprovalMergeApprovalGateRequires(
@@ -2463,7 +2441,7 @@ export function v2MergeApproval(
           ? {
               kind: "Rule",
               answerer,
-              rule: approvalText(data.answerer?.rule) ?? "",
+              rule: approvalText(savedAnswerer?.rule) ?? "",
               approvalId: approval.id,
               aiReviewRunId: approvalText(data.aiReviewRunId) ?? "",
               ...(approvedRevision !== undefined && {
@@ -2497,12 +2475,12 @@ export function v2MergeApproval(
     journalAttempt,
   } = data;
   return rejected === undefined &&
-    base !== undefined &&
-    head !== undefined &&
-    checkVersion !== undefined &&
-    reviewRulesVersion !== undefined &&
-    prNumber !== undefined &&
-    journalAttempt !== undefined
+    (base === null || typeof base === "string") &&
+    (head === null || typeof head === "string") &&
+    (checkVersion === null || typeof checkVersion === "string") &&
+    typeof reviewRulesVersion === "string" &&
+    (prNumber === null || typeof prNumber === "number") &&
+    typeof journalAttempt === "number"
     ? {
         ...approval,
         data: {
@@ -2620,16 +2598,19 @@ export function v2RebaseApprovalSource(db: Connection, state: V2Task) {
     !validMergeApprovalTuple(modelMergeTuple(approval.data))
   )
     return null;
-  if (approval.kind === "rule") return approval;
-  const { action, answerer, origin, humanReasons } = approval.data;
+  if (approval.kind === "rule") return { ...approval, kind: "rule" as const };
+  const { action, origin, humanReasons } = approval.data;
+  const answerer = storedObject(approval.data.answerer);
   return humanReviewApprovalRecorded(
     approvalText(action) ?? "",
     approvalText(answerer?.kind) ?? "",
     approvalText(origin) ?? "",
-  ) &&
-    Array.isArray(humanReasons) &&
-    humanReasons.every((reason) => typeof reason === "string")
-    ? approval
+  ) && storedStrings(humanReasons)
+    ? {
+        ...approval,
+        kind: "human" as const,
+        data: { ...approval.data, humanReasons },
+      }
     : null;
 }
 
@@ -2647,7 +2628,7 @@ export function v2MergeTuple(state: V2Task, reviewRulesVersion: string) {
 export function v2HumanMergeAuthorization(
   db: Connection,
   taskId: string,
-  approval: { id: string; data: Partial<ReturnType<typeof v2MergeTuple>> },
+  approval: { id: string; data: RecordedReviewDecision },
 ) {
   const { data: tuple } = approval;
   const {
@@ -2659,12 +2640,12 @@ export function v2HumanMergeAuthorization(
     reviewRulesVersion,
   } = tuple;
   if (
-    base === undefined ||
-    head === undefined ||
-    prNumber === undefined ||
-    journalAttempt === undefined ||
-    checkVersion === undefined ||
-    reviewRulesVersion === undefined
+    (base !== null && typeof base !== "string") ||
+    (head !== null && typeof head !== "string") ||
+    (prNumber !== null && typeof prNumber !== "number") ||
+    typeof journalAttempt !== "number" ||
+    (checkVersion !== null && typeof checkVersion !== "string") ||
+    typeof reviewRulesVersion !== "string"
   )
     return null;
   const row = db

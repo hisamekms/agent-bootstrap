@@ -5,7 +5,7 @@ import { failureGuide, taskStopHold } from "./operator-attention.ts";
 import { latestRepair, readRepairs } from "./repair-store.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { readStalls } from "./stall-detection.ts";
-import { v2RecoverySnapshot } from "./workflow-store.ts";
+import { storedV2RecoverySnapshot } from "./workflow-store.ts";
 
 const dayMs = 86_400_000;
 const goalLimit = 200;
@@ -17,6 +17,16 @@ const paceLimit = 2_000;
 type Connection = Parameters<
   Parameters<OrchestratorStore["workflowRead"]>[0]
 >[0];
+
+function recoveryAttempts(db: Connection, taskId: string): unknown {
+  try {
+    return storedObject(storedV2RecoverySnapshot(db, taskId))?.attempts;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // A broken Task recovery record cannot supply a retry count for Now.
+    return undefined;
+  }
+}
 
 type TaskRow = {
   id: string;
@@ -210,9 +220,7 @@ function activeGoals(
       const repair = row.stage ? latestRepair(db, row.id) : undefined;
       const human = humanTasks.get(row.id);
       const attempts =
-        row.stage && !human
-          ? v2RecoverySnapshot(db, row.id)?.attempts
-          : undefined;
+        row.stage && !human ? recoveryAttempts(db, row.id) : undefined;
       const entries: unknown[] = Array.isArray(attempts) ? attempts : [];
       const retries = entries.filter((entry) => {
         const attempt = storedObject(entry);

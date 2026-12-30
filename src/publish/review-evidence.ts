@@ -26,8 +26,17 @@ export async function reviewedPrDescription(
 }> {
   const run = approval.data.aiReviewRunId ?? null;
   const carriedReview = approval.kind === "rule" && !!approval.data.carriedFrom;
-  const pass = store.workflowRead((db) =>
-    db
+  const pass = store.workflowRead((db) => {
+    if (
+      run !== null &&
+      typeof run !== "string" &&
+      typeof run !== "number" &&
+      typeof run !== "boolean"
+    )
+      throw new TypeError("Invalid saved AI review run");
+    // SQLite binds a JSON Boolean as an integer.
+    const runBinding = typeof run === "boolean" ? Number(run) : run;
+    return db
       .query<{
         run: string;
         head: string;
@@ -51,13 +60,13 @@ export async function reviewedPrDescription(
       )
       .get(
         state.taskId,
-        run,
+        runBinding,
         Number(carriedReview),
         state.candidateCommit,
         state.baseMainCommit,
         state.journalAttempt,
-      ),
-  );
+      );
+  });
   if (!pass && run)
     return approval.kind === "human"
       ? { digest: undefined, humanApproved: true }

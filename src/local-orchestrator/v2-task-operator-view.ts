@@ -38,7 +38,7 @@ type OperatorViewFacts<Hold extends string> = {
   approval: {
     kind: NonNullable<ReturnType<typeof v2MergeApproval>>["kind"];
     ready: number;
-    data: { carriedFrom?: string };
+    data: { carriedFrom?: unknown };
   } | null;
   authorization: Pick<
     NonNullable<ReturnType<typeof v2MergeAuthorization>>,
@@ -119,7 +119,7 @@ export function buildV2TaskOperatorView<Hold extends string>({
       ? {
           authorized: !!authorization && !remoteEnforcementUnverified,
           ...(approval?.kind === "human" &&
-            approval.data.carriedFrom && {
+            Boolean(approval.data.carriedFrom) && {
               approvalCarriedFrom: approval.data.carriedFrom,
             }),
           ...(authorization && {
@@ -297,7 +297,9 @@ export function buildV2TaskOperatorView<Hold extends string>({
       ...(investigator && {
         investigator: {
           since: investigator.at,
-          attachment: investigator.attachment,
+          ...(investigator.attachment !== undefined && {
+            attachment: investigator.attachment,
+          }),
         },
       }),
       ...(diagnosis && {

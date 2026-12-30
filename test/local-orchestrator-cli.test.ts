@@ -12,6 +12,7 @@ import {
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import { pinnedCheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
 import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
 import {
   canonicalJson,
@@ -21,6 +22,7 @@ import {
   prepareTargetDirectory,
   resolveTarget,
 } from "../src/local-orchestrator/target.ts";
+import { saveV2CheckEvidence } from "../src/local-orchestrator/workflow-store.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -1867,6 +1869,188 @@ test("task-review parser rejects resume", async () => {
   assert.match(result.stderr, /task-review/);
   assert.deepEqual(result.questions, []);
 });
+
+for (const { label, fields, malformedDisplay, omitted } of [
+  { label: "missing base", fields: { base: undefined } },
+  { label: "numeric base", fields: { base: 7 }, omitted: true },
+  { label: "missing head", fields: { head: undefined } },
+  { label: "null head", fields: { head: null }, omitted: true },
+  {
+    label: "missing inputPatch",
+    fields: { inputPatch: undefined },
+    malformedDisplay: true,
+  },
+  {
+    label: "numeric inputPatch",
+    fields: { inputPatch: 7 },
+    malformedDisplay: true,
+  },
+  {
+    label: "numeric inputPatch even when inputs were omitted",
+    fields: { inputPatch: 7, inputsOmitted: 1 },
+    malformedDisplay: true,
+  },
+  {
+    label: "non-string changed input",
+    fields: { inputsChanged: ["docs/guide.md", 7] },
+    malformedDisplay: true,
+  },
+  { label: "valid evidence", fields: {} },
+]) {
+  test(`CLI confirms and audits Check hold actions with ${label}`, async () => {
+    using f = orchestratorFixture("lo-cli-check-approval-");
+    const { store, root } = f;
+    const target = cliTarget(root);
+    const env = configEnv(root);
+    const { directory } = await resolveTarget(target, root, env);
+    await prepareTargetDirectory(root, directory, env);
+    const gitDir = join(directory, "repository.git");
+    fixtureGit(
+      root,
+      "init",
+      "--bare",
+      "--template=",
+      "--object-format=sha1",
+      gitDir,
+    );
+    const tree = fixtureGit(gitDir, "mktree");
+    const commit = fixtureGit(
+      gitDir,
+      "commit-tree",
+      tree,
+      "-m",
+      "check fixture",
+    );
+    const configVersion = pinnedCheckConfiguration(
+      { gitDir, readLocal: () => ({}) },
+      commit,
+    ).configVersion;
+    store.configureNextTaskSource({ next: goalAcceptanceTask });
+    store.configureWorkflow("v2");
+    const brokenAnchor = "base" in fields || "head" in fields;
+
+    // main confirms all five operations. Invalid anchors prevent Check decisions.
+    // main と違う。決定 2026-12-23 による。壊れた差分は承認時に監査して拒否する。
+    for (const [action, code, rejected] of [
+      ["withdraw", 0, false],
+      ["resume", 0, false],
+      [
+        "approve-checks",
+        brokenAnchor || malformedDisplay ? 1 : 0,
+        Boolean(brokenAnchor || malformedDisplay),
+      ],
+      ["reject-checks", brokenAnchor ? 1 : 0, false],
+      ["approve", 1, Boolean(malformedDisplay)],
+    ] as const) {
+      const proposal = store.proposeGoal(
+        { ...goal, title: `Check hold for ${action}` },
+        { kind: "operator" },
+      );
+      const { goalId } = store.decide(proposal.id, {
+        decision: "approve",
+        answerer: { kind: "human" },
+        digest: proposal.digest,
+      });
+      assert.ok(goalId);
+      const { id, ref } = store.listTasks(goalId)[0]!;
+      const held = store.transitionV2Task(id, store.v2Task(id)!.revision, {
+        stage: "check",
+        reason: "check-approval-required",
+        holdReason: "check-approval-required",
+        baseMainCommit: commit,
+        candidateCommit: commit,
+      })!;
+      store.workflowWrite((db) => {
+        const evidence = Object.assign(
+          {
+            base: commit,
+            head: commit,
+            configVersion,
+            checkDefinitionVersion: "d".repeat(64),
+            reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
+            inputPatchOmitted: omitted ?? false,
+            definitionDiffOmitted: omitted ?? false,
+            inputPatch: null,
+            inputsChanged: ["docs/guide.md"],
+          },
+          fields,
+        );
+        saveV2CheckEvidence(
+          db,
+          id,
+          held.revision,
+          "approval",
+          Object.fromEntries(
+            Object.entries(evidence).filter(([, value]) => value !== undefined),
+          ),
+        );
+      });
+      const previous = new Set(
+        store.listEvents({ subjectId: id, limit: 30 }).map(({ id }) => id),
+      );
+      const phrase = `task-${action} ${ref} ${held.revision}`;
+      const args =
+        action === "resume"
+          ? ["task-resume", ref]
+          : ["task-review", ref, action];
+      const result = await cli(f, args, {
+        target,
+        isTTY: true,
+        answer: () => phrase,
+      });
+      assert.equal(result.code, code, `${action}: ${result.stderr}`);
+      assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
+      if (code) assert.match(result.stderr, /invalid-transition/);
+      if (omitted) {
+        assert.match(
+          result.stdout,
+          /grading input diff exceeds the display limit/,
+        );
+        assert.match(
+          result.stdout,
+          /Check definition diff exceeds the display limit/,
+        );
+        assert.doesNotMatch(result.stdout, /git diff /);
+      }
+      const audit = store
+        .listEvents({ subjectId: id, limit: 30 })
+        .filter(
+          ({ id, kind }) =>
+            !previous.has(id) &&
+            [
+              "task.operator-action",
+              "task.stage-changed",
+              "task.hold-command-rejected",
+            ].includes(kind),
+        )
+        .reverse();
+      assert.deepEqual(
+        audit.map(({ kind }) => kind),
+        code === 0
+          ? ["task.operator-action", "task.stage-changed"]
+          : rejected
+            ? ["task.hold-command-rejected"]
+            : [],
+        action,
+      );
+      if (code === 0) {
+        assert.partialDeepStrictEqual(audit[0]?.data, {
+          action,
+          origin: "cli",
+          revision: held.revision,
+        });
+        assert.partialDeepStrictEqual(audit[1]?.data, {
+          revision: held.revision + 1,
+        });
+      } else if (rejected) {
+        assert.partialDeepStrictEqual(audit[0]?.data, {
+          revision: held.revision,
+          request: { actor: "operator", origin: "cli", route: action },
+        });
+      }
+    }
+  });
+}
 
 test("Task merge authorization requires a terminal", async () => {
   using fixture = orchestratorFixture("lo-cli-task-merge-");

@@ -596,6 +596,7 @@ for (const [action, hold, roundTrips, auditFails = false] of [
             .configVersion,
           checkDefinitionVersion: "d".repeat(64),
           reviewRuleVersion: store.v2ReviewRulesVersion(state.goalId),
+          inputPatch: null,
         }),
       );
       const after = journal(store, state)[0]!.id;

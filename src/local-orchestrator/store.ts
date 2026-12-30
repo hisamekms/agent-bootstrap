@@ -222,6 +222,7 @@ import {
   v2CollisionRebuildPending,
   v2CheckGateEvidence,
   v2CheckApprovalRequest,
+  storedV2CheckApprovalRequest,
   type V2Task,
   v2HeldMerge,
   v2LegacyVerificationReviewRules,
@@ -248,6 +249,7 @@ import {
   v2CheckFeedback,
   MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
+import { storedObject, storedStrings } from "./stored-json.ts";
 import {
   isRecoverableHold,
   REVIEW_CONCERN_RECOVERY_MS,
@@ -3767,11 +3769,12 @@ export class OrchestratorStore {
       changed.some((field) => typeof field !== "string")
     )
       return true;
+    const tuple = storedObject(latest?.tuple);
     return (
       changed.includes("goalAutoMergeRevision") &&
-      latest?.tuple?.journalAttempt === state.journalAttempt &&
-      latest?.tuple?.head === state.candidateCommit &&
-      latest?.tuple?.base === state.baseMainCommit
+      tuple?.journalAttempt === state.journalAttempt &&
+      tuple?.head === state.candidateCommit &&
+      tuple?.base === state.baseMainCommit
     );
   }
 
@@ -3923,10 +3926,12 @@ export class OrchestratorStore {
     const source = v2RebaseApprovalSource(db, state);
     if (source?.kind !== "rule") return null;
     const { data } = source;
+    const answerer = storedObject(data.answerer);
+    const aiReviewRunId = approvalText(data.aiReviewRunId);
     return carriesRuleMergeApproval(
-      approvalText(data.answerer?.kind) ?? "",
-      approvalText(data.answerer?.rule) ?? "",
-      Boolean(approvalText(data.aiReviewRunId)),
+      approvalText(answerer?.kind) ?? "",
+      approvalText(answerer?.rule) ?? "",
+      Boolean(aiReviewRunId),
       approvalText(data.patchId),
       state.patchId ?? undefined,
       approvalText(data.checkVersion),
@@ -3940,8 +3945,8 @@ export class OrchestratorStore {
       Boolean(versions.pinnedChecks),
       versions.humanPathPolicyUnavailable,
       v2ChecksCurrent(db, state, versions),
-    )
-      ? source
+    ) && aiReviewRunId !== undefined
+      ? { ...source, data: { ...data, aiReviewRunId } }
       : null;
   }
 
@@ -4870,9 +4875,20 @@ ${text}`,
         v2UnresolvedMergeIntents(db, state.taskId).length > 0;
       const decidingChecks =
         action === "approve-checks" || action === "reject-checks";
-      const checkApproval = decidingChecks
-        ? v2CheckApprovalRequest(db, state)
-        : null;
+      const approving = action === "approve-checks" || action === "approve";
+      const checkApproval =
+        decidingChecks || approving
+          ? storedV2CheckApprovalRequest(db, state)
+          : null;
+      if (
+        approving &&
+        checkApproval &&
+        ((checkApproval.inputPatch !== null &&
+          typeof checkApproval.inputPatch !== "string") ||
+          (checkApproval.inputsChanged !== undefined &&
+            !storedStrings(checkApproval.inputsChanged)))
+      )
+        throw new OperatorApprovalRejected(state);
       const checkBinding = parseCheckApprovalBinding(checkApproval);
       const checkConfiguration = this.#v2CheckConfiguration;
       const checkRequestMatches = v2TaskCheckRequestMatches(
@@ -4972,7 +4988,9 @@ ${text}`,
               reviewRuleVersion: checkApproval.reviewRuleVersion,
             },
             ...(action === "approve-checks" &&
-              Boolean(checkApproval.inputPatchOmitted) && {
+              Boolean(
+                checkApproval.inputPatchOmitted || checkApproval.inputsOmitted,
+              ) && {
                 inputPatchDisplayed: false,
               }),
             ...(action === "approve-checks" &&

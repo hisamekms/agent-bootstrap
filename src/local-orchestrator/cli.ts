@@ -733,17 +733,24 @@ async function execute(
               `Grading input diff\n${inputPatch.split("\n").map(escapeTerminalControls).join("\n")}\n`,
             );
         }
-        const { base, head, inputsChanged } = checkApproval;
-        if (typeof base !== "string" || typeof head !== "string")
-          return refuse(io, "invalid-transition");
-        if (checkApproval.inputPatchOmitted)
-          io.stdout.write(
-            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(base, head, !checkApproval.inputsOmitted && storedStrings(inputsChanged) ? inputsChanged : []))}`,
-          );
-        if (checkApproval.definitionDiffOmitted)
-          io.stdout.write(
-            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(base, head, [CHECK_DEFINITION_FILE]))}`,
-          );
+        if (
+          checkApproval.inputPatchOmitted ||
+          checkApproval.definitionDiffOmitted
+        ) {
+          const { base, head, inputsChanged } = checkApproval;
+          const hint = (paths: readonly string[]) =>
+            typeof base === "string" && typeof head === "string"
+              ? diffHint(gitDiffCommand(base, head, paths))
+              : "";
+          if (checkApproval.inputPatchOmitted)
+            io.stdout.write(
+              `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${hint(!checkApproval.inputsOmitted && storedStrings(inputsChanged) ? inputsChanged : [])}`,
+            );
+          if (checkApproval.definitionDiffOmitted)
+            io.stdout.write(
+              `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${hint([CHECK_DEFINITION_FILE])}`,
+            );
+        }
       } else {
         await writeCheckedJson({
           action,

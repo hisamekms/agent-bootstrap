@@ -70,6 +70,7 @@ import {
 } from "../src/local-orchestrator/repair-store.ts";
 import {
   operatorNow,
+  operatorTask,
   projectOperatorInbox,
   readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
@@ -14746,6 +14747,53 @@ test("Investigator rejects an unknown stored stage and repairs another Task in t
       request: { actor: "host", route: "stage-record" },
     },
   ]);
+});
+
+test("Investigator hands a Task with a missing previous decision to the operator and diagnoses its sibling", async () => {
+  const investigated: string[] = [];
+  using f = fixture({
+    goalConcurrency: 2,
+    investigator: {
+      async investigate({ taskId }) {
+        investigated.push(taskId);
+        return diagnose("retry-stage", "infrastructure");
+      },
+    },
+  });
+  const sibling = secondInvestigatorTask(f);
+  const prior = holdForDiagnosis(f, "host-error");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.investigator-finished", "task", f.taskId, {
+      revision: prior.revision,
+      executionId: null,
+      cause: {
+        stage: prior.stage,
+        target: "host-error",
+        evidence: "e".repeat(64),
+      },
+    }),
+  );
+  const held = holdForDiagnosis(f, "host-error");
+  holdForDiagnosis(f, "host-error", sibling);
+
+  // main と違う。決定 2026-12-23 による。
+  assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.diagnosis, {});
+  assert.deepEqual(operatorTask(f.store, f.taskId)?.workflow?.diagnosis, {});
+  assert.equal(await f.conductor().tick(), true);
+  assert.deepEqual(investigated, [sibling]);
+  assert.equal(routing(f, sibling)?.action, "retry-stage");
+  assert.equal(f.store.v2Task(sibling)?.holdReason, null);
+  assert.equal(f.store.v2Task(f.taskId)?.holdReason, "host-error");
+  assert.equal(f.store.v2HoldOwnedByAi(f.taskId), false);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.hold-command-rejected"),
+    [
+      {
+        revision: held.revision,
+        request: { actor: "host", route: "investigator-routing" },
+      },
+    ],
+  );
 });
 
 test("Investigator commits a later Task's limit hand-off while all VM slots are busy", async () => {

@@ -9,6 +9,7 @@ import {
   scopeRoute,
   v2Diagnosis,
   v2InvestigatorRun,
+  v2InvestigatorRunView,
 } from "../src/local-orchestrator/investigator-store.ts";
 import {
   operatorGoal,
@@ -26,10 +27,12 @@ import {
   transitionV2Task,
   v2CheckApprovalRequest,
   v2ChecksCurrent,
+  v2LatestReviewDecision,
   v2MergeApproval,
   v2MergeAuthorization,
   v2MergeTuple,
   v2RecoveryWait,
+  v2RebaseApprovalSource,
   v2ReviewTierEvidence,
   v2RecoverySnapshot,
   v2UnresolvedMergeIntents,
@@ -38,6 +41,7 @@ import {
   corruptGoalStatus,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
+import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 2, maxTokens: 500 };
 const base = "a".repeat(40);
@@ -191,6 +195,7 @@ for (const [attempts, count] of [
       attempts: count,
       elapsedMs: 0,
     });
+    // main と違う。決定 2026-12-23 による。
     const now = operatorNow({ store, target: "fixture" });
     assert.deepEqual(
       now.goals.entries.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
@@ -255,15 +260,96 @@ test("Now counts a retry with a saved stage and incomplete cause metadata", () =
   );
 });
 
-for (const data of ["null", "{}"]) {
+for (const data of ["null", "{}", "{"]) {
   test(`missing recovery counts still reject the Task read for ${data}`, () => {
     using f = fixtureWithTasks();
-    f.store.workflowWrite((db) =>
-      db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(f.taskId, data),
-    );
+    f.store.workflowWrite((db) => {
+      db.exec("PRAGMA ignore_check_constraints = ON");
+      try {
+        db.query("INSERT INTO v2_recovery VALUES (?, ?)").run(f.taskId, data);
+      } finally {
+        db.exec("PRAGMA ignore_check_constraints = OFF");
+      }
+    });
     assert.throws(() => f.store.v2TaskOperatorView(f.taskId), {
       code: "read-failed",
     });
+    // main と違う。決定 2026-12-23 による。
+    assert.doesNotThrow(() => {
+      const now = operatorNow({ store: f.store, target: "fixture" });
+      assert.deepEqual(
+        now.goals.entries.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
+        [f.taskId, f.siblingId],
+      );
+    });
+  });
+}
+
+test("an unknown unheld stage shows as the operator's turn", () => {
+  using f = fixtureWithTasks();
+  f.store.workflowWrite((db) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE task_stages SET stage = 'future-stage', revision = revision + 1 WHERE task_id = ?",
+      ).run(f.taskId);
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  const task = operatorTask(f.store, f.taskId);
+  assert.ok(task);
+  assert.equal(task.workflow?.stage, "future-stage");
+  assert.equal(task.workflow?.holdReason, null);
+  assert.equal(f.store.knownV2Task(f.taskId), null);
+  // main と違う。決定 2026-12-23 による。
+  assert.equal(
+    taskWorkState(task, {
+      needsDecision: false,
+      blocked: false,
+      running: false,
+    }),
+    "yours",
+  );
+});
+
+for (const [fields, waitingFor, nextAutomatic] of [
+  [{}, "investigator", "investigator-result"],
+  [{ attachment: null }, "investigator", "investigator-result"],
+  [{ attachment: 0 }, "investigator", "investigator-result"],
+  [{ attachment: false }, "investigator", "investigator-result"],
+  [{ attachment: "false" }, "host-error", null],
+  [{ attachment: 7 }, "host-error", null],
+  [{ attachment: true }, "host-error", null],
+] as const) {
+  test(`Investigator run displays saved fields ${JSON.stringify(fields)}`, () => {
+    using f = fixtureWithTasks();
+    const { store, taskId } = f;
+    const state = store.transitionV2Task(
+      taskId,
+      store.knownV2Task(taskId)!.revision,
+      {
+        stage: "implement",
+        baseMainCommit: base,
+        holdReason: "host-error",
+        reason: "host-error",
+      },
+    );
+    assert.ok(state);
+    const at = store.workflowWrite((db, audit) => {
+      audit.append("task.investigator-started", "task", taskId, {
+        revision: state.revision,
+        ...fields,
+      });
+      assert.deepEqual(v2InvestigatorRunView(db, state), {
+        at: audit.at,
+        ...fields,
+      });
+      return audit.at;
+    });
+    const view = store.v2TaskOperatorView(taskId);
+    assert.deepEqual(view?.investigator, { since: at, ...fields });
+    assert.partialDeepStrictEqual(view?.wait, { waitingFor, nextAutomatic });
   });
 }
 
@@ -430,6 +516,85 @@ test("Review tier evidence preserves the fields of a malformed saved event", () 
   });
 });
 
+test("the latest review decision keeps malformed ancillary fields for display and history", () => {
+  using f = fixtureWithTasks();
+  const { store, taskId } = f;
+  const checkVersion = "c".repeat(64);
+  store.configureV2MergeVersions(
+    () => ({ checkVersion }),
+    () => undefined,
+  );
+  const state = store.transitionV2Task(
+    taskId,
+    store.knownV2Task(taskId)!.revision,
+    {
+      stage: "merge-queue",
+      reason: "fixture",
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: "d".repeat(64),
+      checkDigest: checkVersion,
+      prNumber: 4,
+    },
+  );
+  assert.ok(state);
+  const versions = store.v2MergeVersions(state);
+  const approval = {
+    ...v2MergeTuple(state, versions.reviewRulesVersion),
+    action: "approve",
+    origin: "operator-ui",
+    answerer: { kind: "human", rule: 7, carried: "saved" },
+    carriedFrom: 7,
+    aiReviewRunId: 11,
+    patchId: false,
+    humanReasons: ["protected-path", 17],
+    sampleRate: "1",
+    goalAutoMergeRevision: "3",
+    tuple: "old-tuple",
+  };
+  store.workflowWrite((db, audit) => {
+    const approvalId = audit.append(
+      "task.operator-action",
+      "task",
+      taskId,
+      approval,
+    );
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, approval);
+    assert.equal(v2MergeApproval(db, state, versions)?.id, approvalId);
+    audit.append("task.base-updated", "task", taskId, {
+      base,
+      head,
+      journalAttempt: state.journalAttempt,
+      carryApprovalId: approvalId,
+    });
+    // Malformed reasons cannot authorize carrying the human decision forward.
+    assert.equal(v2RebaseApprovalSource(db, state), null);
+  });
+  assert.equal(store.v2TaskOperatorView(taskId)?.merge?.approvalCarriedFrom, 7);
+  assert.equal(
+    operatorTask(store, taskId)?.workflow?.merge?.approvalCarriedFrom,
+    7,
+  );
+
+  store.workflowWrite((db, audit) => {
+    const invalidOrigin = { ...approval, origin: 3 };
+    audit.append("task.operator-action", "task", taskId, invalidOrigin);
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, invalidOrigin);
+    assert.equal(v2MergeApproval(db, state, versions), null);
+
+    const invalidated = {
+      changed: ["goalAutoMergeRevision"],
+      tuple: ["legacy"],
+    };
+    audit.append("task.approval-invalidated", "task", taskId, {
+      ...invalidated,
+      action: "approve",
+    });
+    assert.deepEqual(v2LatestReviewDecision(db, taskId)?.data, invalidated);
+    assert.equal(v2MergeApproval(db, state, versions), null);
+  });
+});
+
 test("a recorded recovery wait keeps a code outside the recoverable list", () => {
   using f = fixtureWithTasks();
   const { store, taskId } = f;
@@ -518,22 +683,22 @@ test("diagnosis and scope history keeps unknown decisions and malformed fields",
   });
 });
 
-for (const [label, extras, configuredVersion] of [
-  ["binding only", {}, false],
-  ["invalid config version", { configVersion: 7 }, false],
-  [
-    "malformed optional fields",
-    { inputsChanged: "not-an-array", revision: "old" },
-    true,
-  ],
+for (const [label, extras, configuredVersion, accepted] of [
+  ["binding without configuration", {}, false, false],
+  ["invalid config version", { configVersion: 7 }, false, false],
+  ["malformed optional revision", { revision: "old" }, true, true],
+  // main と違う。決定 2026-12-23 による。変更された入力の記録が壊れていれば承認しない。
+  ["non-array changed inputs", { inputsChanged: "not-an-array" }, true, false],
   [
     "old definition diff",
     { definitionDiff: { before: { v: 99, gates: "historical" }, after: null } },
+    true,
     true,
   ],
   [
     "unknown rebase reason",
     { rebaseComparison: { reason: "future-reason" } },
+    true,
     true,
   ],
 ] as const) {
@@ -550,6 +715,7 @@ for (const [label, extras, configuredVersion] of [
       head: commit,
       checkDefinitionVersion: "d".repeat(64),
       reviewRuleVersion: store.v2ReviewRulesVersion(goalId),
+      inputPatch: null,
       ...(configuredVersion && {
         configVersion: pinnedCheckConfiguration(configuration, commit)
           .configVersion,
@@ -577,7 +743,7 @@ for (const [label, extras, configuredVersion] of [
         "approve-checks",
         "cli",
       );
-    if (configuredVersion) assert.equal(approve()?.holdReason, null);
+    if (accepted) assert.equal(approve()?.holdReason, null);
     else assert.throws(approve, { code: "invalid-transition" });
   });
 }
