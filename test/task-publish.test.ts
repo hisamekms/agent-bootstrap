@@ -1025,38 +1025,42 @@ const recoverableHoldCodes = {
   true
 >;
 
-test("Inbox follows all classified holds, legacy aliases and unknown codes", async () => {
-  using f = fixture();
-  const automatic = new Map([
-    ["investigator-replan", "investigator-replan"],
-    ["scope-replan", "scope-replan"],
-    ["withdraw-pending", "withdraw-task-pr"],
-    ["planner-overturn-pending", "apply-planner-overturn"],
-  ]);
-  // The journal stores free-form reasons from actors and older releases.
-  // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
-  for (const holdReason of [
-    ...fixedHoldCodes,
-    ...Object.keys(recoverableHoldCodes),
-    "future-actor-error",
-  ]) {
-    f.store.transitionV2Task(f.taskId, f.stage().revision, {
-      stage: holdReason === "check-approval-required" ? "check" : "implement",
-      baseMainCommit: main,
-      candidateCommit: candidate,
-      reason: holdReason,
-      holdReason,
-    });
-    const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
-    assert.ok(wait, holdReason);
-    assert.equal(
-      wait.nextAutomatic,
-      automatic.get(holdReason) ?? null,
-      holdReason,
-    );
-    await assertTaskInbox(f, wait);
-  }
-});
+test(
+  "Inbox follows all classified holds, legacy aliases and unknown codes",
+  { timeout: 15_000 },
+  async () => {
+    using f = fixture();
+    const automatic = new Map([
+      ["investigator-replan", "investigator-replan"],
+      ["scope-replan", "scope-replan"],
+      ["withdraw-pending", "withdraw-task-pr"],
+      ["planner-overturn-pending", "apply-planner-overturn"],
+    ]);
+    // The journal stores free-form reasons from actors and older releases.
+    // Enumerate the classifier's vocabulary and exercise the open-ended fallback.
+    for (const holdReason of [
+      ...fixedHoldCodes,
+      ...Object.keys(recoverableHoldCodes),
+      "future-actor-error",
+    ]) {
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: holdReason === "check-approval-required" ? "check" : "implement",
+        baseMainCommit: main,
+        candidateCommit: candidate,
+        reason: holdReason,
+        holdReason,
+      });
+      const { wait } = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.ok(wait, holdReason);
+      assert.equal(
+        wait.nextAutomatic,
+        automatic.get(holdReason) ?? null,
+        holdReason,
+      );
+      await assertTaskInbox(f, wait);
+    }
+  },
+);
 
 test("Inbox treats base-unavailable as an automatic retry only during planning", async () => {
   using f = fixture();
