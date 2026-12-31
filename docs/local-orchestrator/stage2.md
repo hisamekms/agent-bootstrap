@@ -50,6 +50,16 @@ integration journal lives under `integrations/<taskId>/`. Each operator
 retry uses a fresh journal in `integrations/<taskId>/retry-<number>/`.
 Host staging lives under `worktrees/` alongside the database.
 
+Repository initialization cleanup removes only old directories that still
+have the private mode and owner expected for an initializer. A race can leave
+a directory that Git recreated with mode `0755`, either at
+`.repository-XXXXXX` or, if a concurrent cleanup had already moved it, at
+`.repository-XXXXXX.removing-YYYYYY`. Cleanup deliberately
+does not claim or remove those directories because their ownership cannot be
+established. They are inert leftovers: they are not `repository.git`, are not
+used by Git integration, and do not block creation of a fresh private staging
+directory. They can be removed manually by the operator after inspection.
+
 The Executor uses the existing Worker plan in tree mode. The Task title,
 description, acceptance criteria, Task paths and Goal paths travel as the
 read-only file `/review/task-fields.txt`, never as a host argument. The
