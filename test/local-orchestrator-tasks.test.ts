@@ -294,6 +294,8 @@ test("private repository cleanup claims only old owned private directories", asy
   const file = join(temp.path, ".repository-Fi12Le");
   const similar = [
     ".repository-not-six",
+    ".repository-Ab_1-d",
+    ".repository-Ab.1cd",
     ".repository-Ab123Cd",
     ".repository-Ab1Cd",
     ".repository-Zx98Qw.removing-A1b2C",
@@ -420,13 +422,18 @@ for (const mode of [0o755, 0o700]) {
     const originalExecFile = childProcess.execFile;
     const execFileSpy = spyOnRepositoryCall(childProcess, "execFile");
     let replaced: string | undefined;
+    let replacements = 0;
     execFileSpy.mockImplementation(((
       file: string,
       args: string[],
       options: { cwd: string },
       callback: (error: Error | null, stdout: string, stderr: string) => void,
     ) => {
-      if (args[0] !== "init" || dirname(options.cwd) !== root.path)
+      if (
+        args[0] !== "init" ||
+        dirname(options.cwd) !== root.path ||
+        replacements++ > 0
+      )
         return originalExecFile(file, args, options, callback);
       replaced = options.cwd;
       renameSync(replaced, `${replaced}.removing-Git123`);
@@ -442,9 +449,8 @@ for (const mode of [0o755, 0o700]) {
         (error: unknown) => error,
       );
       assert.ok(replaced);
-      assert.equal(existsSync(repository), false);
-      assert.ok(outcome instanceof Error);
-      assert.equal(outcome.message, "repository-staging-lost");
+      assert.equal(outcome, repository);
+      assert.equal(lstatSync(repository).mode & 0o777, 0o700);
       assert.deepEqual((await fs.readdir(replaced)).sort(), [
         "HEAD",
         "objects",
@@ -453,8 +459,6 @@ for (const mode of [0o755, 0o700]) {
       execFileSpy.mockRestore();
     }
 
-    assert.equal(await ensurePrivateRepository(root.path), repository);
-    assert.equal(lstatSync(repository).mode & 0o777, 0o700);
     for (const name of ["HEAD", "config", "objects", "refs"])
       assert.ok(existsSync(join(repository, name)), name);
     assert.ok((await localGit(root.path, "test").targetId()).length > 0);
@@ -462,7 +466,7 @@ for (const mode of [0o755, 0o700]) {
 }
 
 for (const emptyRepository of [false, true]) {
-  test(`lost staging reports a classified error when the shared repository is ${emptyRepository ? "empty" : "missing"}`, async () => {
+  test(`lost staging retries once and reports a classified error when the shared repository is ${emptyRepository ? "empty" : "missing"}`, async () => {
     using root = mkdtempDisposableSync(
       join(realpathSync(tmpdir()), "lo-repo-lost-staging-"),
     );
@@ -470,15 +474,19 @@ for (const emptyRepository of [false, true]) {
     if (emptyRepository) mkdirSync(repository, { mode: 0o700 });
     const rename = fs.rename;
     const renameSpy = spyOnRepositoryCall(fs, "rename");
+    let losses = 0;
     renameSpy.mockImplementation(async (source, destination) => {
-      if (destination === repository)
-        await rename(source, join(root.path, "claimed-staging"));
+      if (destination === repository && losses < 2) {
+        losses += 1;
+        await rename(source, join(root.path, `claimed-staging-${losses}`));
+      }
       return rename(source, destination);
     });
     try {
       await assert.rejects(ensurePrivateRepository(root.path), {
         message: "repository-staging-lost",
       });
+      assert.equal(losses, 2);
       if (emptyRepository) assert.deepEqual(await fs.readdir(repository), []);
       else assert.equal(existsSync(repository), false);
     } finally {
@@ -486,6 +494,46 @@ for (const emptyRepository of [false, true]) {
     }
   });
 }
+
+test("lost staging uses a repository published before its one retry", async () => {
+  using root = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-repo-race-published-"),
+  );
+  const repository = join(root.path, "repository.git");
+  const rename = fs.rename;
+  const originalLstat = fs.lstat;
+  const renameSpy = spyOnRepositoryCall(fs, "rename");
+  const lstatSpy = spyOnRepositoryCall(fs, "lstat");
+  let lostStaging: string | undefined;
+  let publicationAttempts = 0;
+  renameSpy.mockImplementation(async (source, destination) => {
+    if (destination === repository) publicationAttempts += 1;
+    if (destination === repository && !lostStaging) {
+      lostStaging = String(source);
+      await rename(source, join(root.path, "claimed-staging"));
+    }
+    return rename(source, destination);
+  });
+  lstatSpy.mockImplementation((async (path, options) => {
+    if (String(path) === lostStaging && !existsSync(repository)) {
+      mkdirSync(repository, { mode: 0o700 });
+      writeFileSync(join(repository, "HEAD"), "ref: refs/heads/main\n");
+    }
+    return originalLstat(path, options as never);
+  }) as typeof fs.lstat);
+  try {
+    assert.equal(await ensurePrivateRepository(root.path), repository);
+    assert.ok(lostStaging);
+    assert.equal(publicationAttempts, 1);
+    assert.equal(
+      await fs.readFile(join(repository, "HEAD"), "utf8"),
+      "ref: refs/heads/main\n",
+    );
+  } finally {
+    lstatSpy.mockRestore();
+    renameSpy.mockRestore();
+  }
+});
 
 test("stale cleanup atomically claims a paused initializer and its owner uses the published repository", async () => {
   using root = mkdtempDisposableSync(

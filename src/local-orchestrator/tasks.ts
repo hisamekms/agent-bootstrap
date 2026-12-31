@@ -477,6 +477,19 @@ function isOwnedRepositoryDirectory(details: BigIntStats) {
 
 /** Initialize only a missing or empty private Goal repository. */
 export async function ensurePrivateRepository(directory: string) {
+  try {
+    return await initializePrivateRepository(directory);
+  } catch (error) {
+    if (!(error instanceof RepositoryStagingLostError)) throw error;
+    const repository = join(directory, "repository.git");
+    if (await hasPrivateRepository(repository)) return repository;
+    // A stale cleanup may have claimed this initializer's directory. Give it
+    // one fresh staging directory, while keeping repeated loss classified.
+    return await initializePrivateRepository(directory);
+  }
+}
+
+async function initializePrivateRepository(directory: string) {
   const repository = join(directory, "repository.git");
   await privateDirectory(directory);
   await removeStaleRepositoryInitializations(directory);
