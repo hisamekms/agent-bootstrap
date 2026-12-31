@@ -3912,6 +3912,39 @@ test("a Task setup fallback reports base-unavailable before launching an Executo
   assert.deepEqual(store.getHostApiStatus().recentExecutions, []);
 });
 
+test("a Task with lost repository staging reports the existing host-error code", async () => {
+  using state = orchestratorFixture("lo-task-staging-lost-");
+  const { root, store } = state;
+  const directory = join(root, "runtime");
+  const id = task(store, goal(store));
+  const { executor } = fixture();
+  const rename = fs.rename;
+  const renameSpy = spyOnRepositoryCall(fs, "rename");
+  renameSpy.mockImplementation(async (source, destination) => {
+    if (destination === join(directory, "repository.git"))
+      await rename(source, join(directory, "claimed-staging"));
+    return rename(source, destination);
+  });
+  try {
+    await runTask(
+      store,
+      {
+        ...executor,
+        async open(task) {
+          await ensurePrivateRepository(directory);
+          return executor.open(task);
+        },
+      },
+      id,
+    );
+    assert.equal(store.getTask(id)?.status, "failed");
+    assert.equal(operatorTask(store, id)?.failure?.code, "host-error");
+    assert.deepEqual(store.getHostApiStatus().recentExecutions, []);
+  } finally {
+    renameSpy.mockRestore();
+  }
+});
+
 for (const injected of [false, true])
   gitTest(
     `the first Task of an unpinned dependent Goal imports ${injected ? "the freshly checked live base" : "local main in standalone mode"}`,

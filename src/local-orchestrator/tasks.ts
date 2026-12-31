@@ -487,7 +487,7 @@ export async function ensurePrivateRepository(directory: string) {
   const staging = await mkdtemp(join(directory, ".repository-"));
   const original = await repositoryDirectoryStat(staging);
   if (!original || !isOwnedRepositoryDirectory(original))
-    throw new TaskError("repository-staging-lost");
+    throw new RepositoryStagingLostError();
   let published = false;
   try {
     const initializationFailure = await checkPrivateDirectory(staging)
@@ -500,14 +500,14 @@ export async function ensurePrivateRepository(directory: string) {
       );
     // Cleanup may have moved staging while Git was writing to its absolute path.
     await checkPrivateDirectory(staging).catch(() => {
-      throw new TaskError("repository-staging-lost");
+      throw new RepositoryStagingLostError();
     });
     const current = await repositoryDirectoryStat(staging);
     if (
       !sameRepositoryDirectory(current, original) ||
       !isOwnedRepositoryDirectory(current)
     )
-      throw new TaskError("repository-staging-lost");
+      throw new RepositoryStagingLostError();
     if (initializationFailure) throw initializationFailure.error;
     try {
       await rename(staging, repository);
@@ -517,7 +517,7 @@ export async function ensurePrivateRepository(directory: string) {
       if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOENT")
         throw error;
       if (!(await hasPrivateRepository(repository))) {
-        if (code === "ENOENT") throw new TaskError("repository-staging-lost");
+        if (code === "ENOENT") throw new RepositoryStagingLostError();
         throw error;
       }
     }
@@ -821,6 +821,13 @@ export async function candidateDiffStat(
 }
 
 class TaskError extends Error {}
+
+// Keep the filesystem diagnosis separate from the persisted Task failure code.
+class RepositoryStagingLostError extends Error {
+  constructor() {
+    super("repository-staging-lost");
+  }
+}
 
 function isInvalidSessionState(reason: string | undefined) {
   return (
