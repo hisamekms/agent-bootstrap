@@ -161,6 +161,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { operatorInstructionFile } from "../operator-instruction.ts";
 import { taskFieldsFile } from "./task-fields.ts";
+import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -425,7 +426,7 @@ const gitEnv = {
 };
 
 function git(cwd: string, args: string[]) {
-  return runFile(gitBinary, args, {
+  return promisify(execFile)(gitBinary, args, {
     cwd,
     env: gitEnv,
     timeout: 15_000,
@@ -440,91 +441,135 @@ async function privateDirectory(path: string) {
   await checkPrivateDirectory(path);
 }
 
+async function hasPrivateRepository(repository: string) {
+  try {
+    await checkPrivateDirectory(repository);
+    return (await readdir(repository)).length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+async function repositoryDirectoryStat(path: string) {
+  try {
+    return await lstat(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function sameRepositoryDirectory(
+  current: BigIntStats | undefined,
+  original: BigIntStats,
+): current is BigIntStats {
+  return current?.dev === original.dev && current.ino === original.ino;
+}
+
+function isOwnedRepositoryDirectory(details: BigIntStats) {
+  return (
+    details.isDirectory() &&
+    details.uid === BigInt(process.getuid?.() ?? -1) &&
+    // Linux can inherit setgid from the parent and create a directory with mode 2700.
+    (details.mode & 0o777n) === 0o700n
+  );
+}
+
 /** Initialize only a missing or empty private Goal repository. */
 export async function ensurePrivateRepository(directory: string) {
   const repository = join(directory, "repository.git");
   await privateDirectory(directory);
   await removeStaleRepositoryInitializations(directory);
-  const exists = await checkPrivateDirectory(repository).then(
-    () => true,
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return false;
-    },
-  );
-  if (exists && (await readdir(repository)).length) return repository;
+  if (await hasPrivateRepository(repository)) return repository;
 
   // Parallel Task preparations must see a complete repository. Rename can
   // replace an empty directory and leaves a concurrently published repo intact.
   const staging = await mkdtemp(join(directory, ".repository-"));
-  let failure: unknown;
-  let cleanupFailure: unknown;
-  let usedConcurrentRepository = false;
+  const original = await repositoryDirectoryStat(staging);
+  if (!original || !isOwnedRepositoryDirectory(original))
+    throw new TaskError("repository-staging-lost");
+  let published = false;
   try {
-    await checkPrivateDirectory(staging);
-    await git(staging, [
-      "init",
-      "--bare",
-      "--template=",
-      "--object-format=sha1",
-    ]);
+    const initializationFailure = await checkPrivateDirectory(staging)
+      .then(() =>
+        git(staging, ["init", "--bare", "--template=", "--object-format=sha1"]),
+      )
+      .then(
+        () => null,
+        (error: unknown) => ({ error }),
+      );
+    // Cleanup may have moved staging while Git was writing to its absolute path.
+    await checkPrivateDirectory(staging).catch(() => {
+      throw new TaskError("repository-staging-lost");
+    });
+    const current = await repositoryDirectoryStat(staging);
+    if (
+      !sameRepositoryDirectory(current, original) ||
+      !isOwnedRepositoryDirectory(current)
+    )
+      throw new TaskError("repository-staging-lost");
+    if (initializationFailure) throw initializationFailure.error;
     try {
       await rename(staging, repository);
+      published = true;
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOENT")
         throw error;
-      await checkPrivateDirectory(repository);
-      if (!(await readdir(repository)).length) throw error;
-      usedConcurrentRepository = true;
+      if (!(await hasPrivateRepository(repository))) {
+        if (code === "ENOENT") throw new TaskError("repository-staging-lost");
+        throw error;
+      }
     }
-  } catch (error) {
-    failure = error;
-    throw error;
   } finally {
-    try {
-      await rm(staging, { recursive: true, force: true });
-    } catch (cleanupError) {
-      cleanupFailure = cleanupError;
+    if (!published) {
+      try {
+        const current = await repositoryDirectoryStat(staging);
+        if (sameRepositoryDirectory(current, original))
+          await rm(staging, { recursive: true, force: true });
+      } catch {
+        process.emitWarning("Private repository staging cleanup failed", {
+          code: "repository-staging-cleanup-failed",
+        });
+      }
     }
   }
-  if (
-    failure === undefined &&
-    cleanupFailure !== undefined &&
-    !usedConcurrentRepository
-  )
-    throw cleanupFailure;
-  if (cleanupFailure !== undefined && usedConcurrentRepository)
-    console.warn("Concurrent repository initialization cleanup failed");
   return repository;
 }
 
 const repositoryInitializationMaxAgeMs = 10 * 60 * 1000;
 const repositoryInitializationName =
-  /^\.repository-[A-Za-z0-9]{6}(?:\.removing-[A-Za-z0-9]{6})?$/;
+  /^(\.repository-[A-Za-z0-9]{6})(?:\.removing-[A-Za-z0-9]{6})?$/;
 
 async function removeStaleRepositoryInitializations(directory: string) {
-  const now = Date.now();
+  const cutoff =
+    BigInt(Date.now() - repositoryInitializationMaxAgeMs) * 1_000_000n;
   for (const name of await readdir(directory)) {
-    if (!repositoryInitializationName.test(name)) continue;
+    const repositoryName = name.match(repositoryInitializationName)?.[1];
+    if (!repositoryName) continue;
     const path = join(directory, name);
     try {
-      const details = await lstat(path);
+      const details = await repositoryDirectoryStat(path);
       if (
-        !details.isDirectory() ||
-        details.uid !== process.getuid?.() ||
-        (details.mode & 0o777) !== 0o700 ||
-        now - details.mtimeMs < repositoryInitializationMaxAgeMs
+        !details ||
+        !isOwnedRepositoryDirectory(details) ||
+        details.mtimeNs > cutoff
       )
         continue;
       const token = randomUUID().replaceAll("-", "").slice(0, 6);
-      const repositoryName = name.match(/^\.repository-[A-Za-z0-9]{6}/)?.[0];
-      if (!repositoryName) continue;
       const claimed = join(directory, `${repositoryName}.removing-${token}`);
       await rename(path, claimed);
-      await rm(claimed, { recursive: true, force: true });
-    } catch {
-      // A cleanup race or inaccessible path must not block repository use.
+      const current = await repositoryDirectoryStat(claimed);
+      if (
+        sameRepositoryDirectory(current, details) &&
+        isOwnedRepositoryDirectory(current)
+      )
+        await rm(claimed, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        process.emitWarning("Stale private repository cleanup failed", {
+          code: "repository-stale-cleanup-failed",
+        });
     }
   }
 }
