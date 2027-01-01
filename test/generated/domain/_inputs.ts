@@ -33,6 +33,9 @@ export interface $WorkflowArbitraries {
     readonly Digest64: fc.Arbitrary<Workflow.Digest64>;
     readonly JournalAttempt: fc.Arbitrary<Workflow.JournalAttempt>;
     readonly PlanningAdmission: fc.Arbitrary<Workflow.PlanningAdmission>;
+    readonly GoalSlot: fc.Arbitrary<Workflow.GoalSlot>;
+    readonly GoalSlotTaskState: fc.Arbitrary<Workflow.GoalSlotTaskState>;
+    readonly GoalSlotEvent: fc.Arbitrary<Workflow.GoalSlotEvent>;
     readonly GoalStatus: fc.Arbitrary<Workflow.GoalStatus>;
     readonly GoalStatusRecord: fc.Arbitrary<Workflow.GoalStatusRecord>;
     readonly ActiveGoalLifecycle: fc.Arbitrary<Workflow.ActiveGoalLifecycle>;
@@ -179,6 +182,9 @@ export function $WorkflowArbitraries(options: $WorkflowGeneration & { readonly e
         Digest64: () => testing.valid(given.Digest64 ?? testing.collide(testing.cast<Workflow.Digest64>(testing.base('String', { pattern: '^[0-9a-f]{64}$' })), seed), Workflow.checkDigest64, 'Workflow.Digest64'),
         JournalAttempt: () => testing.valid(given.JournalAttempt ?? testing.collide(testing.cast<Workflow.JournalAttempt>(testing.base('Int', { ge: 0 })), seed), Workflow.checkJournalAttempt, 'Workflow.JournalAttempt'),
         PlanningAdmission: () => given.PlanningAdmission ?? fc.constantFrom<Workflow.PlanningAdmission>('Start', 'Settled', 'Blocked', 'AttemptLimit', 'ScanHold'),
+        GoalSlot: () => given.GoalSlot ?? testing.cast<Workflow.GoalSlot>(fc.record({ registered: testing.cast<number>(scalar.Int), released: testing.cast<number>(scalar.Int), taskState: a.GoalSlotTaskState }, { requiredKeys: ['registered', 'taskState'] })),
+        GoalSlotTaskState: () => given.GoalSlotTaskState ?? testing.cast<Workflow.GoalSlotTaskState>(fc.record({ active: testing.cast<boolean>(scalar.Bool), started: testing.cast<boolean>(scalar.Bool), question: testing.cast<boolean>(scalar.Bool) })),
+        GoalSlotEvent: () => given.GoalSlotEvent ?? fc.constantFrom<Workflow.GoalSlotEvent>('Reacquired', 'Released', 'StageRecorded'),
         GoalStatus: () => given.GoalStatus ?? fc.constantFrom<Workflow.GoalStatus>('Active', 'Done', 'Cancelled', 'Unknown'),
         GoalStatusRecord: () => testing.valid(given.GoalStatusRecord ?? testing.cast<Workflow.GoalStatusRecord>(fc.record({ status: a.GoalStatus })), Workflow.checkGoalStatusRecord, 'Workflow.GoalStatusRecord'),
         ActiveGoalLifecycle: () => testing.withExamples(given.ActiveGoalLifecycle ?? testing.cast<Workflow.ActiveGoalLifecycle>(fc.record({ state: fc.constant('Active' as const), id: a.GoalId })), options.examples?.GoalLifecycle?.states?.Active, () => [], 'Workflow.ActiveGoalLifecycle'),

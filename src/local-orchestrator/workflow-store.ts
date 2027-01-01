@@ -59,10 +59,20 @@ import {
   checkTaskId,
   checkTaskStageRecord,
   collisionRebuildPending,
+  countsAheadOf,
+  executorQuestionHold,
+  goalSlotEligible,
+  goalSlotIsReleased,
+  goalSlotPosition,
+  goalSlotRegistrationPosition,
+  goalSlotReleasePosition,
+  goalSlotTaskState,
+  holdsGoalSlot,
   humanApprovalRecorded,
   humanReviewApprovalRecorded,
   interruptionLimitReached,
   interruptionRetryReason,
+  investigatorReleaseSlotReason,
   journalAttemptLimitExceeded,
   journalAttemptLimitHold,
   makeMergeApprovalId,
@@ -79,6 +89,8 @@ import {
   validStageCount,
   validStageText,
   type CollisionRebuildEvidence,
+  type GoalSlot,
+  type GoalSlotEvent,
   type MergeApprovalId,
   type MergeApprovalTuple,
 } from "../generated/domain/Workflow.ts";
@@ -794,6 +806,8 @@ export function recordTaskPacingProposal(
   );
 }
 
+// 開始判定の SQL は task.repair-slot-acquired だけを取り直しとみなす。
+// 再生は、既知の Task の段階記録で to が欠けていても取り直しとして読む。
 const releasedV2Slot = (taskId: string) => `(
   SELECT CASE WHEN kind = 'task.stage-changed' THEN rowid END
   FROM events WHERE subject_kind = 'task' AND subject_id = ${taskId}
@@ -3536,10 +3550,10 @@ type SlotEvent = {
   taskId: string;
   at: string;
   eventOrder: number;
-  stage: V2Task["stage"] | null;
-  hold: string | null;
-  base: string | null;
-  reason: string | null;
+  stage: string | number | null;
+  hold: string | number | null;
+  base: string | number | null;
+  reason: string | number | null;
 };
 
 function v2SlotEvents(db: Connection, goalId: string, taskId?: string) {
@@ -3558,26 +3572,33 @@ function v2SlotEvents(db: Connection, goalId: string, taskId?: string) {
     .all(goalId, taskId ?? null, taskId ?? null);
 }
 
-type GoalSlot = {
-  registered: number;
-  released: number | undefined;
-  active: boolean;
-  started: boolean;
-  question: boolean;
-};
-
 function updateGoalSlot(event: SlotEvent, previous?: GoalSlot): GoalSlot {
-  const registered = previous?.registered ?? event.eventOrder;
-  if (!event.stage && previous) return { ...previous, released: undefined };
+  const stage = String(event.stage || "");
+  const hasReleaseReason = event.reason === investigatorReleaseSlotReason();
+  // 取り直しの記録と、既知の Task の移動先を欠く段階記録は同じ形で読む。
+  // 初回は返却理由があれば返却、それ以外は通常の段階記録として読む。
+  const change: GoalSlotEvent =
+    stage === "" && previous !== undefined
+      ? "Reacquired"
+      : hasReleaseReason
+        ? "Released"
+        : "StageRecorded";
+  const position = event.eventOrder;
+  const releasePosition = goalSlotIsReleased(previous, change)
+    ? goalSlotReleasePosition(previous, change, position)
+    : undefined;
   return {
-    registered,
-    released:
-      event.reason === "investigator-release-slot"
-        ? event.eventOrder
-        : previous?.released,
-    active: event.stage !== "done" && event.stage !== "withdrawn",
-    started: event.base !== null,
-    question: event.hold === "executor-question",
+    registered: goalSlotRegistrationPosition(previous, position),
+    ...(releasePosition !== undefined && { released: releasePosition }),
+    taskState: goalSlotTaskState(
+      change,
+      {
+        active: !terminalTaskStage(stage),
+        started: event.base !== null,
+        question: event.hold === executorQuestionHold(),
+      },
+      previous,
+    ),
   };
 }
 
@@ -3595,18 +3616,11 @@ export function v2GoalSlotReadyEvent(
     slots.set(event.taskId, updateGoalSlot(event, slots.get(event.taskId)));
     const candidate = slots.get(task.taskId);
     if (!candidate) continue;
-    const position = candidate.released ?? candidate.registered;
+    const position = goalSlotPosition(candidate);
     const ahead = [...slots.entries()].filter(
-      ([id, slot]) =>
-        id !== task.taskId &&
-        slot.active &&
-        !slot.question &&
-        ((slot.started && slot.released === undefined) ||
-          (slot.released ?? slot.registered) < position),
+      ([id, slot]) => id !== task.taskId && countsAheadOf(slot, position),
     ).length;
-    const eligible =
-      (candidate.started && candidate.released === undefined) ||
-      ahead < maxActiveTasksPerGoal;
+    const eligible = goalSlotEligible(candidate, ahead, maxActiveTasksPerGoal);
     if (eligible && !ready) since = event;
     ready = eligible;
   }
@@ -3622,7 +3636,7 @@ export function v2PacingTargetRelease(
   let slot: GoalSlot | undefined;
   let release: SlotEvent | undefined;
   const running = (value: GoalSlot | undefined) =>
-    value?.active && value.started && value.released === undefined;
+    value !== undefined && holdsGoalSlot(value);
   for (const event of v2SlotEvents(db, goalId, taskId)) {
     const updated = updateGoalSlot(event, slot);
     if (running(slot) && !running(updated)) release = event;
